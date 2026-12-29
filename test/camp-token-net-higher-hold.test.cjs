@@ -62,7 +62,7 @@ async function hiveWith(t, deps, tasks, bossId = 'god') {
   return { hive, post };
 }
 
-const bossHoldMails = (hive) => hive.inbox('god').filter((m) => /^Net: higher token verdict holds/.test(m.subject));
+const bossHoldMails = (hive) => hive.inbox('god').filter((m) => m.bossKind === 'approval-hold');
 
 // Typed tokens field (Lime 2026-12-05): the holds read card.tokens / the patch's tokens, never text.
 
@@ -118,10 +118,97 @@ test('a worker done on an approved net higher card is not held by the review gat
   assert.equal(reviewGateReason(camp({ status: 'blocked', ...APPROVED, tokens: T_HIGHER }), 'camp-1 done. Branch worker/feature-1', {}, 'w1'), null);
 });
 
-test('through outbox: a worker patch with tokens.net higher mails the Boss once and holds the card', async (t) => {
+test('through outbox: a worker patch with tokens.net higher holds the card and mails nothing until its done', async (t) => {
   const { hive, post } = await hiveWith(t, makeRepos(t).deps, [camp()]);
   post('w-patch.json', { to: 'harness', act: 'task-patch', body: { id: 'camp-1', brief: 'b', tokens: T_HIGHER } });
   hive.routeOnce();
   assert.equal(hive.tasks().tasks[0].approvalRequired, true);
-  assert.equal(bossHoldMails(hive).length, 1);
+  assert.equal(bossHoldMails(hive).length, 0);
 });
+
+// The Boss's mail names where the work is: a tree of the worker's, or no Worktree line. Never the repo's own tree.
+const heldMail = async (t, repos, text) => {
+  const { hive, post } = await hiveWith(t, repos.deps, [camp({ tokens: T_HIGHER, branch: 'worker/feature-1', steps: [{ title: 'work', kind: 'code' }] })]);
+  post('done.json', done(`${text}\n${GREEN}`));
+  await hive.routeSettled();
+  const mails = bossHoldMails(hive);
+  assert.equal(mails.length, 1);
+  assert.match(mails[0].body, /Branch: worker\/feature-1/);
+  return mails[0].body;
+};
+const worktreeLines = (body) => body.split('\n').filter((l) => l.startsWith('Worktree:'));
+
+test('a done from a linked worktree, with no testsReady or reviewPassed, names that worktree', async (t) => {
+  const repos = makeRepos(t);
+  const body = await heldMail(t, repos, 'camp-1 done. Branch worker/feature-1');
+  assert.deepEqual(worktreeLines(body), [`Worktree: ${fs.realpathSync(repos.wt)}`]);
+});
+
+test('a done from a separate clone names the clone its text gives', async (t) => {
+  const repos = makeRepos(t);
+  git('-C', repos.mainRepo, 'worktree', 'remove', '--force', repos.wt);
+  const clone = path.join(path.dirname(repos.mainRepo), 'clone');
+  git('clone', '-q', '-b', 'worker/feature-1', repos.mainRepo, clone);
+  const body = await heldMail(t, repos, `camp-1 done. Branch worker/feature-1 in ${clone}.`);
+  assert.deepEqual(worktreeLines(body), [`Worktree: ${clone}`]);
+});
+
+test('a done whose branch no tree holds gives no Worktree line', async (t) => {
+  const repos = makeRepos(t);
+  git('-C', repos.mainRepo, 'worktree', 'remove', '--force', repos.wt);
+  const body = await heldMail(t, repos, `camp-1 done. Branch worker/feature-1, repo ${repos.mainRepo}`);
+  assert.deepEqual(worktreeLines(body), []);
+});
+
+test('a branch checked out in the repo itself is not called the worktree', async (t) => {
+  const repos = makeRepos(t);
+  git('-C', repos.mainRepo, 'worktree', 'remove', '--force', repos.wt);
+  git('-C', repos.mainRepo, 'checkout', '-q', 'worker/feature-1');
+  const body = await heldMail(t, repos, `camp-1 done. Branch worker/feature-1, repo ${repos.mainRepo}`);
+  assert.deepEqual(worktreeLines(body), []);
+});
+
+test('a hand-off with no done, on a branch no tree holds, stays a branch hold and names no Worktree', async (t) => {
+  const repos = makeRepos(t);
+  git('-C', repos.mainRepo, 'worktree', 'remove', '--force', repos.wt);
+  const { hive } = await hiveWith(t, repos.deps, [camp({ status: 'todo', approvalRequired: true, branch: 'worker/feature-1', review: { requestedAt: '2026-12-24T12:00:00.000Z' } })]);
+  hive.routeReviewWait('camp-1', { cause: 'net-higher-hold', reason: 'net-higher tokens' });
+  const [mail] = bossHoldMails(hive);
+  assert.match(mail.body, /Branch: worker\/feature-1/);
+  assert.deepEqual(worktreeLines(mail.body), []);
+  assert.doesNotMatch(mail.body, /there is no branch/);
+});
+
+// A held card that names only its branch (no reviewPassed, testsReady or approveAction) is a merge on every way in.
+const AT = '2026-12-24T12:00:00.000Z';
+const REVIEWER_ASK = { q: '**T: send it to a reviewer?**\n\nWhy it needs you: no reviewer.', askedAt: AT, askedBy: 'harness', answers: ['good', 'no'] };
+const HELD = { at: AT, reason: "the card needs Lime's approval" };
+const WAYS_IN = {
+  'the Camp-start recheck': { card: { humanQA: [REVIEWER_ASK] }, run: (hive) => hive.recheckOpenMergeAsks() },
+  'the start sweep': { card: { bossTriage: HELD }, run: (hive) => hive.sweepBossHolds() },
+  'a review wait': { card: { review: { requestedAt: AT } }, run: (hive) => hive.routeReviewWait('camp-1', { cause: 'net-higher-hold', reason: 'net-higher tokens' }) }
+};
+
+for (const [name, way] of Object.entries(WAYS_IN)) {
+  test(`${name} mails a card that only names its branch as a merge`, async (t) => {
+    const repos = makeRepos(t);
+    const { hive } = await hiveWith(t, repos.deps, [camp({ status: 'todo', approvalRequired: true, branch: 'worker/feature-1', ...way.card })]);
+    way.run(hive);
+    hive.sweepBossHolds();
+    const mails = bossHoldMails(hive);
+    assert.equal(mails.length, 1);
+    for (const part of ['Branch: worker/feature-1', head(repos.wt), 'lime/local']) assert.ok(mails[0].body.includes(part), `mail names ${part}`);
+    assert.doesNotMatch(mails[0].body, /there is no branch/);
+    assert.deepEqual(worktreeLines(mails[0].body), [`Worktree: ${fs.realpathSync(repos.wt)}`]);
+  });
+
+  test(`${name} mails a card whose branch holds nothing new as a document`, async (t) => {
+    const repos = makeRepos(t);
+    git('-C', repos.mainRepo, 'branch', 'worker/empty', 'lime/local');
+    const { hive } = await hiveWith(t, repos.deps, [camp({ status: 'todo', approvalRequired: true, branch: 'worker/empty', ...way.card })]);
+    way.run(hive);
+    const mails = bossHoldMails(hive);
+    assert.equal(mails.length, 1);
+    assert.doesNotMatch(mails[0].body, /Branch:|merge/i);
+  });
+}

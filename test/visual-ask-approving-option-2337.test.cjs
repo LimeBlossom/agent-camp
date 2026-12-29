@@ -128,7 +128,9 @@ test('an approving label alone, or with a known remark or reason, approves', () 
   for (const a of ['B', 'B.', 'b.', 'b thanks', '**B**', 'B, thanks', 'B because it reads better', 'B as shown']) {
     assert.equal(classifyAskAnswer(entry, a), 'approve', a);
   }
-  assert.equal(classifyAskAnswer(entry, 'B, is the title final?'), 'question');
+  // A reply that opens with a label is an answer, never a question back, and a question after an approving one never approves.
+  assert.equal(classifyAskAnswer(entry, 'B, is the title final?'), 'ambiguous');
+  assert.equal(classifyAskAnswer(entry, 'B is the final title?'), 'question');
   for (const a of ['C', 'A darker one', 'B-roll', 'Both']) assert.notEqual(classifyAskAnswer(entry, a), 'approve', a);
 });
 

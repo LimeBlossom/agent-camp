@@ -8,7 +8,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
-const { opportunityTick, readOpportunities, changeOpportunityNow } = loadTs('src/main/opportunityStore.ts');
+const { opportunityTick, readOpportunities, changeOpportunityNow, queuedChanges, findOpportunity } = loadTs('src/main/opportunityStore.ts');
 const { saveOpportunity } = loadTs('src/main/opportunityTool.ts');
 const { runAlerts, commandSender } = loadTs('src/main/opportunityAlertRunner.ts');
 const { localDay } = loadTs('src/shared/opportunities.ts');
@@ -51,6 +51,21 @@ test('a second call sees the first while both still wait', () => {
   } finally { h.done(); }
 });
 
+test('an unknown closing date is saved with its target day, and the entry is found while it still waits', () => {
+  const h = hive();
+  try {
+    const r = saveOpportunity(h.root, { title: 'Snow', closes: 'unknown', decideBy: inDays(9) }, 'a');
+    assert.equal(r.ok, true, r.text);
+    assert.ok(r.text.includes(`no known closing date, decide by ${inDays(9)} (Camp's target)`), r.text);
+    const id = queuedChanges(h.root)[0].queued.change.id;
+    assert.equal(readOpportunities(h.root).opportunities.length, 0);
+    assert.equal(findOpportunity(h.root, id).title, 'Snow');
+    assert.equal(findOpportunity(h.root, 'nope'), undefined);
+    opportunityTick(h.root, h.deps);
+    assert.equal(findOpportunity(h.root, id).decideBy, inDays(9));
+  } finally { h.done(); }
+});
+
 test('mail that fails applies nothing twice and is tried again', () => {
   const h = hive();
   try {
@@ -84,6 +99,22 @@ test('a closed card finishes its step for good', () => {
     opportunityTick(h.root, h.deps);
     assert.ok(readOpportunities(h.root).steps[0].doneAt);
     assert.equal(h.mail.length, 0);
+  } finally { h.done(); }
+});
+
+test('an empty submitted is refused from save_opportunity and saved from the app', () => {
+  const h = hive();
+  try {
+    changeOpportunityNow(h.root, { title: 'Show', closes: inDays(60) }, 'human', h.deps);
+    const { id } = readOpportunities(h.root).opportunities[0];
+    const agent = saveOpportunity(h.root, { id, submitted: '' }, 'god');
+    assert.equal(agent.ok, false);
+    assert.match(agent.text, /proof/);
+    opportunityTick(h.root, h.deps);
+    assert.equal(readOpportunities(h.root).opportunities[0].outcome, undefined, 'a refused call is never queued');
+    const human = changeOpportunityNow(h.root, { id, submitted: '' }, 'human', h.deps);
+    assert.equal(human.ok, true, human.error);
+    assert.equal(readOpportunities(h.root).opportunities[0].outcome.kind, 'submitted');
   } finally { h.done(); }
 });
 

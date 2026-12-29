@@ -187,6 +187,17 @@ test('an accept after the restart merges... on the approval recorded before it',
   assert.equal(rows(g, 'review-accept-replayed').length, 1);
 });
 
+test('a yes to "an accept merges" on a card with a video step records no approval... and the unjudged head does not land', async (t) => {
+  const repos = makeRepos(t, { campSuite: true });
+  const g = await answeredReviewAsk(t, repos, 'Yes', { steps: [{ title: 'video', kind: 'video' }] });
+  const before = git('-C', repos.repo, 'rev-parse', TARGET);
+  await acceptTip(g, repos, HIGHER);
+  await g.idle();
+  assert.equal(g.get().limeApproval, undefined);
+  assert.equal(git('-C', repos.repo, 'rev-parse', TARGET), before);
+  assert.match(JSON.stringify(g.get()), /no valid Snivy visual PASS/);
+});
+
 test('a yes to "an accept merges"... merges on the accept, with no second ask', async (t) => {
   const repos = makeRepos(t, { campSuite: true });
   const g = await answeredReviewAsk(t, repos, 'Yes');
@@ -208,7 +219,8 @@ test('the accept still asks when the cost moved... since that yes, or the answer
   assert.equal(g.head(), movedBase);
   assert.equal(rows(g, 'review-accept-replayed').length, 0);
   assert.equal(g.get().limeApproval, undefined);
-  assert.equal(g.get().humanQA.length, 2);
+  assert.equal(g.get().humanQA.length, 1, 'Camp writes Lime no second ask');
+  await until(() => g.bossMail().some((m) => m.bossKind === 'approval-hold'));
 
   const refused = makeRepos(t);
   const h = await answeredReviewAsk(t, refused, 'No');

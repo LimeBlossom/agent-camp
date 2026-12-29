@@ -9,6 +9,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { approveReplyLine, setApprovedGit } = loadTs('src/main/approvedMerge.ts');
 const { memoryHiveStore, fakeGitRunner } = loadTs('src/main/hiveSeams.ts');
+const { queuedPoolCard } = loadTs('src/shared/poolCard.ts');
 
 const TARGET = 'lime/local';
 const BRANCH = 'w1/feature';
@@ -93,6 +94,76 @@ test('(a) a merge ask on a head whose merge review has a blocking finding is hel
   assert.equal(f.get().heldAsk, undefined);
 });
 
+const POOL = { assignee: undefined, assignment: 'pool', bossTriage: { reason: 'approval', at: '2026-12-10T00:00:00Z' } };
+const reviewPassed = { repo: REPO, worktree: WT, branch: BRANCH, target: TARGET, head: TIP };
+
+test('a merge ask on a reviewed pool card is accepted, keeps reviewPassed, and reaches ASK ME on a clean review', async (t) => {
+  const f = await floor(t, { ...POOL, reviewPassed });
+  const rv = fakeReviewer({});
+  f.hive.setMergeReviewer(rv);
+  await f.bossAsk(TIP);
+  assert.equal(f.get().heldAsk?.action?.head, TIP, 'the ask is accepted and held');
+  assert.equal(f.get().reviewPassed?.head, TIP);
+  rv.status[TIP] = { state: 'clean' };
+  rv.release();
+  await settle();
+  assert.equal(f.openAsks().length, 1);
+  assert.equal(f.get().approveAction.head, TIP);
+  assert.equal(f.get().heldAsk, undefined);
+});
+
+test('a pool card with a held ask is not pool work until its review sends it back', async (t) => {
+  const f = await floor(t, { assignee: undefined, assignment: 'pool' });
+  const rv = fakeReviewer({});
+  f.hive.setMergeReviewer(rv);
+  await f.bossAsk(TIP);
+  assert.ok(f.get().heldAsk);
+  assert.equal(queuedPoolCard(f.get()), false, 'no claim while Camp reviews the asked head');
+  rv.status[TIP] = { state: 'blocking', blocking: ['null deref in feature.txt'] };
+  rv.release();
+  await settle();
+  assert.match(String(f.get().notes), /null deref in feature\.txt/);
+  assert.ok(f.get().heldAsk, 'the ask waits out the fix');
+  assert.equal(queuedPoolCard(f.get()), true, 'the fix is claimable');
+});
+
+test('a pool card with a held ask stops being pool work once the fix lands', async (t) => {
+  const f = await floor(t, { assignee: undefined, assignment: 'pool' });
+  const rv = fakeReviewer({ [TIP]: { state: 'blocking', blocking: ['null deref in feature.txt'] } });
+  f.hive.setMergeReviewer(rv);
+  await f.bossAsk(TIP);
+  await settle();
+  assert.equal(queuedPoolCard(f.get()), true);
+  f.repos.commit();
+  void f.hive.sweepHeldAsks(0);
+  await settle();
+  assert.deepEqual(rv.calls, [FIXED]);
+  assert.equal(queuedPoolCard(f.get()), false, 'no claim while Camp reviews the fixed head');
+});
+
+test('a fixed head whose review failed stays unclaimed while the review is retried', async (t) => {
+  const f = await floor(t, { ...POOL, reviewPassed });
+  const rv = fakeReviewer({ [TIP]: { state: 'blocking', blocking: ['null deref in feature.txt'] } });
+  f.hive.setMergeReviewer(rv);
+  await f.bossAsk(TIP);
+  await settle();
+  f.repos.commit();
+  rv.status[FIXED] = { state: 'failed' };
+  void f.hive.sweepHeldAsks(0);
+  await settle();
+  assert.deepEqual(rv.calls, [FIXED], 'the failed run is retried');
+  assert.equal(queuedPoolCard(f.get()), false, JSON.stringify(f.get().heldAsk));
+});
+
+test('a reviewed pool card with a blocking held ask goes back to the pool', async (t) => {
+  const f = await floor(t, { ...POOL, reviewPassed });
+  f.hive.setMergeReviewer(fakeReviewer({ [TIP]: { state: 'blocking', blocking: ['null deref in feature.txt'] } }));
+  await f.bossAsk(TIP);
+  await settle();
+  assert.match(String(f.get().notes), /null deref in feature\.txt/);
+  assert.equal(queuedPoolCard(f.get()), true, JSON.stringify(f.get()));
+});
+
 test('(a) a merge ask whose review has not run is held until the review lands clean', async (t) => {
   const f = await floor(t);
   const tip = f.repos.tip();
@@ -168,6 +239,44 @@ test('a merge ask whose head is already clean is shown at once', async (t) => {
   assert.equal(f.openAsks().length, 1);
   assert.equal(f.get().heldAsk, undefined);
 });
+
+for (const [name, flag] of [['says no commit settles it', true], ['asks for a commit', undefined]]) {
+  test(`(a) a blocking merge review that ${name} is recorded on the send-back it causes`, async (t) => {
+    const f = await floor(t);
+    const tip = f.repos.tip();
+    f.hive.setMergeReviewer(fakeReviewer({ [tip]: { state: 'blocking', blocking: ['no timing comparison'], ...(flag ? { noCodeChange: flag } : {}) } }));
+    await f.bossAsk(tip);
+    await settle();
+    assert.equal(f.get().sentBackHead?.head, tip, String(f.get().notes));
+    assert.equal(f.get().sentBackHead?.noCodeChange, flag);
+  });
+}
+
+// Card task-20261222155619-712: a done at a sent-back head is refused, so a Boss ask of that head must not wait for one.
+for (const [name, card, held] of [
+  ['the Boss asks of the sent-back head', {}, false],
+  ['the Boss asks of a sent-back pool claim', { status: 'todo', assignment: 'pool', claimId: 'claim-1' }, false],
+  ['a worker asks of the sent-back head', { asker: 'w1' }, true]
+]) {
+  test(`a held ask ${name}: ${held ? 'still waits for the worker' : 'takes the card from the worker and goes out'}`, async (t) => {
+    const { asker, ...fields } = card;
+    const f = await floor(t, { status: 'doing', ...fields });
+    const tip = f.repos.tip();
+    f.hive.patchTask('c', { sendBacks: 1, sentBackHead: { head: tip, at: '2026-12-11T00:00:00.000Z', by: 'god-1' } });
+    const rv = fakeReviewer({ [tip]: { state: 'pending' } });
+    f.hive.setMergeReviewer(rv);
+    await f.bossAsk(tip);
+    await settle();
+    assert.equal(f.get().heldAsk?.action?.head, tip, JSON.stringify(f.hive.logTail(8)));
+    if (asker) f.hive.patchTask('c', { heldAsk: { ...f.get().heldAsk, entry: { ...f.get().heldAsk.entry, askedBy: asker } } });
+    rv.status[tip] = { state: 'clean' };
+    await f.hive.sweepHeldAsks(0);
+    await settle();
+    assert.equal(f.openAsks().length, held ? 0 : 1, JSON.stringify(f.hive.logTail(8)));
+    assert.equal(!!f.get().heldAsk, held);
+    if (!held) assert.equal(f.get().approveAction.head, tip);
+  });
+}
 
 // A held ask waits for the worker who is working on its card.
 for (const [name, card] of [

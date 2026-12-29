@@ -71,6 +71,22 @@ test('design rounds do not count toward the cap', async (t) => {
   assert.equal(card().bossTriage, undefined);
 });
 
+test('a capped send-back ends the approval hand-off, so no sweep mails the rejected head or drops the cap reason', async (t) => {
+  for (const extra of [{ deferred: true }, { key: 'k', to: 'god-1' }]) {
+    const { hive, card, harness } = await floor(t);
+    harness(1); harness(2);
+    const cycle = card().approvalHandoff.cycle;
+    const source = { type: 'merge', repo: '/r', worktree: '/r/w', branch: 'feat', target: 'main', head: 'a'.repeat(40) };
+    assert.ok(hive.patchTask('c', { status: 'todo', approvalRequired: true, review: { requestedAt: '2026-12-12T01:00:00Z' }, approvalHandoff: { cycle, source, reason: 'needs a yes', ...extra } }));
+    assert.equal(harness(3).ok, false);
+    assert.equal(card().approvalHandoff.source, undefined);
+    assert.ok(card().approvalHandoff.cycle > cycle, 'the next held-work mail is a new episode');
+    hive.sweepBossHolds();
+    assert.match(card().bossTriage.reason, /held after 2 send-backs/);
+    assert.equal(hive.inbox('god-1').filter((m) => m.bossKind === 'approval-hold').length, 0);
+  }
+});
+
 const LISTS = {
   top: [{ provider: 'claude', model: 'claude-fable-5-2' }], strong: [{ provider: 'claude', model: 'claude-opus-5-6' }],
   medium: [{ provider: 'claude', model: 'claude-sonnet-5-6' }], light: [{ provider: 'claude', model: 'claude-haiku-5-5' }]

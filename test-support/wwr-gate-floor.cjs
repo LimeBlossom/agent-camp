@@ -58,13 +58,21 @@ function floor(t) {
 }
 
 /** One Camp process on the same hive folder, counting its own WWR gate runs. `inert` holds the gtSuiteInertPaths
- *  setting in `value`; `opts.deps` are further merge deps and `opts.line` the green line its gate reports. */
+ *  setting in `value`; `opts.seed(hive)` writes hive state both processes start
+ *  from, `opts.deps` are further merge deps and `opts.line` the green line its gate reports. The Core check
+ *  of a carried green passes and is recorded in `coreChecks`, unless `opts.coreCheck(repo, commit, signal)` answers. */
 async function camp(f, inert, opts = {}) {
   const hive = new HiveManager(() => f.home);
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: f.home, isGod: true });
+  opts.seed?.(hive);
   hive.setFfMergeDeps({ repos: { Camp: path.join(f.home, 'no-camp'), GT: f.repo, HoHo: path.join(f.home, 'no-hoho') }, scratchRoot: f.scratch, ...(inert ? { gtSuiteInertPaths: () => inert.value } : {}), ...(opts.deps ?? {}) });
   const runs = [];
   hive.gtSuiteRunner = async (plan) => { runs.push(plan); return { ok: true, line: opts.line ?? GREEN }; };
+  const coreChecks = [];
+  hive.gtCoreCheckRunner = async (repo, commit, signal) => {
+    coreChecks.push(commit);
+    return opts.coreCheck ? opts.coreCheck(repo, commit, signal) : [];
+  };
   hive.campSuiteRunner = async () => { throw new Error('the Camp suite must not run for a WWR plan'); };
   const suite = async (meta) => {
     const evidence = await new Promise((resolve) => {
@@ -79,7 +87,7 @@ async function camp(f, inert, opts = {}) {
   };
   const rows = (kind) => logText(hive).split('\n').filter(Boolean)
     .map((l) => JSON.parse(l)).filter((e) => e.kind === kind);
-  return { hive, runs, suite, rows };
+  return { hive, runs, coreChecks, suite, rows };
 }
 
 /** A green run, then the target moves: what the same branch's next job does in a new Camp process. `opts.before`

@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useStore } from '@/store/store';
 import { useRtl } from '@/i18n/useDirection';
 import { isComposingKey } from '@shared/imeGuard';
-import { STEP_OWNERS, type OpportunityChange, type OpportunityRisk, type OpportunityTaskRequest, type OpportunityView, type StepChange, type StepOwner, type StepView } from '@shared/opportunities';
+import { STEP_OWNERS, UNKNOWN_CLOSES, type OpportunityChange, type OpportunityRisk, type OpportunityTaskRequest, type OpportunityView, type StepChange, type StepOwner, type StepView } from '@shared/opportunities';
 import { AnswerBox } from './AnswerBox';
 import { PixelButton } from './PixelButton';
 
@@ -114,8 +114,8 @@ function OpportunityRow({ view: v, open, onToggle, onSaved }: { view: Opportunit
           {line && <span style={{ ...quiet, color: 'var(--cth-ink-700)', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{line}</span>}
         </span>
         <span style={{ textAlign: 'end', whiteSpace: 'nowrap', flexShrink: 0 }}>
-          <span style={{ display: 'block', fontSize: 14 }}>{live ? words.left(v.daysLeft) : words.day(v.closes)}</span>
-          {live && <span style={{ ...quiet, display: 'block' }}>{t('opportunities.closes', { day: words.day(v.closes) })}</span>}
+          <span style={{ display: 'block', fontSize: 14 }}>{live ? words.left(v.daysLeft) : words.day(v.day)}</span>
+          {(live || !v.closes) && <span style={{ ...quiet, display: 'block' }}>{t(v.closes ? 'opportunities.closes' : 'opportunities.target', { day: words.day(v.day) })}</span>}
         </span>
       </button>
       {open && <Details view={v} onSaved={onSaved} />}
@@ -134,25 +134,28 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
   const editable = live || v.phase === 'missed';
   const unfinished = v.steps.filter((s) => !s.done);
   const draftKey = `opportunity:${v.id}:${box}`;
+  const noteOptional = box === 'submitted';
+  const outcomeText = v.outcome?.kind === 'submitted' ? v.outcome.proof : v.outcome?.reason;
   const send = async () => {
     const text = (drafts[draftKey] ?? '').trim();
-    if (!box || !text) return;
+    if (!box || (!text && !noteOptional)) return;
     if (await (box === 'related' ? start({ opportunityId: v.id, note: text }) : save({ id: v.id, [box]: text }))) { setDraft(draftKey, ''); setBox(null); }
   };
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '8px 9px', boxShadow: 'inset 0 1px 0 var(--cth-ink-100)' }}>
       {editing ? <EntryForm view={v} onClose={() => setEditing(false)} onSaved={onSaved} /> : <>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: 12 }}>
-          {editable && <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>{t('opportunities.closesLabel')}<DayInput value={v.closes} disabled={busy} onCommit={(closes) => save({ id: v.id, closes })} /></label>}
+          {editable && !v.closes && <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>{t('opportunities.targetLabel')}<DayInput value={v.day} disabled={busy} onCommit={(decideBy) => save({ id: v.id, decideBy })} /></label>}
+          {editable && <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>{t('opportunities.closesLabel')}<DayInput value={v.closes ?? ''} disabled={busy} onCommit={(closes) => save({ id: v.id, closes })} /></label>}
           {v.kind && <span>{v.kind}</span>}
           {v.project && <span>{v.project}</span>}
           {v.url && <button style={linkButton} title={v.url} onClick={() => void window.cth.openExternal(v.url!)}>{t('opportunities.openLink')}</button>}
         </div>
         {v.notes && <div dir="auto" style={{ fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{v.notes}</div>}
       </>}
-      {v.outcome && <div dir="auto" style={{ fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{v.outcome.kind === 'submitted' ? v.outcome.proof : v.outcome.reason}</div>}
+      {outcomeText && <div dir="auto" style={{ fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{outcomeText}</div>}
       {v.steps.map((s) => <StepRow key={s.id} step={s} opportunityId={v.id} live={live} editable={editable} busy={busy} save={save} start={start} />)}
-      {live && <AddStep opportunityId={v.id} closes={v.closes} busy={busy} save={save} />}
+      {live && <AddStep opportunityId={v.id} lastDay={v.day} busy={busy} save={save} />}
       {alert}
       {box === 'submitted' && unfinished.length > 0 && <div role="status" style={{ fontSize: 12, color: 'var(--cth-ink-900)' }}><span style={chip(RISK_COLOR.atRisk)}>{t('opportunities.stillOpen')}</span> {unfinished.map((s) => s.title).join(', ')}</div>}
       {box ? (
@@ -165,6 +168,7 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
           busy={busy}
           placeholder={t(`opportunities.${box}Placeholder`)}
           sendLabel={t(`opportunities.${box}Send`)}
+          allowEmpty={noteOptional}
           busyLabel={t('opportunities.saving')}
           autoFocus
         >
@@ -288,7 +292,7 @@ function DayInput({ value, label, disabled, onCommit }: { value: string; label?:
   );
 }
 
-function AddStep({ opportunityId, closes, busy, save }: { opportunityId: string; closes: string; busy: boolean; save: Save }) {
+function AddStep({ opportunityId, lastDay, busy, save }: { opportunityId: string; lastDay: string; busy: boolean; save: Save }) {
   const { t } = useTranslation();
   const words = useWords();
   const rtl = useRtl();
@@ -313,7 +317,7 @@ function AddStep({ opportunityId, closes, busy, save }: { opportunityId: string;
         <option value="human">{words.holder('human')}</option>
         <option value="camp">{words.holder('camp')}</option>
       </select>
-      <input type="date" aria-label={t('opportunities.stepDue')} max={closes} value={due} onChange={(e) => setDue(e.target.value)} style={field} />
+      <input type="date" aria-label={t('opportunities.stepDue')} max={lastDay} value={due} onChange={(e) => setDue(e.target.value)} style={field} />
       <PixelButton size="sm" disabled={busy || !title.trim()} onClick={() => void add()}>{t('opportunities.addStep')}</PixelButton>
     </div>
   );
@@ -324,14 +328,20 @@ function EntryForm({ view: v, onClose, onSaved }: { view?: OpportunityView; onCl
   const { t } = useTranslation();
   const rtl = useRtl();
   const { save, busy, alert } = useSave(onSaved);
-  // Frozen at open, as in StepForm.
-  const [was] = useState({ title: v?.title ?? '', closes: v?.closes ?? '', url: v?.url ?? '', project: v?.project ?? '', notes: v?.notes ?? '' });
+  // Frozen at open, as in StepForm. `day` is the closing day, or Camp's target when none is published.
+  const [was] = useState({ title: v?.title ?? '', day: v?.day ?? '', url: v?.url ?? '', project: v?.project ?? '', notes: v?.notes ?? '' });
   const [draft, setDraft] = useState(was);
+  const wasUndated = !!v && !v.closes;
+  const [undated, setUndated] = useState(wasUndated);
   const set = (key: keyof typeof was) => (e: { target: { value: string } }) => setDraft((d) => ({ ...d, [key]: e.target.value }));
-  const ready = !!draft.title.trim() && !!draft.closes;
+  const ready = !!draft.title.trim() && !!draft.day;
   const send = async () => {
     if (!ready) return;
-    const changed = Object.fromEntries(Object.entries(draft).filter(([k, value]) => value.trim() !== was[k as keyof typeof was]));
+    const { day, ...texts } = Object.fromEntries(Object.entries(draft).filter(([k, value]) => value.trim() !== was[k as keyof typeof was]));
+    const dated = day !== undefined || undated !== wasUndated
+      ? (undated ? { closes: UNKNOWN_CLOSES, decideBy: draft.day } : { closes: draft.day })
+      : {};
+    const changed = { ...texts, ...dated };
     if (!Object.keys(changed).length || await save({ ...(v ? { id: v.id } : {}), ...changed })) onClose();
   };
   return (
@@ -341,7 +351,8 @@ function EntryForm({ view: v, onClose, onSaved }: { view?: OpportunityView; onCl
     >
       <input autoFocus dir={rtl ? 'auto' : undefined} value={draft.title} placeholder={t('opportunities.titlePlaceholder')} aria-label={t('opportunities.titlePlaceholder')} onChange={set('title')} style={field} />
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>{t('opportunities.closesLabel')}<input type="date" value={draft.closes} onChange={set('closes')} style={field} /></label>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>{t(undated ? 'opportunities.targetLabel' : 'opportunities.closesLabel')}<input type="date" value={draft.day} onChange={set('day')} style={field} /></label>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}><input type="checkbox" checked={undated} onChange={(e) => setUndated(e.target.checked)} style={{ margin: 0 }} />{t('opportunities.noClosingDate')}</label>
         <input value={draft.url} placeholder={t('opportunities.linkPlaceholder')} aria-label={t('opportunities.linkPlaceholder')} onChange={set('url')} style={{ ...field, flex: '1 1 160px' }} />
         {v && <input dir={rtl ? 'auto' : undefined} value={draft.project} placeholder={t('opportunities.projectPlaceholder')} aria-label={t('opportunities.projectPlaceholder')} onChange={set('project')} style={{ ...field, flex: '1 1 120px' }} />}
       </div>

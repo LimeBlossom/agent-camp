@@ -2,14 +2,13 @@
 // Every place a result for a head is routed onward asks dropSentBackWork first (test/sent-back-work.test.cjs).
 import type { HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
-import { gateOriginsOf } from './gateResolution';
+import { gateOriginsOf, gateResolutionsOf, resolvedFromChain } from './gateResolution';
+import type { MergeReviewFinding } from './mergeReview';
 import { evidenceSupplied } from './limeFailedAsk';
+import { sendBackMark, smallCardSkipsReview } from './claudeCardState';
 import { mergesOf } from './reviewVerdicts';
 
-/** Which send-back was the card's latest when a piece of work was queued. */
-export function sendBackMark(card: HiveTask): string {
-  return `${card.sendBacks ?? 0}:${card.sentBackHead?.at ?? ''}`;
-}
+export { sendBackMark };
 
 /** A card's ~/.claude files live outside its branch, so new ones are new work at an unmoved git head (card 729). */
 const claudeFiles = (card: HiveTask): string => card.claudeChange?.files ?? '';
@@ -28,6 +27,29 @@ export function claudeAnsweredSendBack(card: HiveTask): boolean {
 export function claudeAnswer(card: HiveTask): Partial<HiveTask> {
   return card.sentBackHead && claudeMovedSinceSendBack(card) ? { sentBackHead: { ...card.sentBackHead, claudeAccepted: claudeFiles(card) } } : {};
 }
+
+/** The open blocking merge-review findings on a head sent back with no code change. No new head brings a new merge
+ *  review, so the card's review of that head is the one that judges them. */
+export function sentBackFindings(hive: HiveManager, card: HiveTask, repo: string | undefined, head: string | undefined): MergeReviewFinding[] {
+  const sent = card.sentBackHead;
+  if (!sent?.noCodeChange || sent.head !== head || !repo) return [];
+  // A head the merge gate resolved stands on the review of the head it came from (approvedMerge.ts).
+  return [head, ...resolvedFromChain(gateResolutionsOf(card), head)].flatMap((h) => hive.mergeReviewer?.openBlocking?.(repo, h) ?? []);
+}
+
+/** Whether the card was sent back and no reviewer's accept covers exactly `head`, so a held merge ask for it stays off
+ *  ASK ME. A card that gets no review (no reviewer on the floor, or a small card that skips review) waits for none. The accept comes from
+ *  the review the worker's done opens; the Boss can also withdraw the ask. */
+export function awaitsAccept(hive: HiveManager, card: HiveTask, head: string): boolean {
+  if (!card.sentBackHead || claudeAnsweredSendBack(card) || !hive.reviewFlowOn()) return false;
+  if (smallCardSkipsReview(card)) return false;
+  const accepted = card.reviewPassed?.head;
+  return !accepted || !gateOriginsOf(card, head).includes(accepted);
+}
+
+/** The mark of a held merge ask that one of Camp's own fix rounds keeps: queued for that round, with no send-back time,
+ *  so it waits while the head is unanswered and goes on once the review accepts it. */
+export const fixRoundMark = (sendBacks: number): string => `${sendBacks}:`;
 
 /** Whether `head` is the card's sent-back head or an ancestor of it, with nothing since that lets it back. */
 export function coversSentBack(hive: HiveManager, card: HiveTask, head: string, dir?: string): boolean {
@@ -106,6 +128,9 @@ function answersSendBack(hive: HiveManager, card: HiveTask, sent: NonNullable<Hi
 export function sentBackUnanswered(hive: HiveManager, before: HiveTask, after: HiveTask): boolean {
   const sent = before.sentBackHead;
   if (!sent || claudeAnsweredSendBack(before)) return false;
+  // Lime's yes to merging the very head, given after it was sent back, is newer than the send-back.
+  const yes = before.limeApproval;
+  if (yes?.head === sent.head && Date.parse(yes.answeredAt) > Date.parse(sent.at)) return false;
   let unknown: string | undefined;
   const entries = new Map([...acceptedHeads(before), ...acceptedHeads(after)].map((e) => [`${e.head} ${e.source ?? ''} ${e.repo ?? ''}`, e]));
   for (const entry of entries.values()) {
@@ -131,6 +156,10 @@ export interface QueuedWork {
   mark?: string;
 }
 
+/** Review steps go on at a head sent back with no code change: that head is what the next review judges. The merge kinds
+ *  stay dropped, since an accept from before the send-back must not land it. */
+const REVIEW_KINDS: ReadonlySet<SentBackWorkKind> = new Set<SentBackWorkKind>(['review-open', 'review-send-back', 'review-accept', 'review-boss-ask']);
+
 const logged = new WeakMap<HiveManager, Set<string>>();
 
 /** True the first time this hive sees `key`, so a check that runs again logs one row. */
@@ -153,6 +182,10 @@ export function dropSentBackWork(hive: HiveManager, what: SentBackWorkKind, work
   if (work.mark === now) return false;
   if (what === 'review-open' && claudeMovedSinceSendBack(card)) return false;
   const sent = card.sentBackHead;
+  // An accept cleared the head and nothing was sent back after it: the marks differ only by the cleared time.
+  if (!sent && work.mark?.split(':')[0] === String(card.sendBacks ?? 0)) return false;
+  // A marked piece that gets here was queued before this send-back, so it stays dropped: an earlier verdict is no new one.
+  if (sent?.noCodeChange && work.mark === undefined && work.head === sent.head && REVIEW_KINDS.has(what)) return false;
   const since = work.mark !== undefined;
   // Sent back after the work was queued with no head on record for it: nothing shows the work is newer.
   const unrecorded = since && (!work.head || !sent || work.mark?.slice(work.mark.indexOf(':') + 1) === sent.at);

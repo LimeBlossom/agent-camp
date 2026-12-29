@@ -177,11 +177,21 @@ The operator can add this setting to Camp's `config.json`:
   "poolAssignment": {
     "authorizedPokeCampCardId": "boss-approved-canary-id",
     "workers": {
-      "worker-id": { "kinds": ["code", "research"], "projects": ["PokeCamp"] }
+      "general-id": { "kinds": ["code", "research"], "projects": { "except": ["Vault"] } },
+      "specialist-id": { "kinds": ["code"], "projects": ["PokeCamp"] }
     }
   }
 }
 ```
+
+`projects` as `{"except": [...]}` takes every project in `projects.json` but
+those, so a new project needs no edit. A list takes only those. Camp rewrites old
+lists once, after copying `config.json` to `config.json.before-pool-projects`: a
+worker whose role has its own `roles` entry keeps its list, and any other
+excludes what its list lacked. When no worker could ever start a waiting card, or
+the pass or one of its side steps fails, the Boss is mailed. A cause mails again
+when another card joins it, and otherwise every `unservableRepeatHours` (a
+`poolAssignment` number, default 24, at least 1) while it stands.
 
 - To run the packaged canary, get the Boss's serial-slot release, allowlist an
   eligible dormant worker and authorize the exact PokeCamp card ID. Create the
@@ -209,7 +219,7 @@ manual handoff for work with progress.
   and keep running (guarded by `stop_hook_active` + cursor); hook events stream to
   the renderer to drive avatars.
 - **Phase 2 — God mode** ✅: the god agent auto-spawns into Michael's room
-  (`desk-ceo` reserved) and, on a fresh spawn, is started with `/remote-control`
+  (`desk-ceo` reserved) and, on a fresh spawn, is started with Claude's `--remote-control` launch flag
   (best-effort) plus an orientation prompt so it begins running the floor on its
   own. The router routes `to:"human"` traffic to the god (the human's proxy);
   there is no separate approval queue — human-in-the-loop is native to each

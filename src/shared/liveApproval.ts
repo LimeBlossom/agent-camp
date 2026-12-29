@@ -15,13 +15,16 @@ export function rebaseOwed(pending: unknown): boolean {
   return isRaw(pending) && !pending.doneAt;
 }
 
+/** Whether the Boss holds the card. The migration's own triage (`MIGRATED_ASK_NOTE`, or no reason) is not a hold. */
+export function bossHeld(card: unknown): card is Raw & { bossTriage: Raw } {
+  return isRaw(card) && isRaw(card.bossTriage) && typeof card.bossTriage.reason === 'string' && card.bossTriage.reason !== MIGRATED_ASK_NOTE;
+}
+
 /** Whether the Boss has held the card since Lime approved it. The approval stands, but the merge waits until the hold is
- *  lifted. The migration's own triage (`MIGRATED_ASK_NOTE`, or no reason) is not one. */
+ *  lifted. */
 export function bossHeldSinceApproval(card: unknown): boolean {
-  if (!isRaw(card) || !isRaw(card.bossTriage) || !isRaw(card.limeApproval)) return false;
-  const { at, reason } = card.bossTriage;
-  if (typeof reason !== 'string' || reason === MIGRATED_ASK_NOTE) return false;
-  return Date.parse(String(at)) >= Date.parse(String(card.limeApproval.answeredAt ?? ''));
+  if (!bossHeld(card) || !isRaw(card.limeApproval)) return false;
+  return Date.parse(String(card.bossTriage.at)) >= Date.parse(String(card.limeApproval.answeredAt ?? ''));
 }
 
 /** Lime's approving answer when the card's recorded approval still stands for its approveAction, else undefined. A closed

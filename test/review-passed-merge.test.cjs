@@ -10,6 +10,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { stageCampSuite } = require('../test-support/camp-merge-suite.cjs');
 const { logText } = require('../test-support/hive-log.cjs');
 
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
@@ -325,4 +326,108 @@ test('cleanup on: a branch rebased after the review and picked with drifted cont
   assert.equal(f.hive.tasks().tasks.find((x) => x.id === 'c').status, 'done');
   assert.match(git('-C', repos.repo, 'cherry', TARGET, BRANCH), /^\+ /m, 'the drifted context leaves a commit with no patch-id twin');
   assert.ok(!fs.existsSync(repos.wt), JSON.stringify(f.log().filter((r) => /cleanup/.test(r.kind))));
+});
+
+// ── A passed review survives its card's wait ─────────────────────────────────
+const UNTIL = '2099-01-01T00:00:00Z';
+const PARK = { kind: 'date', until: UNTIL, at: '2026-11-30T00:00:00Z' };
+const pooled = { status: 'doing', assignment: 'pool', tokens: TOKENS };
+const campFloor = async (t, repos, card) => {
+  const f = await floor(t, repos, { card });
+  f.hive.setFfMergeDeps({ repos: { Camp: repos.repo } });
+  return f;
+};
+const patch = (f, fields) => f.hive.writeTasks(f.hive.tasks().tasks.map((c) => (c.id === 'c' ? { ...c, ...fields } : c)));
+
+test('an accepted card parked by its worker keeps the review and merges at the same head after the park', { timeout: 120000 }, async (t) => {
+  const repos = makeRepos(t);
+  stageCampSuite(repos.wt);
+  git('-C', repos.wt, 'add', 'test');
+  git('-C', repos.wt, 'commit', '-q', '-m', 'suite');
+  const f = await campFloor(t, repos, pooled);
+  patch(f, { workerWait: PARK });
+  assert.equal(f.get().releasedBy, 'w1', 'the park released the card to the pool');
+  await f.hive.settleStalePassedReviews();
+  assert.equal(f.get().reviewPassed?.head, f.reviewed, 'the review stays while parked');
+  patch(f, { workerWait: undefined });
+  await f.hive.settleStalePassedReviews();
+  assert.equal(f.get().assignee, 'w1');
+  await f.workerDone(`c: branch ${BRANCH} @ ${f.reviewed} onto ${TARGET}.\n${GREEN}`);
+  // The replayed done runs the Camp suite off the router pass.
+  while (f.get().status !== 'done' && !t.signal.aborted) { await new Promise((r) => setImmediate(r)); await f.hive.routeSettled(); }
+  assert.equal(f.get().status, 'done', 'merged with no new review');
+  assert.equal(f.head(), f.reviewed);
+});
+
+for (const [name, wait] of [
+  ['a boss-triage hold', { bossTriage: { at: '2026-11-30T00:00:00Z', reason: 'held' } }],
+  ['an open ask', { humanQA: [{ q: 'ship it?', askedAt: '2026-11-30T00:00:00Z' }] }],
+  ['an unfinished dependency', { dependsOn: ['other'] }]
+]) {
+  test(`an accepted pool card with ${name} keeps its review`, async (t) => {
+    const repos = makeRepos(t);
+    const f = await campFloor(t, repos, { status: 'todo', assignment: 'pool', assignee: '' });
+    f.hive.writeTasks([...f.hive.tasks().tasks.map((c) => ({ ...c, ...wait })), { id: 'other', title: 'Other', status: 'todo', project: 'PokeCamp' }]);
+    await f.hive.settleStalePassedReviews();
+    assert.equal(f.get().reviewPassed?.head, f.reviewed);
+  });
+}
+
+for (const [name, wait, over] of [
+  ['a boss-triage hold', { bossTriage: { at: '2026-11-30T00:00:00Z', reason: 'held' } }, { bossTriage: undefined }],
+  ['an open ask', { humanQA: [{ q: 'ship it?', askedAt: '2026-11-30T00:00:00Z' }] }, { humanQA: [{ q: 'ship it?', askedAt: '2026-11-30T00:00:00Z', a: 'yes', answeredAt: '2026-11-30T01:00:00Z' }] }],
+  ['an unfinished dependency', { dependsOn: ['other'] }, { dependsOn: [] }]
+]) {
+  test(`when ${name} ends on an ownerless accepted card, the branch holder gets it back with the review`, async (t) => {
+    const repos = makeRepos(t);
+    const f = await campFloor(t, repos, { status: 'todo', assignment: 'pool', assignee: '' });
+    f.hive.writeTasks([...f.hive.tasks().tasks.map((c) => ({ ...c, ...wait })), { id: 'other', title: 'Other', status: 'todo', project: 'PokeCamp' }]);
+    patch(f, over);
+    await f.hive.settleStalePassedReviews();
+    assert.equal(f.get().assignee, 'w1');
+    assert.equal(f.get().reviewPassed?.head, f.reviewed);
+  });
+}
+
+test('a landed review that leaves steps to do is cleared, not handed back', async (t) => {
+  const repos = makeRepos(t);
+  const f = await campFloor(t, repos, pooled);
+  patch(f, { steps: [{ title: 'tests', kind: 'code' }, { title: 'implement', kind: 'code' }], workerWait: PARK });
+  git('-C', repos.repo, 'update-ref', `refs/heads/${TARGET}`, f.reviewed);
+  patch(f, { workerWait: undefined, assignee: '' });
+  f.hive.writeTasks(f.hive.tasks().tasks.map((c) => (c.id === 'c' ? { ...c, status: 'todo', assignee: '', releasedBy: 'w1' } : c)));
+  await f.hive.settleStalePassedReviews();
+  assert.equal(f.get().reviewPassed, undefined);
+});
+
+test('a park that ends while its worker is off keeps the review until the worker is back', async (t) => {
+  const repos = makeRepos(t);
+  const f = await campFloor(t, repos, pooled);
+  let off = true;
+  f.hive.setPoolWorkerUnavailableSource((id) => off && id === 'w1');
+  patch(f, { workerWait: PARK });
+  patch(f, { workerWait: undefined });
+  await f.hive.settleStalePassedReviews();
+  assert.equal(f.get().reviewPassed?.head, f.reviewed);
+  off = false;
+  await f.hive.settleStalePassedReviews();
+  assert.equal(f.get().assignee, 'w1');
+  assert.equal(f.get().reviewPassed?.head, f.reviewed);
+});
+
+test('a park that ends while its worker is busy keeps the review until the worker is free again', async (t) => {
+  const repos = makeRepos(t);
+  const f = await campFloor(t, repos, pooled);
+  f.hive.setLiveAgentSource(() => ['w1']);
+  patch(f, { workerWait: PARK });
+  const next = { id: 'next', title: 'Next', status: 'doing', assignee: 'w1', assignment: 'pool', project: 'PokeCamp', kind: 'code' };
+  f.hive.writeTasks([...f.hive.tasks().tasks, next]);
+  patch(f, { workerWait: undefined });
+  await f.hive.settleStalePassedReviews();
+  assert.equal(f.get().reviewPassed?.head, f.reviewed, 'kept while the worker is busy');
+  assert.ok(!f.get().assignee);
+  f.hive.writeTasks(f.hive.tasks().tasks.map((c) => (c.id === 'next' ? { ...c, status: 'done' } : c)));
+  await f.hive.settleStalePassedReviews();
+  assert.equal(f.get().assignee, 'w1', 'given back once free');
+  assert.equal(f.get().reviewPassed?.head, f.reviewed);
 });

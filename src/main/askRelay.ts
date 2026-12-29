@@ -14,6 +14,7 @@ import { heldVisualAnswer } from '../shared/visualAsk';
 import { classifyApproveAnswer, classifyAskAnswer } from './approvedMerge';
 import { isQuestionAnswer } from '../shared/askAnswerClass';
 import { readArchive } from '../shared/doneArchiveRead';
+import { withoutConfigDiff } from './claudeConfigApply';
 
 export const ASK_ANSWERS_DIR = 'ask-answers';
 /** Provenance on a relayed humanQA entry, so the Boss can tell it from one Lime typed in the UI. */
@@ -134,6 +135,10 @@ export function writeAskAnswer(
   if (via === BOSS_CHAT_VIA && !approveAsked(card, open.q) && classifyApproveAnswer(answer) === 'approve') {
     return { ok: false, error: `card ${cardId}: its open ASK ME is not an approve or tokens ask, so an approval word records nothing; answer with the choice or text the question asked for` };
   }
+  // Card 650: a claude-config diff is approved only by Lime on their own surface; relayed words never stand in for them.
+  if (open.configChange !== undefined && (recorded || (via === RELAY_VIA && classifyAskAnswer(open, answer) === 'approve'))) {
+    return { ok: false, error: `card ${cardId}: a claude-config ask is approved only by Lime on the ASK ME card, not by relayed or recorded words` };
+  }
   const relay: RelayedAnswer = { cardId, q: open.q, answer, via, source, relayedAt: now.toISOString(), ...(askedAt ? { askedAt } : {}) };
   const dir = path.join(hiveRoot, ASK_ANSWERS_DIR);
   fs.mkdirSync(dir, { recursive: true });
@@ -200,7 +205,8 @@ export function applyAskAnswers(hiveRoot: string, deps: ApplyDeps): number {
       continue;
     }
     // A question is not an answer (card 656): the ask stays open and the router mails it to the Boss.
-    if (!isQuestionAnswer(open, relay.answer)) {
+    // The Boss already read Lime's words as the answer, so its own answer_ask is always recorded.
+    if (relay.via === BOSS_CHAT_VIA || !isQuestionAnswer(open, relay.answer)) {
       const answeredAt = new Date().toISOString();
       // An untargeted answer settles identical open copies of the question; a targeted one answers only its entry.
       const qa = answerOpenAsks(card.humanQA as QA[], open, { a: relay.answer, answeredAt, via: relay.via, relayedFrom: relay.source }, !relay.askedAt);
@@ -220,6 +226,6 @@ export function rejectionMail(relay: RelayedAnswer, reason: string): { subject: 
     : `A session outside the hive (${relay.source || 'unknown folder'}) relayed Lime's answer through camp-propose answer_ask`;
   return {
     subject: `Relayed ASK ME answer not applied: ${relay.cardId}`,
-    body: `${from}, but ${reason}.\nQ: ${relay.q}\nA: ${relay.answer}\nApply it by hand if it still holds.`
+    body: `${from}, but ${reason}.\nQ: ${withoutConfigDiff(relay.q)}\nA: ${relay.answer}\nApply it by hand if it still holds.`
   };
 }

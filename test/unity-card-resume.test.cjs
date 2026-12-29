@@ -358,3 +358,91 @@ test('no-progress alert: a card with a Unity request queued or running is not pe
   assert.deepEqual(waiting?.taskIds, ['c2'], 'only the card that is not waiting on a run is pending');
   assert.equal(noProgressPendingWork('a1', tasks.slice(0, 1), [], new Set(['c1'])), null, 'nothing else pending: no alert');
 });
+
+// A worker with several active cards names none: the card is read off the project's worktree.
+const A = 'task-20261205151845-92';
+const B = 'task-20261205151845-925';
+const C = 'task-20261205151845-930';
+const RUN = { executeMethod: 'Probe.Run', args: ['-quit'] };
+const held = (over = {}) => Object.fromEntries([A, B, C].map((id) => [id, { id, assignee: 'a1', status: 'doing', notes: '', ...over[id] }]));
+const onBranch = (dir, branch) => {
+  fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.git', 'HEAD'), branch ? `ref: refs/heads/${branch}\n` : 'a'.repeat(40) + '\n');
+};
+const linkedIn = (f, name) => JSON.parse(fs.readFileSync(path.join(f.queue, '.done', name), 'utf8')).cardId;
+const derived = (f) => f.logs.filter((e) => e.kind === 'unity-card-derived').map((e) => e.cardId);
+
+/** Runs one unnamed request and checks it was run for `card`. */
+async function runsFor(f, card, body = {}) {
+  const out = await f.broker.handle('a1', f.request('named-none.json', { ...RUN, ...body }));
+  assert.equal(out.result.ok, true, JSON.stringify(out.result));
+  assert.equal(linkedIn(f, 'named-none.json'), card);
+  assert.deepEqual(derived(f), [card]);
+  assert.equal(f.store[card].status, 'todo');
+}
+
+async function refused(f, ...says) {
+  const out = await f.broker.handle('a1', f.request('refused.json', RUN));
+  assert.equal(out.result.ok, false);
+  for (const s of says) assert.match(out.result.reason, s);
+  assert.equal(f.resumes.length, 0);
+  assert.deepEqual(derived(f), []);
+}
+
+test('several active cards: the branch of the worktree names the card', LINUX, async (t) => {
+  const f = fixture(t, { cards: held() });
+  // A linked worktree: .git is a file and the request names a project below its root.
+  const tree = path.dirname(f.proj);
+  const gitdir = path.join(tree, '..', 'repo', '.git', 'worktrees', 'ws');
+  fs.mkdirSync(gitdir, { recursive: true });
+  fs.writeFileSync(path.join(gitdir, 'HEAD'), `ref: refs/heads/a1/${B}\n`);
+  fs.writeFileSync(path.join(tree, '.git'), `gitdir: ${gitdir}\n`);
+  await runsFor(f, B);
+});
+
+test('several active cards: a recorded branch wins over a card id in the branch name', LINUX, async (t) => {
+  const f = fixture(t, { cards: held({ [C]: { testsReady: { branch: `a1/${A}` } } }) });
+  onBranch(f.proj, `a1/${A}`);
+  await runsFor(f, C);
+});
+
+test('several active cards: a recorded worktree names the card', LINUX, async (t) => {
+  const f = fixture(t, { cards: held() });
+  f.store[C].testsReady = { worktree: f.proj };
+  onBranch(f.proj, null);
+  await runsFor(f, C);
+});
+
+test('several active cards: the card number in the worktree folder names the card', LINUX, async (t) => {
+  const f = fixture(t, { cards: held() });
+  const proj = unityProject(path.join(path.dirname(f.proj), 'Game-925'));
+  onBranch(proj, 'spare');
+  await runsFor(f, B, { project: proj });
+});
+
+test('several active cards: the capture carries the card of the worktree', LINUX, async (t) => {
+  const f = fixture(t, { cards: held() });
+  onBranch(f.proj, `a1/${B}`);
+  const seen = [];
+  f.broker.captures.prepare = (req) => { seen.push(req.cardId); return null; };
+  await f.broker.handle('a1', f.request('capture.json', RUN));
+  assert.equal(seen[0], B);
+});
+
+test('several active cards: two matches are refused and both are named', LINUX, async (t) => {
+  const f = fixture(t, { cards: held({ [A]: { branch: 'a1/shared' }, [C]: { resolvedBranch: 'a1/shared' } }) });
+  onBranch(f.proj, 'a1/shared');
+  await refused(f, new RegExp(`matches ${A} and ${C}`), /a1\/shared/, /add "cardId"/);
+});
+
+test('several active cards: no match is refused and the branch is named', LINUX, async (t) => {
+  const f = fixture(t, { cards: held() });
+  onBranch(f.proj, 'a1/something-else');
+  await refused(f, /3 active cards/, /branch a1\/something-else/, /names none of them/, /add "cardId"/);
+});
+
+test('several active cards: a blocked card the worktree names still needs a typed cardId', LINUX, async (t) => {
+  const f = fixture(t, { cards: held({ [B]: blockedCard(B) }) });
+  onBranch(f.proj, `a1/${B}`);
+  await refused(f, new RegExp(`your card ${B} is blocked: pass cardId`));
+});

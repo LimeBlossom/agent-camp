@@ -10,21 +10,21 @@
 import { isLocalModel } from './localEngine';
 import { currentStep, stepLabel, type CurrentStep, type StepsCard } from '../shared/cardSteps';
 import { entryLabel, parseModelEntry, sameEntry, type AgentModelEntry } from '../shared/modelEntry';
-import { walkMayFallToClaude, type AgentWalk } from '../shared/modelTiers';
+import { imageOnlyAway, walkMayFallToClaude, type AgentWalk } from '../shared/modelTiers';
 import { describeReservation, reservationCovers } from '../shared/reservations';
 import { isSonnetOrBelow, type NoSonnetWork } from '../shared/noSonnet';
 import { balanceEngines, type Candidate, type EngineReadings, type EngineThresholds } from './engineChoice';
 import type { ModelTiers } from '../shared/modelTiers';
 import type { PinSource } from './modelSwitch';
 import { buildModelPick } from './modelPick';
-import { escalationLedger, hardStepEntry, hardStepEntryHasRoom, pickAgentEntry, pinOutrankedBy, type TierPick } from './tierPick';
+import { cardEngineIneligible, cardEngineNote, escalationLedger, hardStepEntry, hardStepEntryHasRoom, pickAgentEntry, pinOutrankedBy, type TierPick } from './tierPick';
 
 export interface AgentPickRequest {
   agentId: string;
   isGod: boolean;
   /** The engine the agent last ran on. */
   current?: AgentModelEntry;
-  /** False to skip the boss mail for an ignored reserved pin (a silent pick, e.g. the agent-sdk wake). Default true. */
+  /** False to skip the boss mail for an ignored agent pin (a silent pick, e.g. the agent-sdk wake). A card's own engine is reported either way. Default true. */
   report?: boolean;
   /** The agent has a live session now: a pick that differs from it is decided once and applies at its next fresh start (card 1919). */
   live?: boolean;
@@ -61,7 +61,7 @@ export interface AgentPickDeps {
   cloneRefusal?(agentId: string, cardId: string): { error: string; kind: string } | null;
   /** Write a line on a card: a writing step that could not start on the writing model. */
   noteCard?(cardId: string, note: string): void;
-  /** Tell the Boss a pin was ignored because a reservation keeps its engine from this step. */
+  /** Tell the Boss an agent's pin or a card's engine was set aside for this step, and why. */
   reportPin(agentId: string, text: string): void;
   /** Extra fields for the ledger row. */
   ledgerExtras?(agentId: string, entry: AgentModelEntry | null, walk: AgentWalk): Record<string, unknown>;
@@ -152,9 +152,18 @@ export function createAgentPicker(deps: AgentPickDeps) {
     deps.reportPin(agentId, `${agentId}'s ${pin.source} pin to ${entryLabel(pin.entry)} was ignored at its fresh start: ${where}, and ${describeReservation(r)}. The pin is left in place and applies again on a step of a reserved kind; clearing it is Lime's call.`);
   }
 
+  /** Once per card, engine and reason, so steps that refuse the pin alike send one mail. */
+  function reportIneligibleCardEngine(agentId: string, engine: AgentModelEntry, why: string, pick: TierPick, step: CurrentStep | null, cardId?: string): void {
+    const key = `card-engine|${cardId ?? agentId}|${entryLabel(engine)}|${why}`;
+    if (reported.has(key)) return;
+    reported.add(key);
+    const outcome = pick.entry ? `picked ${entryLabel(pick.entry)} instead` : 'has no model to start on and waits';
+    deps.reportPin(agentId, `${cardId ?? 'its card'} is pinned to ${entryLabel(engine)}, but ${agentId} cannot use it on ${step ? stepLabel(step) : 'the current step'}: ${why}. ${agentId} ${outcome}. The pin stays on the card and applies again on a step that allows it.`);
+  }
+
   /** The first Claude fallback entry with room, as a pick; null when none has. */
   function claudeRoom(agentId: string, pick: TierPick, walk: AgentWalk, candidateOf: (e: AgentModelEntry) => Candidate): TierPick | null {
-    const list = (deps.fallback?.(agentId) ?? []).filter((e) => !walk.reservedAway.some((r) => reservationCovers(r, e)));
+    const list = (deps.fallback?.(agentId) ?? []).filter((e) => !imageOnlyAway(walk, e) && !walk.reservedAway.some((r) => reservationCovers(r, e)));
     const cands = list.map(candidateOf);
     const p = cands.length ? balanceEngines(cands, deps.readings(), deps.now(), { thresholds: deps.thresholds?.() }) : null;
     return p && !p.full ? { entry: list[p.index], index: -1, quotaBlocked: false, reason: `${pick.reason}; fell back to Claude: ${p.reason}` } : null;
@@ -165,7 +174,7 @@ export function createAgentPicker(deps: AgentPickDeps) {
     const claude = claudeRoom(agentId, pick, walk, candidateOf);
     if (claude) return claude;
     const target = deps.limitTarget?.(agentId);
-    if (target && !(walk.noSonnet && isSonnetOrBelow(target)) && deps.usable(agentId, target)) {
+    if (target && !imageOnlyAway(walk, target) && !(walk.noSonnet && isSonnetOrBelow(target)) && deps.usable(agentId, target)) {
       return { entry: target, index: -1, quotaBlocked: false, reason: `${pick.reason}; kept the limit-switch target ${entryLabel(target)}` };
     }
     return pick;
@@ -204,14 +213,14 @@ export function createAgentPicker(deps: AgentPickDeps) {
     };
     const readings = deps.readings();
     const hard = walk.difficulty === 'hard';
-    const pinApplies = pin && !pinAway && (!hard || !!hardStepEntry(walk, pin.entry));
+    const pinApplies = pin && !pinAway && !imageOnlyAway(walk, pin.entry) && (!hard || !!hardStepEntry(walk, pin.entry));
     const cardEngineParsed = !isGod && typeof card?.engine === 'string' && card.engine.trim() ? parseModelEntry(card.engine) : null;
     const cardEngine = cardEngineParsed?.ok ? cardEngineParsed.entry : null;
     const cardEngineLabel = cardEngine ? entryLabel(cardEngine) : undefined;
 
     const memo = isGod ? undefined : memos.get(agentId);
     const hardMemo = hard && memo ? hardStepEntry(walk, memo.entry) : undefined;
-    if (memo && !pinApplies && (walkMayFallToClaude(walk) || memo.entry.provider !== 'claude' || walk.walk.some((w) => sameEntry(w.entry, memo.entry))) && memo.cardEngine === cardEngineLabel && memo.kind === step?.kind && memo.difficulty === step?.difficulty && memo.walkKey === key
+    if (memo && !pinApplies && (walkMayFallToClaude(walk) || memo.entry.provider !== 'claude' || walk.walk.some((w) => sameEntry(w.entry, memo.entry))) && memo.cardEngine === cardEngineLabel && (!cardEngine || memo.cardId === card?.id) && memo.kind === step?.kind && memo.difficulty === step?.difficulty && memo.walkKey === key
       && !!current && sameEntry(memo.entry, current)
       && (hard ? !!hardMemo && hardStepEntryHasRoom({ candidateOf, readings }, hardMemo) : deps.usable(agentId, memo.entry))) {
       const reason = `${label}; kept this session's pick from ${memo.cardId ?? 'its first start'}`;
@@ -221,10 +230,10 @@ export function createAgentPicker(deps: AgentPickDeps) {
       return { entry: memo.entry, quotaBlocked: false, reason, excluded, walk, kept: true };
     }
 
+    const cardEngineRefusal = cardEngine ? deps.exclusion?.(agentId, cardEngine) ?? undefined : undefined;
     let pick: TierPick = pickAgentEntry({
       walk, readings, nowMs: deps.now(), pin: pin?.entry ?? null, pinSource: pin?.source,
-      cardEngine, thresholds: deps.thresholds?.(), candidateOf,
-      cardEngineRefusal: cardEngine ? deps.exclusion?.(agentId, cardEngine) ?? undefined : undefined
+      cardEngine, thresholds: deps.thresholds?.(), candidateOf, cardEngineRefusal
     });
     const claudeOk = walkMayFallToClaude(walk);
     // A wait for the card's set engine takes no fallback: Lime chose that engine for the card.
@@ -232,6 +241,9 @@ export function createAgentPicker(deps: AgentPickDeps) {
     if (!hard && claudeOk && pick.quotaBlocked && !walk.blocked && !cardEngineWait) pick = waitFallback(agentId, pick, walk, candidateOf);
     // The local model ranks after the Claude fallback: it is kept only when no Claude entry has room either.
     else if (!hard && claudeOk && pick.entry && isLocalEntry(pick.entry)) pick = claudeRoom(agentId, pick, walk, candidateOf) ?? pick;
+    const engineRefused = cardEngine ? cardEngineIneligible(walk, cardEngine, cardEngineRefusal) : undefined;
+    // Sent on a silent pick too: a headless wake (report: false) is the only pick an agent-sdk worker makes.
+    if (cardEngine && engineRefused) reportIneligibleCardEngine(agentId, cardEngine, engineRefused, pick, step, card?.id);
     const outranked = pin ? pinOutrankedBy(walk, pin.entry) : undefined;
     if (pin && outranked && !cardEngineWait && pick.tier !== outranked && req.report !== false) reportEscalatedPin(agentId, pin, outranked, pick, step, card?.id);
     // A live session keeps its model when the pick differs: the change is decided once per step and applies at the next fresh start.
@@ -266,6 +278,15 @@ export function createAgentPicker(deps: AgentPickDeps) {
         reported.add(key);
         const why = walk.excluded.find((x) => sameEntry(x.entry, writing))?.reason;
         deps.noteCard?.(card.id, `Writing ${label} starts on ${entryLabel(pick.entry)}, not ${entryLabel(writing)}: ${why ?? pick.reason}`);
+      }
+    }
+    const skip = pick.cardEngineSkipped;
+    const note = skip ? cardEngineNote(skip, label) : null;
+    if (note && card?.id) {
+      const key = `card-engine|${card.id}|${note}`;
+      if (!reported.has(key)) {
+        reported.add(key);
+        deps.noteCard?.(card.id, note);
       }
     }
     deps.ledger({

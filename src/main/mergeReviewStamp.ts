@@ -1,5 +1,5 @@
 type StoredDone = { from: string; subject: string; body: string };
-type Review = { by: string; stage?: 'merge-review' | 'reviewer' | 'no-reviewer'; requestedAt: string; done?: StoredDone; doneAt?: number };
+type Review = { by: string; stage?: 'merge-review' | 'reviewer' | 'no-reviewer' | 'boss-held'; requestedAt: string; done?: StoredDone; doneAt?: number };
 
 /** The review to stamp when a done goes to merge review, or null to leave the card's stamp as it is.
  *  A done waiting on its merge stays in the outbox and is routed again on every router pass, and one card can

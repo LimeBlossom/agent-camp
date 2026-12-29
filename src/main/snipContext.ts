@@ -15,6 +15,9 @@
  * the result leaves this module, because it goes onto a card agents read.
  */
 import type { Rect } from '../shared/snip';
+import { redactSecrets } from '../shared/redactSecrets';
+
+export { redactSecrets };
 
 export interface StackWindow { id: string; x: number; y: number; width: number; height: number; viewable: boolean }
 
@@ -86,7 +89,6 @@ export const PRIVATE_PATH_PREFIXES: readonly string[] = [
 ];
 
 const WITHHELD = '[withheld: private folder]';
-const REDACTED = '[redacted]';
 
 /** `_NET_CLIENT_LIST_STACKING` window ids, bottom to top. */
 export function parseStackingIds(out: string): string[] {
@@ -150,25 +152,6 @@ export function classifyApp(app: { pid?: number; wmClass?: string[]; processName
   if (app.pid === campPid || classes.some((c) => CAMP_CLASSES.has(c))) return 'camp';
   if (classes.includes('unity') || app.processName === 'Unity' || classes.some((c) => c.startsWith(UNITY_HUB_EDITOR_CLASS_PREFIX))) return 'unity';
   return 'other';
-}
-
-const SECRET_WORD = '[\\w.-]*(?:token|secret|password|passwd|pwd|api[-_]?key|access[-_]?key|private[-_]?key|credentials?)[\\w.-]*';
-const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, `$1 ${REDACTED}`],
-  [/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED],
-  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, REDACTED],
-  [/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, REDACTED],
-  [/\bAKIA[0-9A-Z]{16}\b/g, REDACTED],
-  [/\bAIza[0-9A-Za-z_-]{35}/g, REDACTED],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, REDACTED],
-  // key=value / key: value, including -licensingToken=...
-  [new RegExp(`(${SECRET_WORD})(\\s*[=:]\\s*)("?)[^\\s"&]+`, 'gi'), `$1$2$3${REDACTED}`],
-  // --api-key value
-  [new RegExp(`(--?${SECRET_WORD})(\\s+)(?!-)(?!\\[redacted\\])\\S+`, 'gi'), `$1$2${REDACTED}`]
-];
-
-export function redactSecrets(text: string): string {
-  return SECRET_PATTERNS.reduce((t, [re, to]) => t.replace(re, to), text);
 }
 
 const namesPrivate = (text: string): boolean => PRIVATE_PATH_PREFIXES.some((p) => text.includes(p));

@@ -94,15 +94,14 @@ test('AskMeTab orders its list with the shared sortByDate on each card open ask,
   assert.doesNotMatch(TAB, /\.reverse\(\)/);
 });
 
-test('one stored-preference rule: newest unless oldest was chosen, on both views', () => {
+test('one stored-preference rule: newest unless oldest or priority was chosen, on both views', () => {
   const { askSortOrDefault } = tasksFilter;
   assert.equal(askSortOrDefault('oldest'), 'oldest');
   assert.equal(askSortOrDefault('newest'), 'newest');
   assert.equal(askSortOrDefault(null), 'newest');
   assert.equal(askSortOrDefault('bogus'), 'newest');
-  const { dateSortOrDefault } = tasksFilter;
-  assert.equal(dateSortOrDefault('priority'), 'newest', 'the phone rule ignores the desktop-only priority');
-  assert.ok(PHONE_PAGE.includes(dateSortOrDefault.toString()), 'phone page embeds the date-only rule');
+  assert.equal(askSortOrDefault('priority'), 'priority');
+  assert.ok(PHONE_PAGE.includes(askSortOrDefault.toString()), 'phone page embeds the shared rule');
   assert.match(TAB, /askSortOrDefault\(window\.localStorage\.getItem\(ASK_SORT_KEY\)\)/);
 });
 

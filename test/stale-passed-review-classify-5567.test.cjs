@@ -26,7 +26,7 @@ const onImplement = (f) => ({ tests: undefined, steps: TWO_STEPS, testsReady: { 
 const onTests = () => ({ tests: undefined, steps: TWO_STEPS });
 
 function ctx(f, { target = TARGET, repo = f.repo, workers = ['w1', 'w2'], off = [] } = {}) {
-  return { targetFor: () => ({ repo, target }), knownPoolWorkers: () => new Set(workers), isOff: (id) => off.includes(id) };
+  return { targetFor: () => ({ repo, target }), knownPoolWorkers: () => new Set(workers), isOff: (id) => off.includes(id), isArchived: () => false };
 }
 
 test('a landed review on a one-step card closes it', (t) => {

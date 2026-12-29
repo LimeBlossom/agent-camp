@@ -3,7 +3,7 @@
 import { classifyAskAnswer } from './askAnswerClass';
 
 // A backticked absolute path may hold spaces: ask_lime embeds a video that way, under whatever the hive path is.
-const VISUAL_ASK_MEDIA_RE = /!\[[^\]]*\]\([^)]+\)|`\/[^`\n]+\.(?:png|jpe?g|webp|mp4|webm)`|(?:^|[\s`("'\[])\/[^\s`)"'\]<>]+\.(?:png|jpe?g|webp|mp4|webm)(?=$|[\s`)"'\].,;:])/i;
+const VISUAL_ASK_MEDIA_RE = /!\[[^\]]*\]\([^)]+\)|`\/[^`\n]+\.(?:png|jpe?g|gif|webp|mp4|m4v|webm)`|(?:^|[\s`("'\[])\/[^\s`)"'\]<>]+\.(?:png|jpe?g|gif|webp|mp4|m4v|webm)(?=$|[\s`)"'\].,;:])/i;
 
 export function isVisualAskText(q: unknown): boolean {
   return typeof q === 'string' && VISUAL_ASK_MEDIA_RE.test(q);

@@ -421,3 +421,14 @@ test('reviewStatus: false, fixed and real-out-of-scope-with-a-follow-up-card sto
     assert.equal(state(), 'clean', verdict);
   }
 });
+
+for (const [name, flags, expected] of [['every blocking finding', [true, true], true], ['only one blocking finding', [true, false], undefined]]) {
+  test(`noCodeChange on ${name} is ${expected ? '' : 'not '}carried to the head's review status`, async () => {
+    const findings = flags.map((noCodeChange, i) => ({ severity: 'blocking', text: `finding ${i}`, noCodeChange }));
+    const stdout = `REVIEW_BEGIN\nfound\n\`\`\`json\n${JSON.stringify({ findings })}\n\`\`\`\nREVIEW_END\n`;
+    const s = setup({ runReview: async () => ({ ok: true, stdout }) });
+    const out = await s.r.reviewBranch({ repo: '/repo/camp', branch: 'b', head: 'h1' });
+    assert.deepEqual(out.blocking.map((f) => f.noCodeChange), flags.map((f) => f || undefined), JSON.stringify(s.logs));
+    assert.equal(s.r.reviewStatus('/repo/camp', 'h1').noCodeChange, expected);
+  });
+}

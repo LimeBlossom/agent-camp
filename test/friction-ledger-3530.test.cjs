@@ -21,7 +21,7 @@ const {
 } = loadTs('src/main/friction.ts');
 const { WORKER_MCP_TOOLS, handleWorkerToolCall } = loadTs('src/main/workerTools.ts');
 const { getCampMcpTools } = loadTs('src/main/campTools.ts');
-const { REVIEWER_ROLE } = loadTs('src/shared/reviewReport.ts');
+const { REVIEWER_ROLE } = loadTs('src/shared/agentRole.ts');
 
 const GOD = 'god-1';
 const WORKER = 'worker-1';

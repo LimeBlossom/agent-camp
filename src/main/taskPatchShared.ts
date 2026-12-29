@@ -7,6 +7,8 @@ import { type DifficultyRaised } from './claudeConfigFence';
 import { headOnBranch } from './approvedMerge';
 import { type WorkerNeedsLookup } from '../shared/poolCard';
 import { type HeldPieceRecord } from '../shared/heldPiece';
+import { type Opportunity } from '../shared/opportunities';
+import { type AgentModelEntry } from '../shared/modelEntry';
 
 /** One policy for appending a line to a card's notes: text joins with a newline, a list keeps its entries and gains the line,
  *  empty becomes the line. Any other shape returns undefined: the caller leaves the notes alone rather than overwrite them. */
@@ -49,14 +51,18 @@ export function isTaskAct(act: unknown): act is TaskAct {
 
 export type Raw = Record<string, unknown>;
 
+/** Why the card's current step cannot run an engine, or undefined when it can. */
+export type CardEngineBlock = (card: Raw, engine: AgentModelEntry) => string | undefined;
+
 /** Fields a worker may send for a card assigned to it. */
 const WORKER_FIELD_NAMES = ['id', 'status', 'notesAppend', 'result', 'nickname', 'brief', 'briefAppend', 'testsReady', 'stepDone', 'escalate', 'tokens', 'coverage', 'waitingOn', 'symptomCheck', 'cannotReproduce'] as const;
 // keepPriorResult is finish_card's, not patch_my_card's: the harness moves the replaced result to the notes (withAppends).
-export const WORKER_PATCH = new Set<string>([...WORKER_FIELD_NAMES, 'keepPriorResult']);
+// ruleCheck is the assignee's alone: the Boss cannot confirm a rule for the worker who changed its code (card 4946).
+export const WORKER_PATCH = new Set<string>([...WORKER_FIELD_NAMES, 'keepPriorResult', 'ruleCheck']);
 /** The video gate and review verdicts are the Boss's alone: a worker that could store them would pass its own close gate or judge findings on its own card. */
 const VIDEO_FIELDS = ['videoEvidence', 'noVideoReason'] as const;
 /** The Boss may also re-plan a card. */
-const REPLAN_FIELDS = ['title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'deadline', 'difficultyReason', 'effort', 'effortReason', 'engine', 'engineQuote', 'backlogQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'blind', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows', 'writingLoadAccept', 'captureGrant', 'triageResolved', 'owedQuestionSettled', 'owedQuestionSettled', 'waitUntil', 'blocksMergesOf', 'withdrawAsk'] as const;
+const REPLAN_FIELDS = ['title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'deadline', 'difficultyReason', 'effort', 'effortReason', 'engine', 'engineQuote', 'backlogQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'blind', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows', 'writingLoadAccept', 'playerTextAnswer', 'captureGrant', 'triageResolved', 'owedQuestionSettled', 'waitUntil', 'blocksMergesOf', 'withdrawAsk'] as const;
 /** Typed so the patch_card schema fails to compile while it lacks one of these. */
 export type BossPatchField = typeof WORKER_FIELD_NAMES[number] | typeof VIDEO_FIELDS[number] | typeof REPLAN_FIELDS[number];
 export const BOSS_PATCH = new Set<string>([...WORKER_FIELD_NAMES, ...VIDEO_FIELDS, ...REPLAN_FIELDS]);
@@ -90,6 +96,8 @@ export interface TaskMessageInput {
   ownerQuotaBlocked?: (id: string) => boolean;
   /** True when nothing can launch this agent (archived, SDK engine refused, no session): the Boss may not assign a card to it (card 2113). */
   agentOff?: (id: string) => boolean;
+  /** An edit that sets engine is refused while the card's current step cannot run it; unset skips the check. */
+  cardEngineBlock?: CardEngineBlock;
   /** The Boss's agent id. A card the Boss owns is released without a settled-owner check: the Boss is never a pool worker. */
   bossId?: string;
   /** How many pool workers the config lists. 0 refuses putting a card into the pool queue, since nothing would claim it; unset skips the check. */
@@ -106,6 +114,8 @@ export interface TaskMessageInput {
   testTitlesAt?: (worktree: string, branch: string, head: string) => string[] | undefined;
   /** The HEAD of a worktree, for the head a send-back rejects (card 2450); tests inject it. */
   worktreeHead?: (worktree: string, branch?: string) => string | undefined;
+  /** Finds an opportunity by id, one still queued included; without it an ask that names one is refused. */
+  findOpportunity?: (id: string) => Opportunity | undefined;
   /** Files the branch changes against its base; tests inject it. */
   branchFiles?: (worktree: string, branch: string, head: string, mergedShas?: string[]) => string[];
   /** Whether a path names an existing file (the videoEvidence check); defaults to the real filesystem. */

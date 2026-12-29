@@ -34,7 +34,7 @@ const NOT_QUEUED = {
   'hiveMerge.ts:sendBackForMergeReview': 'runs inside the approval it judges; a later result goes through holdApprovedRun',
   'hiveTaskMessages.ts:reworkFromPatch': 'the Boss asks for it now',
   'hiveRouting.ts:drainOutboxes': 'an agent asks for it now; a waiting done is dropped by deadDone',
-  'playerTextGate.ts:answerPlayerTextHold': 'Lime answers now'
+  'playerTextGate.ts:answerPlayerTextHold': 'the Boss asks for it now'
 };
 
 test('every routing sink asks whether the head was sent back', () => {

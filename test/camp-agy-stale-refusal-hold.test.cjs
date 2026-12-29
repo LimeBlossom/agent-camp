@@ -136,6 +136,7 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
       registry: () => ({ godId: 'pikachu', agents: { pikachu: { name: 'Pikachu', provider: 'claude', isGod: true } } }),
       tasks: () => ({ tasks: [] }),
       inbox: () => [],
+      wakingInbox: () => [], heldOff: () => false, heldOffCards: () => [], heldOffId: () => false,
       appendLog: (evt) => logged.push(evt),
       root: () => (refusalsPath ? path.dirname(refusalsPath) : null),
       send: (m) => { sent.push(m); }

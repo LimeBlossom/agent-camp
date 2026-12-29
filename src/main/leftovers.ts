@@ -271,6 +271,8 @@ export interface ScanOptions {
   /** Called as each part of the scan starts, so a scan that is stopped or slow names the part it was in. */
   onPhase?(phase: LeftoverPhase): void;
   copiesSinceMs?: number;
+  /** When given, only these entries are measured and returned. */
+  only?(path: string): boolean;
   /** The ledger: an open card naming a merged tree keeps it out of the safe list. */
   tasks?: readonly unknown[];
   /** Registered agents: one working in a merged tree keeps it out of the safe list. */
@@ -314,7 +316,7 @@ export async function scanLeftovers(
     mainOf.set(repo, mainRef);
     const remote = (await d.git(repo, ['remote', 'get-url', 'origin']))?.trim();
     if (remote) remoteOf.set(repo, remote);
-    const linked = wts.slice(1).filter((wt) => isDir(wt.path));
+    const linked = wts.slice(1).filter((wt) => isDir(wt.path) && (!opts.only || opts.only(wt.path)));
     const rs = def && linked.length ? await remoteState(d, repo, def) : null;
     for (const wt of linked) {
       const touched = await lastTouched(d, wt.path);
@@ -383,8 +385,9 @@ export async function scanLeftovers(
   }
 
   opts.onPhase?.('measuring sizes');
-  for (const l of out) l.sizeBytes = await d.sizeOf(l.path);
-  return out.sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
+  const kept = opts.only ? out.filter((l) => opts.only!(l.path)) : out;
+  for (const l of kept) l.sizeBytes = await d.sizeOf(l.path);
+  return kept.sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
 }
 
 function gb(bytes: number | null): string {
@@ -417,20 +420,46 @@ export function triageLeftovers(list: Leftover[], nowMs: number, quietMs = SAFE_
   return { safe, needsAudit, stale };
 }
 
+const tildeUnder = (home: string) => (p: string): string => (home && p.startsWith(home + '/') ? `~${p.slice(home.length)}` : p);
+const totalSize = (list: Leftover[]): string => gb(list.reduce((s, l) => s + (l.sizeBytes ?? 0), 0));
+
+function safeLine(l: Leftover, tilde: (p: string) => string): string {
+  // git refuses a plain remove of a tree holding submodules; --force is what works, and it
+  // deletes their unpushed commits too, so the note says to confirm they are pushed first.
+  const subs = existsSync(join(l.path, '.gitmodules'));
+  const cmd = `git -C ${tilde(l.of)} worktree remove ${subs ? '--force ' : ''}${tilde(l.path)}`;
+  return `- \`${tilde(l.path)}\`${l.branch ? ` [${l.branch}]` : ''} of ${basename(l.of)}: merged into ${l.into ?? 'main'}, clean, ${gb(l.sizeBytes)}, last touched ${day(l.lastTouchedMs)}. \`${cmd}\`${subs ? ' (has submodules: confirm their commits are on a remote first)' : ''}`;
+}
+
+function auditLine(l: Leftover, tilde: (p: string) => string): string {
+  return `- \`${tilde(l.path)}\`${l.branch ? ` [${l.branch}]` : ''} of ${basename(l.of)}: needs audit, ${l.audit ? l.audit.issues.join('; ') : 'not audited'}.`;
+}
+
+/** The session worktrees as the sweep report's one `line` (null when none is merged) and the `full` list that
+ *  `fullPath` holds. The report repeats every hour, so its cost must not grow with the number of worktrees. */
+export function formatSessionWorktrees(list: Leftover[], home: string, fullPath: string, nowMs = Date.now(), quietMs = SAFE_QUIET_MS): { line: string | null; full: string } {
+  const tilde = tildeUnder(home);
+  const { safe, needsAudit, stale } = triageLeftovers(list, nowMs, quietMs);
+  const section = (title: string, items: string[]): string[] => (items.length ? ['', `${title} (${items.length}):`, ...items] : []);
+  const full = ['Session worktrees (report only, nothing was removed). Rewritten by each hourly sweep.',
+    ...section('Safe to remove', safe.map((l) => safeLine(l, tilde))),
+    ...section('Need audit', needsAudit.map((l) => auditLine(l, tilde))),
+    ...section("Idle or unmerged, their owner's say", stale.map((l) => `- \`${tilde(l.path)}\`${l.branch ? ` [${l.branch}]` : ''} of ${basename(l.of)}: ${gb(l.sizeBytes)}, last touched ${day(l.lastTouchedMs)}.`)),
+    ...(list.length ? [] : ['', 'None.']), ''].join('\n');
+  const line = safe.length || needsAudit.length
+    ? `Session worktrees: ${safe.length} safe to remove, ${needsAudit.length} ${needsAudit.length === 1 ? 'needs' : 'need'} audit, ${totalSize([...safe, ...needsAudit])} (report only). Full list and remove commands: ${tilde(fullPath)}`
+    : null;
+  return { line, full };
+}
+
 /** The standup's Leftovers section, or null when there is nothing to list. Only the safe
  *  set is listed, each with its remove command; the stale rest is one count line. Paths
  *  under `home` are shown with `~`. */
 export function formatLeftovers(list: Leftover[], home: string, nowMs = Date.now(), quietMs = SAFE_QUIET_MS): string | null {
   if (!list.length) return null;
-  const tilde = (p: string): string => (home && p.startsWith(home + '/') ? `~${p.slice(home.length)}` : p);
+  const tilde = tildeUnder(home);
   const { safe, needsAudit, stale } = triageLeftovers(list, nowMs, quietMs);
-  const lines = safe.slice(0, REPORT_MAX_LINES).map((l) => {
-    // git refuses a plain remove of a tree holding submodules; --force is what works, and it
-    // deletes their unpushed commits too, so the note says to confirm they are pushed first.
-    const subs = existsSync(join(l.path, '.gitmodules'));
-    const cmd = `git -C ${tilde(l.of)} worktree remove ${subs ? '--force ' : ''}${tilde(l.path)}`;
-    return `- \`${tilde(l.path)}\`${l.branch ? ` [${l.branch}]` : ''} of ${basename(l.of)}: merged into ${l.into ?? 'main'}, clean, ${gb(l.sizeBytes)}, last touched ${day(l.lastTouchedMs)}. \`${cmd}\`${subs ? ' (has submodules: confirm their commits are on a remote first)' : ''}`;
-  });
+  const lines = safe.slice(0, REPORT_MAX_LINES).map((l) => safeLine(l, tilde));
   const rest = safe.slice(REPORT_MAX_LINES);
   if (rest.length) lines.push(`- and ${rest.length} more (${gb(rest.reduce((s, l) => s + (l.sizeBytes ?? 0), 0))})`);
   const staleLine = stale.length
@@ -438,8 +467,7 @@ export function formatLeftovers(list: Leftover[], home: string, nowMs = Date.now
     : '';
   const audit = needsAudit.length
     ? [`Merged worktrees that need audit before removal (${needsAudit.length}; nothing was removed):`,
-      ...needsAudit.slice(0, REPORT_MAX_LINES).map((l) =>
-        `- \`${tilde(l.path)}\`${l.branch ? ` [${l.branch}]` : ''} of ${basename(l.of)}: needs audit, ${l.audit ? l.audit.issues.join('; ') : 'not audited'}.`),
+      ...needsAudit.slice(0, REPORT_MAX_LINES).map((l) => auditLine(l, tilde)),
       ...(needsAudit.length > REPORT_MAX_LINES ? [`- and ${needsAudit.length - REPORT_MAX_LINES} more`] : [])]
     : [];
   if (!safe.length) {

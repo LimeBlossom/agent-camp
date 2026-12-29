@@ -122,6 +122,32 @@ export function projectEntries(hiveRoot: string): ProjectEntry[] {
   return out;
 }
 
+/** The names a project's rule hold ignores, and what is wrong with the setting when it cannot be used. */
+export interface RuleSkips { names: readonly string[]; problem?: string }
+
+/** Per project name, the ruleSkipNames an entry with none gets: names its rules use too loosely to hold a merge on. */
+const DEFAULT_RULE_SKIP_NAMES: Record<string, readonly string[]> = { WWR: ['DisplayName', 'UnitType'] };
+const IDENTIFIER = /^[A-Za-z_]\w*$/;
+
+/** Each project's `ruleSkipNames` from `<hive>/projects.json`, by absolute repo path, read live so an edit needs no
+ *  restart. [] skips nothing; a value that is not a list of identifiers is refused whole and the default is used. */
+export function ruleSkipsByRepo(hiveRoot: string | null | undefined): Record<string, RuleSkips> {
+  const read = hiveRoot ? readProjects(hiveRoot) : null;
+  const out: Record<string, RuleSkips> = {};
+  if (!read?.ok) return out;
+  for (const p of read.list) {
+    if (!p || typeof p !== 'object') continue;
+    const { name, repo, ruleSkipNames: v } = p as Record<string, unknown>;
+    if (typeof name !== 'string' || typeof repo !== 'string' || !path.isAbsolute(repo)) continue;
+    const names = DEFAULT_RULE_SKIP_NAMES[name.trim()] ?? [];
+    const good = Array.isArray(v) && v.every((n) => typeof n === 'string' && IDENTIFIER.test(n));
+    out[path.resolve(repo)] = good ? { names: v as string[] }
+      : v === undefined ? { names }
+      : { names, problem: `ruleSkipNames of ${name.trim()} in ${PROJECTS_FILE} is not a list of code names, so its default is used` };
+  }
+  return out;
+}
+
 /** Names from projects.json, bare strings and entries alike, or undefined when the file is missing, malformed or empty. */
 export function projectNames(hiveRoot: string): string[] | undefined {
   const read = readProjects(hiveRoot);

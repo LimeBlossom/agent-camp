@@ -81,7 +81,7 @@ function refused(r, res) {
   assert.equal(res.isError, true, res.content[0].text);
   const text = res.content[0].text;
   assert.match(text, /Nothing was committed or sent/);
-  assert.doesNotMatch(text, /patch_my_card|patch_card|run finish_card from/);
+  assert.doesNotMatch(text, /patch_my_card|patch_card|(?:run|call) \S*finish_card from/);
   assert.equal(r.seen.length, 0);
   return text;
 }
@@ -148,7 +148,7 @@ test('a session in the scratch folder itself, which is no repo, gets the same an
 
 /** The two commands a refusal suggests (make the folder, or reuse the one there), with the branch filled in. */
 function suggested(text, branch) {
-  const m = /call finish_card again: (.*?), or (?:if that folder is already there, )?(git .*?)(?: if that folder is already there)?(?:; |\. Nothing)/.exec(text);
+  const m = /call mcp__camp__finish_card again: (.*?), or (?:if that folder is already there, )?(git .*?)(?: if that folder is already there)?(?:; |\. Nothing)/.exec(text);
   assert.ok(m, text);
   const [add, reuse] = [m[1], m[2]].map((c) => c.replaceAll('<branch>', branch));
   return { add, reuse };

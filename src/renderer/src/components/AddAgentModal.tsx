@@ -11,6 +11,7 @@ import { useActiveCast } from '@/scene/office/activeCast';
 import { type AccentColorName } from '@/design/tokens';
 import type { HireManifest } from '@shared/hire';
 import { hireQueueProgress } from '@shared/hireQueue';
+import { poolRoleNotice } from '@shared/poolRoles';
 import { MCP_CATALOG } from '@shared/mcpCatalog';
 import {
   OSS_LOCAL_PICKS,
@@ -31,6 +32,7 @@ import {
   isClaudeProvider
 } from '@/store/config';
 import { useLiveModelCatalog } from '@/hooks/useLiveModelCatalog';
+import { PoolRoleNotice } from './PoolRoleNotice';
 
 const ACCENTS: AccentColorName[] = ['coral', 'mint', 'sky', 'lemon', 'lilac', 'peach'];
 
@@ -234,6 +236,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
   const preset = providerPreset(provider);
   const [isolate, setIsolate] = useState(pendingHire?.isolate ?? false);
   const [directAssignOnly, setDirectAssignOnly] = useState(false);
+  const poolNotice = poolRoleNotice(description, directAssignOnly, config.poolAssignment?.roles);
   // #2 — optional Claude session id to continue. When set, the spawn seeds that
   // session's transcript into the cwd's project dir and launches `--resume`.
   const [resumeSessionId, setResumeSessionId] = useState('');
@@ -1127,6 +1130,8 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                 )}
               </div>
             </div>
+
+            <PoolRoleNotice notice={poolNotice} tr={tr} />
 
             {error && (
               <div style={{

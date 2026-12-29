@@ -10,6 +10,7 @@ import { madeFrom, mergesOf } from './reviewVerdicts';
 import { doneBranchClaims, senderWorkerName } from './doneCard';
 import { isClaudeConfigFence } from './claudeConfigFence';
 import { GitReadPending } from './asyncGitReads';
+import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
 
 export type SupportedRepoKind = 'GT' | 'HoHo' | 'Camp';
 /** A merge kind: a legacy kind, or the name of another projects.json project with a repo (card 1240). */
@@ -21,6 +22,13 @@ export const INTEGRATION_BRANCH: Record<SupportedRepoKind, string> = { GT: 'mast
 export interface RosterEntry {
   id: string;
   name?: string;
+  /** Registry provider: how a refusal spells the camp tools for this worker. Required, so no roster can drop it. */
+  provider: string | undefined;
+}
+
+/** The registry's agents as the merge reads them. */
+export function mergeRoster(agents: Record<string, { name?: string; provider?: string } | null> | undefined): RosterEntry[] {
+  return Object.entries(agents ?? {}).map(([id, a]) => ({ id, name: a?.name, provider: a?.provider }));
 }
 
 export const defaultGit = (cwd: string, args: string[], input?: string): { status: number; stdout: string; stderr: string } => {
@@ -152,7 +160,7 @@ export function skippedCardBranches(
  * finish_card. First existing match of: the card's branch, the branch Lime was asked to approve, the accepted review's
  * branch, the branch checked out in the worker's own card worktree, the branch the harness recorded when an earlier done
  * resolved it (`resolvedBranch`, first when it is stacked on the checked-out one), the worker's `<worker>/<card id>` branch, the card's testsReady branch (a tests-first implementer commits on it), then the one branch
- * another worker's card worktree or name holds. Report prose
+ * another worker's card worktree or name holds (of several by name, the card's branch field picks). Report prose
  * never names it, so a branch or a hash in the done text cannot become the source (card task-20261205151957-1908).
  */
 export function typedMergeBranch(
@@ -222,7 +230,8 @@ export function typedMergeBranch(
   let former = formerBranches(repo, cardId, sender, roster, gitCmd);
   // Of several, one with nothing past the base holds no work to hide behind.
   if (former.length > 1 && base) former = former.filter((b) => !branchIntegratedIn(repo, b, base, gitCmd));
-  return former.length === 1 ? former[0] : null;
+  // Still several: only the card's own branch field can name one of them (card 712).
+  return former.length === 1 ? former[0] : named(card?.branch).find((b) => former.includes(b)) ?? null;
 }
 
 /** The branch names a card declares in typed fields: its branch and its testsReady branch. Prose never adds to these. */
@@ -297,13 +306,13 @@ export function landableBranch(
 
 /** Why `branch` must not land: the card's review accepted another branch, whose head is still off the target. Null when no
  *  such accept is recorded, or `branch` is at the accepted head or has nothing to land. */
-export function acceptedElsewhere(repo: string, card: { reviewPassed?: unknown } | null, branch: string, target: string, gitCmd = defaultGit): string | null {
+export function acceptedElsewhere(repo: string, card: { reviewPassed?: unknown } | null, branch: string, target: string, gitCmd: typeof defaultGit, engine: CampToolEngine): string | null {
   const passed = isRaw(card?.reviewPassed) ? card.reviewPassed : null;
   if (!passed || typeof passed.branch !== 'string' || typeof passed.head !== 'string' || !passed.head || cleanBranch(passed.branch) === branch) return null;
   const head = resolveCommit(repo, passed.head, gitCmd);
   const tip = resolveCommit(repo, `refs/heads/${branch}`, gitCmd);
   if (!head || !tip || head === tip || [head, tip].some((c) => gitCmd(repo, ['merge-base', '--is-ancestor', c, target]).status !== 1)) return null;
-  return `the review accepted ${passed.branch} at ${head.slice(0, 8)}, but this done would merge ${branch} at ${tip.slice(0, 8)}, so nothing merged: check out the branch that holds the work and run finish_card again so the reviewer sees what merges`;
+  return `the review accepted ${passed.branch} at ${head.slice(0, 8)}, but this done would merge ${branch} at ${tip.slice(0, 8)}, so nothing merged: check out the branch that holds the work and call ${campToolCall('finish_card', engine)} again so the reviewer sees what merges`;
 }
 
 /** The branch a card merges: the typed pick, moved off one with nothing to land. The review, the merge and the visual

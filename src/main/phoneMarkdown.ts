@@ -68,16 +68,21 @@ export function parsePhoneMarkdown(source: string): PhoneBlock[] {
   var blocks: PhoneBlock[] = [];
   var para: PhoneBlock | null = null;
   var fence: PhoneBlock | null = null;
+  var ticks = 0;
   var lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i];
     if (fence) {
-      if (/^\s*```/.test(line)) { fence = null; continue; }
+      // Only a bare run at least as long as the opener closes it, so fences inside stay content.
+      var end = /^\s*(`{3,})\s*$/.exec(line);
+      if (end && end[1].length >= ticks) { fence = null; continue; }
       var t = fence.spans[0] as { kind: 'code'; text: string };
       t.text += (t.text ? '\n' : '') + line;
       continue;
     }
-    if (/^\s*```/.test(line)) {
+    var open = /^\s*(`{3,})/.exec(line);
+    if (open) {
+      ticks = open[1].length;
       para = null;
       fence = { kind: 'pre', spans: [{ kind: 'code', text: '' }] };
       blocks.push(fence);

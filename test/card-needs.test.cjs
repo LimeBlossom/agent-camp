@@ -43,7 +43,7 @@ const plan = (body, isBoss = true, tasks = [card('c', 'todo')], act = 'task-patc
   planTaskMessage({ act, body, sender: isBoss ? 'god' : 'a1', isBoss, tasks, now: NOW });
 
 test('CARD_NEEDS names unity, network and chrome, and isCardNeeds checks a list of them', () => {
-  assert.deepEqual([...CARD_NEEDS].sort(), ['chrome', 'network', 'unity']);
+  assert.deepEqual([...CARD_NEEDS].sort(), ['chrome', 'libvirt', 'network', 'unity']);
   assert.equal(isCardNeeds(['unity']), true);
   assert.equal(isCardNeeds(['unity', 'network']), true);
   assert.equal(isCardNeeds([]), true);
@@ -85,9 +85,9 @@ test('cardNeedsOf unions the needs of the agent\'s cards that are not done', () 
     'junk',
     card('bad', 'todo', { needs: 'unity' })
   ];
-  assert.deepEqual(cardNeedsOf(tasks, 'a1'), { needs: ['unity'], cards: { unity: ['u'], network: [], chrome: [] } });
-  assert.deepEqual(cardNeedsOf(tasks, 'other'), { needs: ['network'], cards: { unity: [], network: ['o'], chrome: [] } });
-  assert.deepEqual(cardNeedsOf(tasks, 'nobody'), { needs: [], cards: { unity: [], network: [], chrome: [] } });
+  assert.deepEqual(cardNeedsOf(tasks, 'a1'), { needs: ['unity'], cards: { unity: ['u'], network: [], chrome: [], libvirt: [] } });
+  assert.deepEqual(cardNeedsOf(tasks, 'other'), { needs: ['network'], cards: { unity: [], network: ['o'], chrome: [], libvirt: [] } });
+  assert.deepEqual(cardNeedsOf(tasks, 'nobody'), { needs: [], cards: { unity: [], network: [], chrome: [], libvirt: [] } });
 });
 
 test('the task view line shows a card\'s needs', () => {
@@ -135,7 +135,7 @@ function prompt(hive, home) {
 
 test('an open card that needs unity grants it; finishing the card revokes it', async (t) => {
   const { home, hive } = await hiveWith(t);
-  assert.deepEqual(hive.capabilitiesOf('a1'), { unity: false, network: false, chrome: false, from: { unity: [], network: [], chrome: [] } });
+  assert.deepEqual(hive.capabilitiesOf('a1'), { unity: false, network: false, chrome: false, libvirt: false, from: { unity: [], network: [], chrome: [], libvirt: [] } });
   assert.equal(hive.brokerAgent('a1').unity, false, 'broker refuses with no card');
   assert.doesNotMatch(prompt(hive, home), /unity-requests/);
 
@@ -190,4 +190,80 @@ test('9d0813002#3: a worker config needs list keeps the known capabilities and n
   const { workerNeeds } = loadTs('src/shared/cardNeeds.ts');
   assert.deepEqual(workerNeeds(['unity', 'Unity', 'network', 42]), { needs: ['unity', 'network'], bad: ['Unity', '42'] });
   assert.deepEqual(workerNeeds(undefined), { needs: [], bad: [] });
+});
+
+// ---- card 4406: the libvirt capability (design table: card-needs rows) ----
+const libvirtCard = (id, status, extra = {}) => ({ id, title: 'V ' + id, status, assignee: 'a1', project: 'Studio', dependsOn: [], needs: ['libvirt'], ...extra });
+const hasLibvirt = (tasks, who = 'a1') => cardNeedsOf(tasks, who).needs.includes('libvirt');
+
+test('card-needs.test.cjs: libvirt accepted, unknown still rejected; source test: the four literals list libvirt', () => {
+  assert.ok(CARD_NEEDS.includes('libvirt'));
+  assert.equal(isCardNeeds(['libvirt', 'unity']), true);
+  assert.equal(isCardNeeds(['virsh']), false);
+});
+
+test('card open: todo and doing grant libvirt', () => {
+  assert.equal(hasLibvirt([libvirtCard('c', 'todo')]), true);
+  assert.equal(hasLibvirt([libvirtCard('c', 'doing')]), true);
+});
+
+test('card-needs.test.cjs: review card grants libvirt', () => {
+  assert.equal(hasLibvirt([libvirtCard('c', 'review')]), true);
+});
+
+test('card-needs.test.cjs: blocked card grants libvirt', () => {
+  assert.equal(hasLibvirt([libvirtCard('c', 'blocked')]), true);
+});
+
+test('card-needs.test.cjs: todo card with prior sendBacks grants', () => {
+  assert.equal(hasLibvirt([libvirtCard('c', 'todo', { sendBacks: 2 })]), true);
+});
+
+for (const status of ['declined', 'failed', 'escalated', 'closed', 'infra-unknown', 'garbage-string']) {
+  test('card-needs.test.cjs: one named test per status (declined, failed, escalated, closed, infra-unknown, garbage string) grants no libvirt, while the same card still grants network [' + status + ']', () => {
+    const c = libvirtCard('c', status, { needs: ['libvirt', 'network'] });
+    assert.equal(hasLibvirt([c]), false);
+    assert.ok(cardNeedsOf([c], 'a1').needs.includes('network'));
+  });
+}
+
+test('card-needs.test.cjs: backlogged libvirt card grants nothing; unity/network/chrome backlogged unchanged', () => {
+  const at = '2026-12-13T00:00:00Z';
+  assert.equal(hasLibvirt([libvirtCard('c', 'todo', { backloggedAt: at })]), false);
+  assert.equal(hasLibvirt([libvirtCard('c', 'todo')]), true);
+  const other = libvirtCard('c', 'todo', { backloggedAt: at, needs: ['unity', 'network', 'chrome'] });
+  assert.deepEqual(cardNeedsOf([other], 'a1').needs, ['unity', 'network', 'chrome']);
+});
+
+test('card-needs.test.cjs: same card with backloggedAt cleared grants; todo-nudge.test.cjs: gained-grant mismatch restarts', () => {
+  const at = '2026-12-13T00:00:00Z';
+  assert.equal(hasLibvirt([libvirtCard('c', 'todo', { backloggedAt: at })]), false);
+  assert.equal(hasLibvirt([libvirtCard('c', 'todo', { backloggedAt: undefined })]), true);
+});
+
+test('card-needs.test.cjs: done card grants nothing', () => {
+  assert.equal(hasLibvirt([libvirtCard('c', 'done')]), false);
+});
+
+test('card-needs.test.cjs: two-card sequence', () => {
+  const a = libvirtCard('a', 'doing');
+  const b2 = libvirtCard('b', 'todo');
+  assert.equal(hasLibvirt([a, b2]), true);
+  assert.equal(hasLibvirt([{ ...a, status: 'done' }, b2]), true);
+  assert.equal(hasLibvirt([{ ...a, status: 'done' }, { ...b2, status: 'done' }]), false);
+});
+
+test('card-needs.test.cjs: reassign moves libvirt', () => {
+  const c = libvirtCard('c', 'doing');
+  assert.equal(hasLibvirt([c], 'a1'), true);
+  assert.equal(hasLibvirt([c], 'a2'), false);
+  const moved = { ...c, assignee: 'a2' };
+  assert.equal(hasLibvirt([moved], 'a1'), false);
+  assert.equal(hasLibvirt([moved], 'a2'), true);
+});
+
+test('card-needs.test.cjs: network-only card gives libvirt false', () => {
+  const c = libvirtCard('c', 'doing', { needs: ['network'] });
+  assert.equal(hasLibvirt([c]), false);
+  assert.deepEqual(cardNeedsOf([c], 'a1').needs, ['network']);
 });

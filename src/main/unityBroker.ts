@@ -27,7 +27,6 @@ import { inUnityScope, unityGamingProperties } from './agentScope';
 import { expandTilde } from './fs';
 import { BUNDLED_MESSAGE_TEMPLATES, renderMessageTemplate } from './messageTemplates';
 import { UNITY_DISPLAY_HELPER } from './unityDisplayHelper';
-import { inReview } from './mergeNote';
 import { brokerSharedLibraries, layerOverlay, withOverlays, type HeldLibrary, type SharedLayer, type SharedLibraryBrokerDeps } from './sharedLibrary';
 import { isWebBuild, webLibraryStore, webLibraryHolder, heldWebLibrary, settleWebLibrary, swapInWebLibrary } from './webLibrary';
 import { realAssetSource, makeMountPoints, removeMountPoints, AssetMountPlanner, copyIgnoredAssets, type GitignoredAssets } from './unityAssetMounts';
@@ -53,7 +52,10 @@ import { RunHistory, LimitClock, type HistoryLimitSettings } from './unityHistor
 import { RunClock, importStallMinutesFor, runLimitSecFor, type RunPart, type StopNote } from './unityImport';
 import { requestProjectPath } from './unityWaiting';
 import { HeavyRuns, type UnityProcessSeen } from './unityHeavy';
-import { UnityMemory, type RunMemory, type RunMemoryPlan, type UnityCgroup, type UnityMemorySettings } from './unityMemory';
+import { GateStops, GATE_STOP_CANCEL, exitedByItself } from './unityGateStop';
+import { cardResultRefusal, cardResumeRefusal, cardTakesResult, linkableCard, restartParkedBy } from './unityCardRefusal';
+export { cardResultRefusal, cardResumeRefusal, linkableCard };
+import { UnityMemory, UNITY_MEMORY_WAIT, type RunMemory, type RunMemoryPlan, type UnityCgroup, type UnityMemorySettings } from './unityMemory';
 import type { UnitySliceLimits } from './unitySlice';
 import { orderUnityQueue, queuedRequests } from './unityQueueOrder';
 import { UnityRepeat, REPEAT_REFUSAL_PREFIX } from './unityRepeat';
@@ -61,10 +63,11 @@ import { newestOutputMtimeMs } from './unityOutputProgress';
 import { LogLoopWatch } from './unityLogLoop';
 import { lastLibraryWalk, runLibraryDir, walkLibrary } from './unityLibraryWalk';
 export * from './unityLibraryWalk';
-import { adoptableOwner, extraOwner, ownedByOtherLiveCamp, updateRunOwner, writeRunOwner, type RunOwnerExtra, type RunOwnerInfo } from './unityRunOwner';
+import { adoptableOwner, extraOwner, ownedByOtherLiveCamp, runFolder, runReqId, updateRunOwner, writeRunOwner, type RunOwnerExtra, type RunOwnerInfo } from './unityRunOwner';
 export * from './unityRunOwner';
 import type { MachineLoad } from './unityLoad';
 import { CaptureLimit, type CaptureSettings } from './unityCaptureLimit';
+import { impliedCard, type ImpliedCard } from './unityRequestCard';
 import type { GitRun } from './unityCodeState';
 
 export const UNITY_TIMEOUT_DEFAULT_SEC = 600;
@@ -153,37 +156,6 @@ export function unityWaitingCardIds(hiveRoot: string | null | undefined, agentId
     }
   }
   return out;
-}
-
-/** Why a card a request blocked may not go back to doing, or null when it may. The card must
- *  still be blocked by the worker that filed the request, and not held for a reason of its own
- *  (a parked or backlogged card, a superseded one, an open question for Lime, a finished card
- *  in merge review). */
-export function cardResumeRefusal(card: Record<string, unknown> | null | undefined, agentId: string): string | null {
-  if (!card) return 'the card is not in the ledger';
-  const waitingUnity = Boolean(card.unityBroker) || card.openBrokerRequest === true;
-  if (!waitingUnity && card.status !== 'blocked') return `the card is not blocked (it is ${String(card.status)})`;
-  if (card.assignee !== agentId) return `the card's assignee is not ${agentId}`;
-  if (card.parkedFrom !== undefined) return 'the card was parked by closing time, and unpark restores it';
-  if (card.backloggedAt) return 'the card is backlogged';
-  if (card.supersededBy) return 'the card is superseded';
-  const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
-  if (qa.some((q) => q && typeof q === 'object' && !(q as { a?: unknown }).a && !(q as { dismissedAt?: unknown }).dismissedAt)) {
-    return 'a question for Lime is open on the card';
-  }
-  if (inReview(card)) return 'the card is in merge review';
-  return null;
-}
-
-/** cardResumeRefusal, but a closing-time park takes its worker's result and stays parked: the wait would outlive the run. */
-export function cardResultRefusal(card: Record<string, unknown> | null | undefined, agentId: string): string | null {
-  return card && card.assignee === agentId && card.parkedFrom !== undefined ? null : cardResumeRefusal(card, agentId);
-}
-
-/** An unnamed request links to its worker's only active card when that card is doing. A blocked card
- *  is never linked implicitly: the worker names it with cardId. */
-export function linkableCard(card: Record<string, unknown> | null | undefined): boolean {
-  return card?.status === 'doing' && !isCardBlocked(card, []);
 }
 
 interface ResultWatch { agentId: string; reqId: string; resultPath: string; dueMs: number }
@@ -606,8 +578,8 @@ export function listOrphanRuns(procRoot = '/proc'): OrphanRun[] {
         continue;
       }
       out.set(resultsDir, m
-        ? { pid: Number(e), pgid, agentId: m[2], reqId: m[3], resultsDir }
-        : { pid: Number(e), pgid, agentId: 'unity-preflight', reqId: pm![2], resultsDir });
+        ? { pid: Number(e), pgid, agentId: m[2], reqId: runReqId(resultsDir), resultsDir }
+        : { pid: Number(e), pgid, agentId: 'unity-preflight', reqId: runReqId(resultsDir), resultsDir });
     } catch { /* process exited mid-scan */ }
   }
   return [...out.values()];
@@ -713,7 +685,7 @@ export interface BrokerDeps extends SharedLibraryBrokerDeps {
   hiveRoot(): string | null;
   agent(id: string): BrokerAgent | null | undefined;
   /** Delivers an inbox message to the agent through the hive router. */
-  notify(id: string, subject: string, body: string, opts?: { progress?: boolean }): void;
+  notify(id: string, subject: string, body: string, opts?: { progress?: boolean; cardId?: string }): void;
   /** Appends to the hive's log.jsonl. */
   log(event: Record<string, unknown>): void;
   editorRoot?(): string | undefined;
@@ -860,8 +832,8 @@ export class UnityBroker {
   /** The same runs with start and timeout, for the standup. */
   private readonly runInfo = new Map<string, { id: string; agentId: string; startedMs: number; timeoutSec: number; clock?: RunClock }>();
   /** Stops the spawned Unity of a project's run in flight, by project path. */
-  private readonly runCancels = new Map<string, () => void>();
-  private readonly withdrawn = new Set<string>(); // preflight run ids whose requester gave up: no Unity starts for them
+  private readonly runCancels = new Map<string, (forGate: boolean) => void>();
+  private readonly withdrawn = new Set<string>(); // run ids told to stop before Unity: a gate requester that gave up, or a run stopped for a gate
   private readonly defers = new DeferLog((row) => this.deps.log(row));
   private readonly heavy = new HeavyRuns(() => this.deps.heavyMethods?.());
   private readonly captures = new CaptureLimit({
@@ -878,7 +850,23 @@ export class UnityBroker {
     reserveGb: () => nonNegativeNumber(this.deps.minMemAvailableGb?.(), UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT),
     root: () => this.deps.hiveRoot(),
     disk: () => disk,
-    log: (row) => this.deps.log(row)
+    log: (row) => this.deps.log(row),
+    now: () => this.now()
+  });
+  private readonly gateStops = new GateStops({
+    pick: (path, spared) => this.memory.pickForGate(path, spared),
+    stop: (runId) => {
+      this.memory.markStopping(runId);
+      this.withdrawn.add(runId);
+      for (const [project, id] of this.running) if (id === runId) this.runCancels.get(project)?.(true);
+    },
+    log: (row) => this.deps.log(row), exists: (path) => disk.existsSync(path), rename: (from, to) => disk.renameSync(from, to),
+    notify: (id, subject, body, opts) => this.deps.notify(id, subject, body, opts),
+    cardRefusal: (claimed, agentId) => {
+      const cardId = requestCardId(claimed);
+      return cardId && this.deps.card && !cardTakesResult(this.deps.card(cardId), agentId) ? `card ${cardId} no longer takes the result` : null;
+    },
+    clearCooldown: (agentId) => { this.lastStart.delete(agentId); }
   });
   private readonly repeat = new UnityRepeat({
     root: () => this.deps.hiveRoot(), disk: () => disk, now: () => this.now(), load: () => this.deps.machineLoad?.() ?? null,
@@ -983,7 +971,8 @@ export class UnityBroker {
       }
       // One order across every agent: name order let the agents that sort first take every freed slot.
       const queued = queuedRequests(agentsDir, ids, requestCardId);
-      for (const q of orderUnityQueue(queued, () => this.deps.ledger?.() ?? null, this.now(), this.deps.longestWaitMinutes?.())) {
+      const ordered = orderUnityQueue(queued, () => this.deps.ledger?.() ?? null, this.now(), this.deps.longestWaitMinutes?.());
+      for (const q of this.gateStops.first(ordered, (o) => `${o.id}/${requestId(o.file)}`)) {
         // Never waits on git: a capture still being read stays queued for a later tick.
         if (this.prepareCapture(q.id, q.file)) continue;
         this.handle(q.id, q.file).catch((e) => console.error('[unity] request failed:', e));
@@ -1033,9 +1022,16 @@ export class UnityBroker {
     if (!req || !agent?.unity) return null;
     const project = resolveProjectInWorkspace(req.project, agent.cwd, [...agent.extraDirs, ...this.ownScratchDirs(agentId)]);
     if (!project.ok) return null;
-    const active = this.deps.activeCardsOf?.(agentId) ?? [];
-    const only = active.length === 1 && linkableCard(this.deps.card?.(active[0])) ? active[0] : null;
+    const { id } = this.impliedCard(agentId, req.project);
+    const only = id && linkableCard(this.deps.card?.(id)) ? id : null;
     return this.captures.prepare({ file: filePath, agentId, cardId: cardIdOf(req.cardId) ?? only, method: req.executeMethod, project: project.value, env: req.env });
+  }
+
+  private impliedCard(agentId: string, project: unknown): ImpliedCard {
+    const held = this.deps.activeCardsOf?.(agentId) ?? [];
+    const agent = held.length > 1 ? this.deps.agent(agentId) : null;
+    const at = agent ? resolveProjectInWorkspace(project, agent.cwd, [...agent.extraDirs, ...this.ownScratchDirs(agentId)]) : null;
+    return impliedCard(held, at?.ok ? at.value : null, (id) => this.deps.card?.(id) ?? null, disk);
   }
 
   private take(agentId: string, filePath: string): Promise<HandleOutcome> {
@@ -1058,18 +1054,19 @@ export class UnityBroker {
       return reject('cardId must be the id of the card this request blocks, such as task-20261205151845-1907');
     }
     if (req.cardId === undefined) {
-      const active = this.deps.activeCardsOf?.(agentId) ?? [];
-      if (active.length > 1) {
-        return reject(`you hold ${active.length} active cards (${active.join(', ')}), so this request names none of them: add \"cardId\":\"<one of those ids>\" to the request JSON and refile it`);
-      }
-      const linked = active[0];
+      const { id, refusal, branch } = this.impliedCard(agentId, req.project);
+      if (refusal) return reject(refusal);
+      const linked = id ?? undefined;
       const linkedCard = linked !== undefined && cardIdOf(linked) !== undefined ? this.deps.card?.(linked) : null;
       if (linked !== undefined && linkedCard && (linkedCard.status === 'blocked' || isCardBlocked(linkedCard, []))) {
         return reject(`your card ${linked} is blocked: pass cardId to link this run to it`);
       }
       if (linked !== undefined && linkableCard(linkedCard)) {
-        // Filed to the worker's only active card: the link is typed into the request file itself.
-        try { disk.writeFileSync(filePath, JSON.stringify({ ...raw, cardId: linked }, null, 2) + '\n', 'utf8'); } catch { /* unlinked: the no-progress alert applies */ }
+        // The worker's only active card, or the one its worktree names: the link is typed into the request file itself.
+        try {
+          disk.writeFileSync(filePath, JSON.stringify({ ...raw, cardId: linked }, null, 2) + '\n', 'utf8');
+          if (branch !== undefined) this.deps.log({ kind: 'unity-card-derived', agentId, reqId, cardId: linked, branch });
+        } catch { /* unlinked: the no-progress alert applies */ }
       }
     }
     // Refused before the card is held, so the worker keeps its session.
@@ -1110,7 +1107,7 @@ export class UnityBroker {
     // Before the asset scans below: each lists every tracked .meta of the project and blocks this process, which
     // also carries every agent terminal's keystrokes.
     const waiting = (capture?.verdict.action === 'wait' ? capture.verdict.reason : null) ?? this.slotBusyReason(agentId) ?? this.heavyBusyReason(req.executeMethod, req.args) ?? this.stillWaiting(filePath)
-      ?? this.memory.waitReason(filePath, reqId, () => this.memory.plan(project.value, method.value, req.args, this.heavy.isHeavy(req.executeMethod, req.args)), false);
+      ?? this.memory.waitReason(filePath, reqId, () => this.memory.plan(project.value, method.value, req.args, this.heavy.isHeavy(req.executeMethod, req.args)), false, this.gateStops.isRequeued(`${agentId}/${reqId}`));
     const tooMany = waiting ? this.mounts.queuedRefusal(filePath, project.value, env.value) : null;
     if (waiting) return tooMany ? reject(tooMany) : Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, waiting));
     const planned = this.mounts.plan(filePath, project.value, env.value);
@@ -1164,6 +1161,8 @@ export class UnityBroker {
     this.deferNotified.delete(filePath);
     const releaseLocks = (): void => {
       this.memory.drop(`${agentId}/${reqId}`);
+      this.withdrawn.delete(`${agentId}/${reqId}`);
+      this.gateStops.ended(`${agentId}/${reqId}`);
       this.running.delete(project.value);
       if (assetSource) this.runningAssetSources.delete(assetSource);
     };
@@ -1175,7 +1174,7 @@ export class UnityBroker {
     const startedMs = this.now();
     try {
       disk.mkdirSync(resultsDir, { recursive: true });
-      writeRunOwner(resultsDir, { startedMs, timeoutSec, project: project.value });
+      writeRunOwner(resultsDir, { startedMs, timeoutSec, project: project.value, reqId });
       updateRunOwner(resultsDir, { memory: memoryPlan });
       // The agent can write its own folder, so re-check both binds right before bwrap
       // resolves them: a symlink swapped in after validation must not become writable.
@@ -1250,6 +1249,13 @@ export class UnityBroker {
         return this.run(bwrap, project.value, resultsDir, command, env.value, timeoutSec, runLimitSecFor(this.deps.runLimitMinutes?.(), timeoutSec, false), art?.value, limit, layer);
       })
       .then(async (r) => {
+        // Only a run that ended as the gate's own cancel goes back; one that ended by itself reports as usual.
+        if (this.gateStops.isStopping(`${agentId}/${reqId}`) && r.reason === GATE_STOP_CANCEL) {
+          await this.art.settle(resultsDir);
+          const back = this.gateStops.requeue(agentId, reqId, filePath, claimed, () => this.captures.finished(resultsDir, false, []));
+          return 'deferred' in back ? { status: 'deferred' as const, reason: back.deferred }
+            : this.finish(agentId, reqId, claimed, resultsDir, agentDir, { ...r, ok: false, reason: back.refused, logPath: join(resultsDir, 'unity.log'), outputs: [] });
+        }
         let problem = r.ok ? testRunProblem(args.value, resultsDir) : null;
         const ranTests = !!args.value?.includes('-runTests');
         const notOurKill = /^(timed out|stalled|hung after work|hung on a repeated log line|could not start|bwrap failed|ran out of its memory|refused: )/.test(r.reason ?? '');
@@ -1332,6 +1338,7 @@ export class UnityBroker {
     const waiting = this.machineSlotBusyReason() ?? this.heavyBusyReason(req.executeMethod, req.args) ?? this.stillWaiting(filePath)
       ?? this.memory.waitReason(filePath, reqId, () => this.memory.plan(projectReal, method.value, req.args, this.heavy.isHeavy(req.executeMethod, req.args)), true); // before the scans, as in handle()
     const tooMany = waiting ? this.mounts.queuedRefusal(filePath, projectReal, env.value) : null;
+    if (waiting && !tooMany && waiting.startsWith(UNITY_MEMORY_WAIT)) this.gateStops.stopFor(filePath, reqId);
     if (waiting) return tooMany ? reject(tooMany) : Promise.resolve({ status: 'deferred', reason: waiting });
     const planned = this.mounts.plan(filePath, projectReal, env.value);
     if (!planned.ok) return reject(planned.reason);
@@ -1373,7 +1380,7 @@ export class UnityBroker {
     let swapped: string | null;
     try {
       disk.mkdirSync(resultsDir, { recursive: true });
-      writeRunOwner(resultsDir, { startedMs, timeoutSec, project: projectReal });
+      writeRunOwner(resultsDir, { startedMs, timeoutSec, project: projectReal, reqId });
       updateRunOwner(resultsDir, { memory: memoryPlan });
       swapped = bindTargetsSwapped(projectReal, resultsDir, resultsBase);
     } catch (e) {
@@ -1448,7 +1455,7 @@ export class UnityBroker {
     for (const [project, id] of this.running) {
       if (id !== `unity-preflight/${reqId}`) continue;
       this.withdrawn.add(id);
-      this.runCancels.get(project)?.();
+      this.runCancels.get(project)?.(false);
       return true;
     }
     return false;
@@ -1677,7 +1684,10 @@ export class UnityBroker {
       return { ok: false, exitCode: null, reason: `could not start a private display, so Unity was not run: ${display.error}`, durationSec: 0 };
     }
     try {
-      if (this.withdrawn.has(this.running.get(project) ?? '')) return { ok: false, exitCode: null, reason: 'cancelled by its requester before Unity started', durationSec: 0 };
+      const runId = this.running.get(project) ?? '';
+      if (this.withdrawn.has(runId)) {
+        return { ok: false, exitCode: null, reason: this.gateStops.isStopping(runId) ? GATE_STOP_CANCEL : 'cancelled by its requester before Unity started', durationSec: 0 };
+      }
       return await this.runOnDisplay(bwrap, project, resultsDir, command,
         unityEnv(process.env, requestedEnv, display.display, resultsDir), timeoutSec, display.socket, art,
         (pgid, endsAtMs) => display.watch?.(pgid, endsAtMs === undefined ? this.helperReapAtMs(resultsDir, overallSec) : endsAtMs + UNITY_HELPER_REAP_SLACK_SEC * 1000,
@@ -1813,8 +1823,11 @@ export class UnityBroker {
         endRun();
       };
       armTimer(started);
-      this.runCancels.set(project, () => {
-        if (stopping()) return;
+      let gateCancel = false;
+      this.runCancels.set(project, (forGate) => {
+        // An exited child ended by itself: there is nothing to stop.
+        if (stopping() || (forGate && (child.exitCode ?? child.signalCode ?? null) !== null)) return;
+        gateCancel = forGate;
         cancelled = true;
         endRun();
       });
@@ -1847,6 +1860,8 @@ export class UnityBroker {
         killGroup('SIGKILL');
         try { disk.closeSync(consoleFd); } catch { /* closed */ }
         const durationSec = Math.round((this.now() - started) / 100) / 10;
+        // Stopped for a gate, but it exited by itself: its own result stands.
+        if (gateCancel && !err && exitedByItself(code, signal)) cancelled = false;
         // Card 563: a hang-kill after a clean batchmode exit is a success; the kill is only a note.
         const hungClean = hungMin !== null && !err && !timedOut && stalledMin === null && loopReason === null && !cancelled
           && unityCleanBatchmodeExit(readLogTail(join(resultsDir, 'unity.log')));
@@ -1864,7 +1879,7 @@ export class UnityBroker {
           : loopReason !== null ? loopReason
           : stalledMin !== null ? `stalled: no progress (unity.log, console.log, results folder or Library) for ${stalledMin} minutes${stalledNote}; the process group was killed${ranOutIn}`
           : timedOut ? `timed out after ${endedAtSec}s; the process group was killed${ranOutIn}`
-          : cancelled ? 'cancelled by its requester; the process group was killed'
+          : cancelled ? (gateCancel ? GATE_STOP_CANCEL : 'cancelled by its requester; the process group was killed')
           : code !== 0 ? (signal ? `Unity was killed by ${signal}` : `Unity exited with code ${code}; see unity.log`)
           : undefined;
         const facts = clock.facts(this.now());
@@ -1889,6 +1904,8 @@ export class UnityBroker {
     agentId: string, reqId: string, requestPath: string, resultsDir: string | null,
     agentDir: string, result: UnityResult, detail?: string
   ): HandleOutcome {
+    this.gateStops.reported(`${agentId}/${reqId}`);
+    this.memory.forget(join(agentDir, 'unity-requests', basename(requestPath)));
     const dir = resultsDir ?? this.freshResultsDir(this.resultsBase(agentDir, agentId), reqId);
     disk.mkdirSync(dir, { recursive: true });
     result.outputs = listOutputs(dir, result.privateAssets);
@@ -1918,7 +1935,7 @@ export class UnityBroker {
       unityOutputsLine(dir, result.outputs, resultPath),
       artHandoverLine(result)
     ].filter(Boolean).join('\n');
-    try { this.deps.notify(agentId, `[unity] ${reqId} ${head}`, body); } catch (e) { console.error('[unity] notify failed:', e); }
+    try { this.deps.notify(agentId, `[unity] ${reqId} ${head}`, body, cardId ? { cardId } : undefined); } catch (e) { console.error('[unity] notify failed:', e); }
     return { status: 'done', resultPath, result };
   }
 
@@ -1929,7 +1946,7 @@ export class UnityBroker {
   private reportToCard(agentId: string, cardId: string, reqId: string, resultPath: string, result: UnityResult): { carded: boolean; line: string } {
     const card = this.deps.card?.(cardId) ?? null;
     // Card 564: the worker's own restart park holds the card (assignee '') while the run is in flight; the hive ends the park.
-    const restartParked = Boolean(card) && !card!.assignee && card!.releasedBy === agentId && (card!.workerWait as { kind?: string } | undefined)?.kind === 'restart';
+    const restartParked = Boolean(card) && restartParkedBy(card!, agentId);
     if (!card || (card.assignee !== agentId && !restartParked)) return { carded: false, line: '' };
     const refusal = restartParked ? null : cardResultRefusal(card, agentId);
     const held = restartParked || Boolean(card.unityBroker) || card.openBrokerRequest === true;
@@ -2058,6 +2075,7 @@ export class UnityBroker {
     reqId: string, requestPath: string, resultsDir: string | null,
     preflightDir: string, result: UnityResult
   ): HandleOutcome {
+    this.memory.forget(join(preflightDir, 'requests', basename(requestPath)));
     const dir = resultsDir ?? this.freshResultsDir(join(preflightDir, 'results'), reqId);
     disk.mkdirSync(dir, { recursive: true });
     result.outputs = listOutputs(dir);
@@ -2146,7 +2164,7 @@ export class UnityBroker {
     const resultsBase = join(preflightDir, 'results');
     for (const f of files) {
       const reqId = f.replace(/\.json$/i, '').replace(/[^A-Za-z0-9._-]/g, '-').replace(/^\.+/, '') || 'request';
-      const dir = join(resultsBase, reqId);
+      const dir = runFolder(resultsBase, reqId);
       const existing = disk.existsSync(join(dir, 'result.json'));
       if (this.adopted.has(`unity-preflight/${reqId}`)) continue;
       const reaped = orphaned.get(`unity-preflight/${reqId}`);
@@ -2307,7 +2325,7 @@ export class UnityBroker {
     const resultsBase = this.resultsBase(agentDir, agentId);
     for (const f of files) {
       const reqId = f.replace(/\.json$/i, '').replace(/[^A-Za-z0-9._-]/g, '-').replace(/^\.+/, '') || 'request';
-      const dir = join(resultsBase, reqId);
+      const dir = runFolder(resultsBase, reqId);
       const existing = disk.existsSync(join(dir, 'result.json'));
       if (this.adopted.has(`${agentId}/${reqId}`)) continue;
       const reaped = orphaned.get(`${agentId}/${reqId}`);

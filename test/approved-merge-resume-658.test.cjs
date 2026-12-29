@@ -95,6 +95,13 @@ function writingReviewer(repos) {
   });
 }
 
+const bossAnswers = (f, playerTextAnswer) => {
+  const plan = planTaskMessage({ act: 'task-patch', sender: 'god-1', isBoss: true, tasks: f.hive.tasks().tasks, now: new Date().toISOString(), body: { id: 'c', playerTextAnswer } });
+  assert.equal(plan.ok, true, plan.reason);
+  f.hive.patchTask('c', plan.patch);
+  return f.hive.sweepPlayerTextHolds();
+};
+
 /** An accepted head of a game repo whose last commit adds `text` as player text; `card` gets the tip. */
 async function wordingFloor(t, text, message, card = () => ({})) {
   const repos = makeRepos(t, { name: 'GravityTactics' });
@@ -109,6 +116,7 @@ async function wordingFloor(t, text, message, card = () => ({})) {
 }
 const loadKey = (tip) => `none:${tip.slice(0, 7)}`;
 const mergeAsks = (f) => f.get().humanQA.filter((e) => !e.q.startsWith('PLAYER TEXT:')).length;
+const openAsks = (f) => f.get().humanQA.filter((e) => !e.a && !e.dismissedAt).length;
 
 test('approve on an accepted head that adds only an exempt label merges', async (t) => {
   const { f, tip } = await wordingFloor(t, 'New Game', 'add the menu label');
@@ -134,20 +142,20 @@ test('unrequested wording on an approved head... is asked once, and a keep lands
   f.hive.resumeApprovedMerges();
   await f.idle();
   assert.equal(f.head(), before, 'held for the answer');
-  const asks = f.get().humanQA.filter((e) => e.q.startsWith('PLAYER TEXT:'));
-  assert.equal(asks.length, 1);
+  assert.equal(f.bossMail().filter((m) => m.body.includes(WORDING) && m.body.includes('playerTextAnswer')).length, 1, 'the Boss is asked once');
   assert.ok(f.get().approveAction, 'the approval stays on the card');
-  f.answer('keep', asks[0].q);
+  await bossAnswers(f, 'keep');
   f.hive.resumeApprovedMerges();
   await f.idle();
   assert.equal(f.head(), tip);
-  assert.equal(mergeAsks(f), 1, 'Lime is not asked about the merge again');
+  assert.equal(openAsks(f), 0, 'Lime is not asked about the merge again');
 });
 
 test('a cut on an approved head... sends the card back and nothing resumes the merge', async (t) => {
   const { f, before } = await wordingFloor(t, WORDING, CITE, (head) => ({ writingLoadAccepted: [loadKey(head)] }));
   f.answer('good');
-  f.answer('cut', f.get().playerTextHold.q);
+  await f.idle();
+  await bossAnswers(f, 'cut');
   f.hive.resumeApprovedMerges();
   await f.idle();
   assert.equal(f.head(), before);

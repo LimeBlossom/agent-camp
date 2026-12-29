@@ -92,6 +92,7 @@
     "noteAria": "ملاحظة {{name}}"
   },
   "askMe": {
+    "showCode": "عرض الشفرة",
     "openCard": "فتح البطاقة",
     "openCardTitle": "افتح البطاقة التي ينتمي إليها هذا الطلب (ملخصها وخطواتها وملاحظاتها)",
     "allProjects": "الكل",
@@ -377,6 +378,14 @@
       "hardStopDesc": "عند التجاوز، أنهِ الوكيل بدل تقييده فقط. الإيقاف = التوجيه أولًا (موصى به).",
       "killOnTrip": "أنهِه عند التجاوز",
       "steerFirst": "وجِّه أولًا",
+      "hotFile": {
+        "title": "الفحص الأسبوعي للملفات الساخنة",
+        "day": "اليوم",
+        "lookbackMonths": "فترة الرجوع (أشهر)",
+        "perProject": "المراجعات لكل مشروع",
+        "minFixCommits": "أدنى عدد للإصلاحات الجديدة",
+        "restWeeks": "استراحة بعد المراجعة (أسابيع)"
+      },
       "saved": "حُفِظ"
     },
     "memory": {
@@ -611,6 +620,8 @@
     "saveAsProject": "احفظ كمشروع",
     "saveAsProjectTitle": "احفظ هذا المجلد في مشاريعك ليصبح اختيارًا بنقرة واحدة في المرة القادمة",
     "directAssignOnly": "للتعيين المباشر فقط (خارج المجمع)",
+    "poolRoleMissing": "لا يوجد إدخال في المجمع للدور \"{{role}}\"، لذا لن يتلقى هذا الوكيل إلا البطاقات المعيّنة له مباشرة. لإضافة إدخال، اضبط poolAssignment.roles في config.json.",
+    "poolRoleBad": "جرى تجاهله في config.json: {{detail}}",
     "gitIsolation": "عزل git (شجرة عمل خاصة)",
     "resumeSession": "معرّف جلسة للاستئناف (اختياري)",
     "resumePlaceholder": "الصق معرّف جلسة Claude لمتابعة محادثتها",
@@ -1605,6 +1616,9 @@
     "daysAgo": "الأيام المنقضية: {{days}}",
     "closes": "يغلق في {{day}}",
     "closesLabel": "يغلق في",
+    "target": "الموعد المستهدف من Camp: {{day}}",
+    "targetLabel": "الموعد المستهدف من Camp",
+    "noClosingDate": "لا يوجد تاريخ إغلاق معروف",
     "next": "{{holder}}: {{step}}",
     "readyToSubmit": "جاهزة للتقديم",
     "openLink": "فتح الرابط",
@@ -1634,7 +1648,7 @@
     "untickHint": "أزل العلامة إذا لم تُنجز البطاقة هذه الخطوة. يؤدي ذلك إلى فك ربط البطاقة.",
     "remove": "إزالة",
     "markSubmitted": "وضع علامة تم التقديم",
-    "submittedPlaceholder": "الإثبات: رقم تأكيد أو رابط أو بريد",
+    "submittedPlaceholder": "ملاحظة اختيارية: رقم تأكيد أو رابط أو بريد",
     "submittedSend": "وضع علامة تم التقديم",
     "skip": "تخطٍّ",
     "skippedPlaceholder": "لماذا التخطي؟",

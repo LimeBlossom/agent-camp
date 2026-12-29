@@ -182,7 +182,7 @@ test('through outbox: a worker done on a card whose tokens say net higher does n
   const c = hive.tasks().tasks[0];
   assert.equal(c.approvalRequired, true);
   assert.equal(c.netHigherHeld, true);
-  assert.equal(holdMails().filter((m) => /^Net: higher token verdict holds/.test(m.subject)).length, 1, 'the Boss is mailed once');
+  assert.equal(holdMails().filter((m) => m.bossKind === 'approval-hold').length, 1, 'the Boss is mailed once');
   assert.ok(hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === APPROVAL_PENDING));
 });
 

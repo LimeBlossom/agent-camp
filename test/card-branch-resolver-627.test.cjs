@@ -181,10 +181,11 @@ test('the branch the review accepted, still at that head, resolves whatever name
 });
 
 test('a refusal over a branch skipped as another worker\'s does not say it is missing', (t) => {
-  const name = `bulbasaur/${ID}`;
+  const name = 'bulbasaur/old-round';
   const f = floor(t, { branch: name });
   f.branch(name);
-  f.branch(`tepig/${ID}`); // two former-worker branches: neither is taken by name
+  f.branch(`bulbasaur/${ID}`);
+  f.branch(`tepig/${ID}`); // two former-worker branches and the field names neither
   const msg = { from: WORKER, to: 'boss', act: 'done', cardId: ID, subject: 'done ' + ID, body: 'done' };
   const result = handleHarnessFfMerge(WORKER, msg, [f.card], { repos: { Game: f.repo }, bases: { Game: 'master' } }, roster);
   assert.equal(result.kind, 'refused', JSON.stringify(result));
@@ -420,4 +421,47 @@ test('a refusal for a card with no branch field names the former branches it fou
   const result = merge(f, doneMsg(`Branch bulbasaur/${ID}`));
   assert.equal(result.kind, 'refused', JSON.stringify(result));
   assert.match(result.reason, new RegExp(`bulbasaur/${ID}.*tepig/${ID}.*another worker`));
+});
+
+// Card 712: a card declaring Tepig's branch, while Charmander had one for it too.
+test('of several former-worker branches, the one the card declares merges', (t) => {
+  const declared = `tepig/${ID}`;
+  const f = floor(t, { branch: declared });
+  f.branch(`charmander/${ID}`);
+  f.branch(declared);
+  const result = merge(f, doneMsg('# tests 1\n# pass 1\n# fail 0'));
+  assert.equal(result.kind, 'passed', JSON.stringify(result));
+  assert.equal(result.branch, declared, JSON.stringify(result));
+});
+
+// The one way an existing declared branch resolves nothing: a close whose work landed already. It is no refusal.
+test('a close with a recorded merge and an already-merged testsReady branch is skipped, not refused', (t) => {
+  const declared = `grookey/odd`;
+  const f = floor(t, { testsReady: { branch: declared } });
+  git(f.repo, 'branch', declared, 'master');
+  const card = { ...f.card, merges: [{ repo: f.repo, target: 'master', sha: git(f.repo, 'rev-parse', 'master') }] };
+  const result = handleHarnessFfMerge(WORKER, doneMsg(), [card], { repos: { Game: f.repo }, bases: { Game: 'master' } }, roster, true);
+  assert.equal(result.kind, 'skipped', JSON.stringify(result));
+  assert.equal(result.alreadyMerged, true);
+});
+
+test('a missing branch declared twice is named once', (t) => {
+  const gone = `grookey/gone`;
+  const result = merge(floor(t, { branch: gone, testsReady: { branch: gone } }));
+  assert.equal(result.kind, 'refused', JSON.stringify(result));
+  assert.match(result.reason, new RegExp(`^${gone} does not exist`));
+});
+
+test('the sender\'s own branch still wins over a declared former-worker branch among several', (t) => {
+  const f = floor(t, { branch: `tepig/${ID}` });
+  for (const name of ['charmander', 'tepig', 'grookey']) f.branch(`${name}/${ID}`);
+  assert.equal(typedMergeBranch(f.repo, f.card, WORKER, roster), `grookey/${ID}`);
+});
+
+test('a refusal over several former-worker branches lists each with its head', (t) => {
+  const f = floor(t);
+  const heads = ['bulbasaur', 'tepig'].map((n) => [`${n}/${ID}`, f.branch(`${n}/${ID}`)]);
+  const result = merge(f, doneMsg(`Branch tepig/${ID}`));
+  assert.equal(result.kind, 'refused', JSON.stringify(result));
+  for (const [name, head] of heads) assert.ok(result.reason.includes(`${name} @ ${head.slice(0, 8)}`), result.reason);
 });

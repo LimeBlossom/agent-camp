@@ -58,6 +58,29 @@ test('escalate without rework is refused', async (t) => {
   assert.match(hive.inbox('god-1').map((m) => m.subject).join('\n'), /escalate/);
 });
 
+test('noCodeChange that is not a boolean, or without rework, is refused', async (t) => {
+  for (const msg of [{ ...REWORK, escalate: false, noCodeChange: 'yes' }, { to: 'w1', act: 'inform', subject: 'fyi', body: 'x', noCodeChange: true }]) {
+    const { hive, card, send } = await floor(t);
+    send('god-1', msg);
+    assert.equal(hive.inbox('w1').length, 0);
+    assert.equal(card().sendBacks, undefined);
+    assert.match(hive.inbox('god-1').map((m) => m.subject).join('\n'), /noCodeChange/);
+  }
+});
+
+test('patch_card rework carries noCodeChange to the card', async (t) => {
+  const { hive, card } = await floor(t);
+  hive.writeTasks(hive.tasks().tasks.map((c) => ({ ...c, sentBackHead: { head: 'a'.repeat(40), at: '2026-11-29T00:00:00.000Z', by: 'god-1' } })));
+  const rework = { fixes: 'paste the output', escalate: false };
+  const bad = hive.reworkFromPatch('god-1', 'task-patch', { id: 'c', rework: { ...rework, noCodeChange: 'yes' } });
+  assert.equal(bad.ok, false);
+  assert.match(bad.reason, /noCodeChange/);
+  assert.equal(hive.reworkFromPatch('god-1', 'task-patch', { id: 'c', rework: { ...rework, noCodeChange: true } }).ok, true);
+  assert.equal(card().sentBackHead.noCodeChange, true);
+  assert.equal(hive.reworkFromPatch('god-1', 'task-patch', { id: 'c', rework }).ok, true);
+  assert.equal(card().sentBackHead.noCodeChange, undefined, 'a later normal send-back clears it');
+});
+
 test('escalate:false counts the send-back and leaves the card off the top tier', async (t) => {
   const { hive, card, send } = await floor(t);
   send('god-1', { ...REWORK, escalate: false });
@@ -101,9 +124,14 @@ test('patch_card carries rework with a required escalate (card 2478: send carrie
     assert.match(mixed.error, /status/);
     const big = patchCard({ ...base, rework: { fixes: 'b', escalate: { reason: 'wrong approach' } } });
     assert.deepEqual(JSON.parse(fs.readFileSync(big.outboxPath, 'utf8')).body.rework.escalate, { reason: 'wrong approach' });
+    const same = patchCard({ ...base, rework: { fixes: 'b', escalate: false, noCodeChange: true } });
+    assert.deepEqual(JSON.parse(fs.readFileSync(same.outboxPath, 'utf8')).body.rework, { fixes: 'b', escalate: false, noCodeChange: true });
+    assert.match(String(patchCard({ ...base, rework: { fixes: 'b', escalate: false, noCodeChange: 'yes' } }).error), /noCodeChange/);
   } finally { rmTree(dir); }
   const props = CAMP_MCP_TOOLS.find((x) => x.name === 'patch_card').inputSchema.properties;
   assert.ok(props.rework.properties.escalate);
+  assert.equal(props.rework.properties.noCodeChange?.type, 'boolean');
+  assert.deepEqual(props.rework.required, ['fixes', 'escalate'], 'optional: a code change is the default');
   assert.equal(CAMP_MCP_TOOLS.find((x) => x.name === 'send').inputSchema.properties.rework, undefined);
 });
 

@@ -1,6 +1,7 @@
 import { parsePhoneMarkdown, phoneMediaNode } from './phoneMarkdown';
+import { PHONE_ASK_PARTS } from './phoneAskParts';
 import { DEFAULT_APP_TITLE } from '../shared/themePack';
-import { dateSortOrDefault, compareByDate, DATE_SORTS, SORT_LABELS } from '../shared/tasksFilter';
+import { askSortOrDefault, compareByDate, ASK_SORTS, SORT_LABELS } from '../shared/tasksFilter';
 import { DAILY_REVIEW_KIND, DAILY_REVIEW_LABEL } from '../shared/cardOrigin';
 
 /** The phone view's single page (served by phone.ts). Self-contained: inline
@@ -95,6 +96,8 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
 .mochips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 .mochip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
 .mochip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.prio-line { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+.prio-badge { padding: 2px 10px; border: 1px solid var(--line); background: transparent; color: var(--ink2); font: 13px ui-monospace, monospace; min-width: 40px; min-height: 32px; }
 .pchip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .err { color: var(--warn); font-size: 13px; margin-top: 4px; }
 .gate { text-align: center; padding: 48px 16px; }
@@ -208,10 +211,10 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     try { if (p) localStorage.setItem(PROJECT_KEY, p); else localStorage.removeItem(PROJECT_KEY); } catch (e) {}
   }
   var ASK_SORT_KEY = 'md-phone-askSort';
-  var dateSortOrDefault = (${dateSortOrDefault.toString()});
-  var askSort = (function () { try { return dateSortOrDefault(localStorage.getItem(ASK_SORT_KEY)); } catch (e) { return 'newest'; } })();
+  var askSortOrDefault = (${askSortOrDefault.toString()});
+  var askSort = (function () { try { return askSortOrDefault(localStorage.getItem(ASK_SORT_KEY)); } catch (e) { return 'newest'; } })();
   function setAskSort(s) {
-    askSort = dateSortOrDefault(s);
+    askSort = askSortOrDefault(s);
     try { if (askSort !== 'newest') localStorage.setItem(ASK_SORT_KEY, askSort); else localStorage.removeItem(ASK_SORT_KEY); } catch (e) {}
   }
   var BACKLOG_PROJECT_KEY = 'md-phone-backlogProject';
@@ -339,7 +342,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     }).then(function (r) { if (r.status === 401) throw new Error('auth'); if (r.status === 404) throw new Error('stale'); return r.json(); });
   }
   var compareByDate = (${compareByDate.toString()});
-  var ASK_SORTS = ${JSON.stringify(DATE_SORTS.map((id) => ({ id, label: SORT_LABELS[id] })))};
+  var ASK_SORTS = ${JSON.stringify(ASK_SORTS.map((id) => ({ id, label: SORT_LABELS[id] })))};
   var parseMarkdown = (${parsePhoneMarkdown.toString()});
   var phoneMediaNode = (${phoneMediaNode.toString()});
   function spanNode(s) {
@@ -477,6 +480,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
         t.qa.slice().reverse().forEach(function (e) {
           var box = el('div', 'qa' + (e.dismissed ? ' dismissed' : ''));
           box.appendChild(questionNode(e.q));
+          if (e.code) box.appendChild(codeNode({ id: t.id, q: e.q, code: e.code }));
           if (e.a) { box.appendChild(el('div', 'name', 'Answer')); box.appendChild(questionNode(e.a)); }
           else if (e.dismissed) box.appendChild(el('div', 'muted', 'Dismissed'));
           else box.appendChild(el('div', 'muted', 'Open'));
@@ -497,6 +501,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     var n = nodes[key] || build();
     next[key] = n;
     out.push(n);
+    return n;
   }
   function questionNode(text) {
     var box = el('div', 'q'), list = null;
@@ -686,7 +691,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     box.appendChild(label);
     box.appendChild(sel);
     box.appendChild(el('div', 'muted', "The pool starts this project's cards first."));
-    if (err) box.appendChild(el('div', 'err', err));
+    if (err || (state && state.note)) box.appendChild(el('div', 'err', err || state.note));
     return box;
   }
   function setProjectFocus(sel, project) {
@@ -694,13 +699,55 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     // A new node each time, so a refused choice goes back to the saved value even when the error repeats.
     function done(err) {
       errors.projectFocus = err;
-      if (!err && data.projectFocus) data.projectFocus.focus = project;
+      if (!err && data.projectFocus) { data.projectFocus.focus = project; delete data.projectFocus.note; }
       focusRev++; lastJson = '';
       render(); refresh();
     }
     api('/api/project-focus', { project: project }).then(function (r) {
       done(r && r.ok ? '' : ((r && r.error) || 'Focus not changed'));
     }).catch(function () { done('Focus not changed'); });
+  }
+  var switchesOpen = false;
+  function putProjectSwitches() {
+    var state = data.projectSwitches || null;
+    if (!state) return;
+    put('t:switches:' + JSON.stringify([state, errors.projectSwitches || '', switchesOpen]), function () { return projectSwitchesNode(state, errors.projectSwitches || ''); });
+  }
+  function projectSwitchesNode(state, err) {
+    var box = el('details', 'focusbox');
+    box.open = switchesOpen;
+    box.ontoggle = function () { switchesOpen = box.open; };
+    var on = state.projects.filter(function (p) { return state.off.indexOf(p) < 0; }).length;
+    var summary = state.holdAll ? 'Projects: none on' : on === state.projects.length ? 'Projects: all on' : 'Projects: ' + on + ' of ' + state.projects.length + ' on';
+    box.appendChild(el('summary', null, summary));
+    var all = el('button', 'tailbtn', 'All on');
+    all.onclick = function () { setProjectSwitch({ allOn: true }); };
+    box.appendChild(all);
+    state.projects.forEach(function (p) {
+      var row = el('div', 'row');
+      var label = el('label');
+      var sw = el('input');
+      sw.type = 'checkbox';
+      sw.setAttribute('role', 'switch');
+      sw.checked = !state.holdAll && state.off.indexOf(p) < 0;
+      sw.disabled = !!state.holdAll;
+      sw.onchange = function () { setProjectSwitch({ project: p, on: sw.checked }); };
+      label.appendChild(sw);
+      label.appendChild(el('span', null, ' ' + p));
+      var only = el('button', 'tailbtn', 'Only this one');
+      only.onclick = function () { setProjectSwitch({ only: p }); };
+      row.appendChild(label);
+      row.appendChild(only);
+      box.appendChild(row);
+    });
+    if (err || state.fault) box.appendChild(el('div', 'err', err || state.fault));
+    return box;
+  }
+  function setProjectSwitch(change) {
+    function done(err) { errors.projectSwitches = err; lastJson = ''; render(); refresh(); }
+    api('/api/project-switch', change).then(function (r) {
+      done(r && r.ok ? '' : ((r && r.error) || 'Switch not changed'));
+    }).catch(function () { done('Switch not changed'); });
   }
   function setRestart(on, kind) {
     api('/api/restart-pending', on ? { on: true, kind: kind } : { on: false }).then(function (r) {
@@ -980,9 +1027,16 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     });
     var shown = (active ? data.asks.filter(function (q) { return q.project === active; }) : data.asks)
       .slice()
-      .sort(function (a, b) { return compareByDate(a.askedAt, b.askedAt, askSort); });
+      .sort(function (a, b) {
+        // Priority comes ordered from the server, by card; the sort is stable, so a card's asks stay oldest first.
+        if (askSort === 'priority') return data.askOrder.indexOf(a.id) - data.askOrder.indexOf(b.id);
+        return compareByDate(a.askedAt, b.askedAt, askSort);
+      });
     shown.forEach(function (q) {
-      put('a:' + JSON.stringify([q, fmtWhen(q.askedAt), errors['ans:' + q.id + ':' + q.q] || '', errors['bl:' + q.id] || '', draftMoves]), function () { return askCard(q); });
+      // The score moves with other cards and the clock. A rebuild would lose a pasted key, so it is written onto the reused node.
+      var shape = Object.assign({}, q, { prio: !!q.prio });
+      var node = put('a:' + JSON.stringify([shape, fmtWhen(q.askedAt), errors['ans:' + q.id + ':' + q.q] || '', errors['bl:' + q.id] || '', draftMoves]), function () { return askCard(q); });
+      if (q.prio) showPrio(node, q);
     });
   }
   // Which result row has an action box open: 'reply' | 'followup' | 'reopen', by cardId|at.
@@ -1085,6 +1139,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     if (errors['fb:' + r.id]) c.appendChild(el('div', 'err', errors['fb:' + r.id]));
     return c;
   }
+  ${PHONE_ASK_PARTS}
   function askCard(q) {
     var c = el('div', 'card');
     var head = el('div', 'askhead');
@@ -1092,11 +1147,22 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     head.appendChild(titleLink('name', q.id, q.title));
     if (q.difficulty) head.appendChild(el('span', 'muted', q.difficulty));
     c.appendChild(head);
+    if (q.prio) {
+      var badge = el('button', 'prio-badge');
+      var why = el('span', 'muted prio-why');
+      badge.onclick = function () { prioOpen[q.id] = !prioOpen[q.id]; render(); };
+      c.prio = { badge: badge, why: why };
+      var line = el('div', 'prio-line');
+      line.appendChild(badge);
+      line.appendChild(why);
+      c.appendChild(line);
+    }
     if (q.assignee) c.appendChild(el('div', 'muted', q.assignee));
     (q.relations || []).forEach(function (line) { c.appendChild(el('div', 'muted', line)); });
     var asked = fmtWhen(q.askedAt);
     if (asked) c.appendChild(el('div', 'muted', 'Asked ' + asked));
     c.appendChild(questionNode(q.q));
+    if (q.code) c.appendChild(codeNode(q));
     var row = el('div', 'btnrow');
     var shelve = el('button', 'pchip', 'Backlog');
     shelve.onclick = function () {
@@ -1244,6 +1310,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     var mergeOnlyOn = data.mergeOnly === true;
     var drained = mergeLanes.every(function (l) { return !l.running && !l.queue.length; });
     putProjectFocus();
+    putProjectSwitches();
     put('t:mergeonly:' + mergeOnlyOn + drained, function () {
       var box = el('div', 'mobox');
       var mrow = el('div', 'mochips');

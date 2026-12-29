@@ -12,6 +12,7 @@ import { retireSupersededAsks } from '../shared/taskLedger';
 import { TEST_FIX_KIND } from './redOnBase';
 import { type MergeLink, withMergeLink } from './reviewVerdicts';
 import { stripLimeApproval } from '../shared/closeFields';
+import { opportunityTag } from './opportunityGate';
 import { joinNote, Raw, isRaw, text } from './taskPatchShared';
 import { normalizeUncovered, isQAAnswers } from './taskPatchFields';
 
@@ -127,8 +128,9 @@ export function withAppends(card: Raw, b: Raw, now: string, sender: string, full
   if (b.humanQAAppend !== undefined) {
     const qa = b.humanQAAppend as Raw;
     const prior = Array.isArray(card.humanQA) ? card.humanQA : [];
-    const entry: Raw = { q: qa.q, askedAt: typeof qa.askedAt === 'string' ? qa.askedAt : now, askedBy: sender };
+    const entry: Raw = { q: qa.q, askedAt: typeof qa.askedAt === 'string' ? qa.askedAt : now, askedBy: sender, ...opportunityTag(qa) };
     if (isQAAnswers(qa.answers)) entry.answers = qa.answers;
+    if (isRaw(qa.configChange)) entry.configChange = { diff: String(qa.configChange.diff), base: String(qa.configChange.base), tree: String(qa.configChange.tree), why: String(qa.configChange.why), ...(typeof qa.configChange.digest === 'string' ? { digest: qa.configChange.digest } : {}) };
     if (qa.tokensAsk === true) entry.tokensAsk = true;
     if (Array.isArray(qa.approves)) entry.approves = qa.approves;
     if (secretSlotBackend(qa.secret)) entry.secret = qa.secret;
@@ -142,7 +144,7 @@ export function withAppends(card: Raw, b: Raw, now: string, sender: string, full
   }
   if (isRaw(b.resultsAppend)) {
     const prior = Array.isArray(card.results) ? card.results : [];
-    out.results = [...prior, { text: String(b.resultsAppend.text), label: b.resultsAppend.label, at: now }];
+    out.results = [...prior, { text: String(b.resultsAppend.text), label: b.resultsAppend.label, at: now, ...opportunityTag(b.resultsAppend) }];
   }
   if (b.approveAction === null || b.merge === false) out.approveAction = undefined;
   else if (isRaw(b.approveAction) && isRaw(b.humanQAAppend)) {

@@ -7,6 +7,7 @@
  * and never touches disk, so the rules are unit-testable.
  */
 
+import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
 import { stepsFor } from './taskPatchGates';
 import { TESTS_READY_CLAIM, onlyTestFiles } from './testsCheckpoint';
 import { FINISH_CARD_CLAIM } from './finishCardClaim';
@@ -16,12 +17,15 @@ import { ONE_TIER_UP_CLAIM } from '../shared/modelTiers';
 import { testsReadyThen } from '../shared/agentRole';
 import { singleCardAssignmentRefusal, singleCardWakeRefusal } from '../shared/spawnedWorkers';
 import { claudeConfigHardCard, claudeConfigRaiseEntry, type DifficultyRaised } from './claudeConfigFence';
+import { cardEngineRefusal } from './cardEngineGate';
 import { artCodeKindError, artDifficultyError, artKindHintError, artOutputFiles, isArtCard } from '../shared/workKind';
 import { campCardBarError, harmShapeError } from '../shared/campCardBar';
 import { cardSteps, currentStep, type StepsCard } from '../shared/cardSteps';
 import { isBacklogged } from '../shared/backlog';
 import { hasOpenAsk } from '../shared/openAsk';
 import { holdWaiter } from '../shared/bossHold';
+import { hasOpenHumanQA } from './autoUnblockDependents';
+import { approvalAnswersHold, questionStillHolding } from './harnessFfMerge';
 import { validateDependencies, canStartTask, getUnmetDependencies, type TaskLike } from '../shared/taskDeps';
 import { NEXT_PRIORITY_REFUSAL, isNextPriority } from '../shared/taskPriority';
 import { headOnBranch, branchChangedFiles } from './approvedMerge';
@@ -31,13 +35,15 @@ import { cardRelationError } from '../shared/cardRelations';
 import { undefinedSubjectError } from '../shared/askSubject';
 import { ambiguousCardRefReason, resolveCardRef, resolveCardRefList } from '../shared/cardRef';
 import { doneAwaitsBoss } from '../shared/poolCard';
-import { ownParkedCard } from '../shared/settleHandoff';
+import { ownParkedCard, PLAYER_TEXT_HOLD_SUBJECT } from '../shared/settleHandoff';
 import { mayPatchHeldPiece } from '../shared/heldPiece';
 import { computeWaitingOn, planWorkerWait, workerWaitOf } from '../shared/waitingOn';
 import { coverageError, keepApproval, reviewVerdictsError, tokensError, tokensHasApproval, tokensNetHigher } from '../shared/closeFields';
 import { branchTestTitles } from './designReview';
+import { cardEditOpportunityError } from './opportunityGate';
 import { TaskAct, Raw, WORKER_PATCH, BOSS_PATCH, BOSS_CREATE, TaskPlan, TaskMessageInput, isRaw, text, joinNote, PENDING_GATE_RE, gateRound, type PendingGate } from './taskPatchShared';
 import { OWED_SETTLED_SHAPE } from '../shared/owedQuestion';
+import { confirmsReleasedHold, planRuleCheck } from './ruleCheck';
 import { lastMergedHead } from './sentBackWork';
 import { reviewVerdictsCloseError, CLOSE_CLAIM, NET_HIGHER_CLAIM, CLOSING_REFUSAL, DONE_REFUSAL, SUITE_DECLINE_REFUSAL, GATE_REBASE_REFUSAL, SUITE_DECLINE_UNREADABLE_REFUSAL, openSuiteDecline, CLOSED_REFUSAL, DIRTY_REFUSAL, BRIEF_REFUSAL, withPatchSteps, sentBackWorkHead, screenshotCloseError, limeYesOnCard, limeAnswerQuoted, tokensCloseError, netHigherVerdict, netHigherApproved, tokenApprovalAskOpen, fixCloseError, fileOnDisk, followUpError, uncoveredRefusal, BACKLOG_QUOTE_REFUSAL, BACKLOG_REFUSAL } from './taskPatchGates';
 import { parseBody, WAITING_ON_UNITY, BLOCKED_STATUS_REFUSAL, badField, planStepDone, planDesignRows, designTestsError } from './taskPatchFields';
@@ -53,7 +59,7 @@ export type { AutoCloseCtx, AutoCloseVerdict } from './taskPatchGates';
 export { TESTS_READY_THEN, isQAAnswers } from './taskPatchFields';
 export { BOSS_NOTES_KEEP } from './taskPatchAppends';
 export type { BossNote } from './taskPatchAppends';
-export { switchedOffRefusal, normalizePoolEdit, checkPoolEdit, endMergeAsk, endHarnessHeadAsks, passedTests, notCatchingBugReason, redOnBaseReopen } from './taskPatchPool';
+export { switchedOffRefusal, normalizePoolEdit, checkPoolEdit, endMergeAsk, endHarnessHeadAsks, passedTests, notCatchingBugReason, redOnBaseReopen, testFixConfirmed } from './taskPatchPool';
 export type { PoolEditSources, PoolOwnerCheck, RedOnBaseReopen } from './taskPatchPool';
 
 export function planTaskMessage(m: TaskMessageInput): TaskPlan {
@@ -89,6 +95,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   if (!m.isBoss && (b.effort !== undefined || (Array.isArray(b.steps) && b.steps.some((s) => isRaw(s) && s.effort !== undefined)))) {
     return { ok: false, id, reason: 'only the Boss and Lime set effort, on a card or a step' };
   }
+  if (!m.isBoss && (b.humanQAAppend as { configChange?: unknown } | undefined)?.configChange !== undefined) return { ok: false, id, reason: 'only the Boss puts a config change on a card' };
   const allowed = m.act === 'task-create' ? BOSS_CREATE : m.isBoss ? BOSS_PATCH : WORKER_PATCH;
   const extra = Object.keys(b).filter((k) => !allowed.has(k));
   if (extra.length) return { ok: false, id, reason: `field${extra.length > 1 ? 's' : ''} not allowed: ${extra.join(', ')} (allowed: ${[...allowed].join(', ')})` };
@@ -134,6 +141,9 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     const briefNow = typeof b.brief === 'string' ? b.brief : m.tasks.filter(isRaw).find((c) => c.id === id)?.brief;
     if (typeof briefNow === 'string' && briefNow.includes(EXPLORATION_MARKER)) return { ok: false, id, reason: `card ${id}: blind true needs a brief with no exploration findings; send the brief without them (brief replaces the whole field)` };
   }
+  // The harness's own asks are about merges and pushes; the names they quote are not applications.
+  const untracked = m.sender === 'harness' || m.sender === 'human' ? null : cardEditOpportunityError(b, m.findOpportunity);
+  if (untracked) return { ok: false, id, reason: untracked };
   if (b.effort !== undefined && m.sender !== 'harness' && m.sender !== 'human' && !text(b.effortReason)) {
     return { ok: false, id, reason: 'setting effort requires effortReason: say why in a few words' };
   }
@@ -201,6 +211,8 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
       const startCheck = canStartTask(card as TaskLike, cards as TaskLike[]);
       if (!startCheck.ok) return { ok: false, id: newId, reason: startCheck.reason ?? 'dependencies are not done' };
     }
+    const engineErr = m.cardEngineBlock ? cardEngineRefusal(newId, card, m.cardEngineBlock) : undefined;
+    if (engineErr) return { ok: false, id: newId, reason: engineErr };
     return { ok: true, kind: 'create', id: newId, card, fields, ...(difficultyRaised ? { difficultyRaised } : {}) };
   }
 
@@ -214,7 +226,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   const takesBack = !m.isBoss && ownParkedCard(stored, m.sender, Date.parse(m.now));
   const card = takesBack ? { ...stored, assignee: m.sender } : stored;
   // A held done's worker may still send the piece it waits for, though the card has lost its assignee.
-  if (!m.isBoss && card.assignee !== m.sender && !mayPatchHeldPiece(m.heldDoneOn?.(id), m.sender, card.assignee, fields)) return { ok: false, id, reason: `card ${id} is not assigned to you` };
+  if (!m.isBoss && card.assignee !== m.sender && !mayPatchHeldPiece(m.heldDoneOn?.(id), m.sender, card.assignee, fields) && !confirmsReleasedHold(card, m.sender, fields)) return { ok: false, id, reason: `card ${id} is not assigned to you` };
   // Card 827: the Boss accepts the commits whose game-writing load could not be read; the sweep re-drives the done.
   if ('writingLoadAccept' in b) {
     if (b.writingLoadAccept !== true) return { ok: false, id, reason: 'writingLoadAccept must be true' };
@@ -223,6 +235,14 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     if (!acc.ok) return { ok: false, id, reason: acc.reason ?? 'writingLoadAccept refused' };
     b = { ...b, writingLoadAccepted: acc.accepted, writingLoadHold: undefined, ...(hold?.done ? { playerTextRedrive: hold.done } : {}) };
     delete b.writingLoadAccept;
+  }
+  // Card 827: the Boss's keep or cut on held wording; the sweep acts on it.
+  if ('playerTextAnswer' in b) {
+    if (b.playerTextAnswer !== 'keep' && b.playerTextAnswer !== 'cut') return { ok: false, id, reason: 'playerTextAnswer must be "keep" or "cut"' };
+    if (!m.isBoss || m.sender === 'harness') return { ok: false, id, reason: 'only the Boss gives playerTextAnswer' };
+    if (!card.playerTextHold) return { ok: false, id, reason: `no wording is held on ${id}` };
+    b = { ...b, playerTextHold: { ...(card.playerTextHold as object), answer: b.playerTextAnswer } };
+    delete b.playerTextAnswer;
   }
   if (b.reviewPassed !== undefined && b.reviewPassed !== null) {
     const badReview = validateReviewPassed(b.reviewPassed, cardSteps({ ...card, ...b }));
@@ -340,17 +360,31 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     const refused = planWithdrawAsk(card, b, m.sender, m.isBoss, m.now, patch, cards as TaskLike[]);
     if (refused) return { ok: false, id, reason: refused };
   }
+  // Card 4946: the assignee confirms the recorded rules the merge gate held the card on.
+  delete patch.ruleCheck;
+  if (b.ruleCheck !== undefined) {
+    const checks = planRuleCheck(card, b.ruleCheck, b.notesAppend);
+    if (typeof checks === 'string') return { ok: false, id, reason: checks };
+    patch.ruleChecks = checks;
+  }
   // Card 930: a new symptom check is unproven until the harness reads it against the branch head again.
   if (b.symptomCheck !== undefined && card.symptomCheckVerified !== undefined) patch.symptomCheckVerified = undefined;
   if (patch.sendBacks !== undefined) {
     // Card 2450: the head sent back, so a done at it (or before it) is refused rather than merged again.
-    const rejected = sentBackWorkHead(card, m.worktreeHead) ?? (card.review as { head?: string } | undefined)?.head ?? lastMergedHead(card);
+    // A send-back that finds no head still replaces a recorded noCodeChange: this one asks for a code change.
+    const prior = card.sentBackHead as { head?: string; noCodeChange?: boolean } | undefined;
+    const rejected = sentBackWorkHead(card, m.worktreeHead) ?? (card.review as { head?: string } | undefined)?.head ?? lastMergedHead(card) ?? (prior?.noCodeChange ? prior.head : undefined);
     if (rejected) patch.sentBackHead = { head: rejected, at: m.now, by: m.sender };
   }
   // A worker the Boss or Dispatcher names takes the card off its review wait: a stamp left on releases the name in this same write.
   const takesOffReview = m.isBoss && m.sender !== 'harness' && card.kind !== 'review' && b.status !== 'done' && !!text(b.assignee) && b.assignee !== card.assignee
     && card.review !== undefined;
   if (takesOffReview) patch.review = undefined;
+  // A status change would drop Lime's hold past the approval check and leave accepted work that nothing merges.
+  const held = card.bossTriage as { reason?: unknown; waitingOn?: unknown } | undefined;
+  if (m.isBoss && m.sender !== 'harness' && (b.status === 'todo' || b.status === 'doing') && card.reviewPassed && held && holdWaiter(held) === 'lime') {
+    return { ok: false, id, reason: `${id} has accepted work held for Lime: send triageResolved without status (it merges once Lime's approval covers it), or send it back with rework.` };
+  }
   if (m.isBoss && (b.status === 'todo' || b.status === 'doing')) {
     if (card.review !== undefined) patch.review = undefined;
     if (card.verifying !== undefined) patch.verifying = undefined;
@@ -381,7 +415,30 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   // Pichu's notes are routing, not rulings; a hold on Lime is not the Boss's to clear; a hold this patch set stays.
   const ruled = m.sender === m.bossId && (b.triageResolved === true || [b.notesAppend, b.briefAppend].some((v) => typeof v === 'string' && v.trim() !== ''));
   const hold = card.bossTriage as { reason?: unknown; waitingOn?: unknown } | undefined;
-  if (ruled && hold && holdWaiter(hold) === 'boss' && !('bossTriage' in patch)) patch.bossTriage = undefined;
+  // A wording keep lifts its own hold, in the sweep, with the review that waits on it.
+  const keeps = (b.playerTextHold as { answer?: unknown } | undefined)?.answer === 'keep' && String(hold?.reason ?? '').includes(PLAYER_TEXT_HOLD_SUBJECT);
+  if (ruled && !keeps && hold && holdWaiter(hold) === 'boss' && !('bossTriage' in patch)) patch.bossTriage = undefined;
+  // A hold on Lime is lifted only by an approval of Lime's that covers the work; asking to drop any other is refused, never ignored.
+  if (m.sender === m.bossId && b.triageResolved === true && hold && holdWaiter(hold) === 'lime' && !('bossTriage' in patch)) {
+    const work = (merged.reviewPassed ?? merged.limeApproval) as { repo?: string; target?: string; branch?: string } | undefined;
+    // Asks are judged as they stand after this patch, which may have withdrawn one.
+    const asked = { ...merged, humanQA: patch.humanQA ?? card.humanQA } as Record<string, unknown>;
+    const of = { repo: work?.repo, target: work?.target, branch: work?.branch };
+    const accepted = !!card.reviewPassed;
+    const answered = approvalAnswersHold(asked, of, accepted);
+    if (!answered) {
+      const question = questionStillHolding(asked, of, accepted);
+      return { ok: false, id, reason: question
+        ? `${id}: triageResolved lifts nothing here. Lime's approval covers the work, but the card still waits on Lime's open question "${question}". Do not ask for the merge again; that question ends with Lime's answer, or with withdrawAsk if you wrote it.`
+        : `${id}: triageResolved lifts nothing here. The hold waits on Lime and no approval of Lime's covers the work, so only Lime's answer ends it: use ask_lime with an on_approve merge action.` };
+    }
+    Object.assign(patch, answered, { bossTriage: undefined });
+    // withdrawAsk may have queued the card; accepted work goes to its merge, not back to a worker.
+    if (accepted && b.status === undefined) delete patch.status;
+    // Unaccepted work with no ask left has nothing to wait on Lime for; a review wait left on it is never claimed.
+    const review = card.review as { by?: string } | undefined;
+    if (!accepted && review?.by === 'lime' && !hasOpenHumanQA(asked)) patch.review = undefined;
+  }
   if (isArtCard(merged) && (b.difficulty ?? card.difficulty) !== 'hard') patch.difficulty = 'hard';
   let difficultyRaised: DifficultyRaised | undefined;
   if (cfgCard && (b.difficulty ?? card.difficulty) !== 'hard') {
@@ -484,6 +541,15 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     if (dropped) return { ok: false, id, reason: dropped };
   }
   if (takesBack) Object.assign(patch, { assignee: m.sender, releasedBy: undefined, preferredUntil: undefined });
+  // Judged on the card this patch leaves, so one patch may set the engine and the step that allows it.
+  // A new difficulty or step list is refused too when it takes a pin that ran until now off the current step.
+  // A step that only becomes current later is the pick's to report.
+  if (m.cardEngineBlock) {
+    const setsEngine = b.engine !== undefined && b.engine !== null;
+    const reshapes = (b.difficulty !== undefined || b.steps !== undefined) && !cardEngineRefusal(id, card, m.cardEngineBlock);
+    const engineErr = setsEngine || reshapes ? cardEngineRefusal(id, { ...card, ...patch }, m.cardEngineBlock) : undefined;
+    if (engineErr) return { ok: false, id, reason: engineErr };
+  }
   // A worker's then is not its choice: a value that differs from the derived one is ignored and reported (card 2172).
   const thenSent = isRaw(b.testsReady) && b.testsReady.then !== undefined ? String(b.testsReady.then) : undefined;
   return { ok: true, kind: 'patch', id, patch, fields, ...(difficultyRaised ? { difficultyRaised } : {}), ...(thenSent !== undefined && thenSent !== derivedThen ? { thenIgnored: { sent: thenSent, kept: derivedThen } } : {}), ...(dateParkReleased?.kind === 'date' ? { parkReleased: { until: dateParkReleased.until } } : {}) };
@@ -555,8 +621,10 @@ export function taskRefusalBody(act: TaskAct, body: unknown, reason: string): st
   return `Your ${act} did not land and nothing was changed: ${reason}\nResend with a corrected field: fix the message below and write it as ONE new JSON file in your outbox.\n\n${JSON.stringify({ to: 'harness', act, body: refused })}`;
 }
 
-export function taskPatchHowTo(): string {
-  return 'tasks.json is read-only for agents. Change your card with the camp tool patch_my_card {id, ...only the fields you change}: status "doing", notesAppend, result (the outcome summary), brief or briefAppend (handoff context), stepDone {step, summary}, escalate {reason}, tokens, waitingOn. It returns after the harness applied or refused the edit, with why. ' + CLOSE_CLAIM + ' When your work is finished, call finish_card {cardId, brief, summary, paths?, uncovered?, testsRun?} once: ' + FINISH_CARD_CLAIM + '. When your failing tests are committed on a branch, call finish_card with uncovered (it sends the testsReady handoff): one {step, why} per original step these tests do not cover ([] if every step has a test; re-read the original proposal, not just your tests); the harness sets the handoff from your role and refuses a head that is not on the branch. With an "implement" handoff the harness takes over (' + TESTS_READY_CLAIM + '), so end your turn; do not implement in this session. If your model cannot handle the card, call patch_my_card with escalate {reason}: your next session starts ' + ONE_TIER_UP_CLAIM + ', and the reason goes in the card notes. A card\'s steps (shown on its line in my-tasks.md, the current one named) each carry a work kind, and your engine follows the current step\'s kind. Finish a step that is neither the tests step nor the last with patch_my_card stepDone; ' + STEP_CLAIM + ', so end your turn. For a status message to the Boss or another agent use the camp tool inform {to, subject, body}.';
+export function taskPatchHowTo(engine: CampToolEngine): string {
+  const patch = campToolCall('patch_my_card', engine);
+  const finish = campToolCall('finish_card', engine);
+  return 'tasks.json is read-only for agents. Change your card with the camp tool ' + patch + ' {id, ...only the fields you change}: status "doing", notesAppend, result (the outcome summary), brief or briefAppend (handoff context), stepDone {step, summary}, escalate {reason}, tokens, waitingOn. It returns after the harness applied or refused the edit, with why. ' + CLOSE_CLAIM + ' When your work is finished, call ' + finish + ' {cardId, brief, summary, paths?, uncovered?, testsRun?} once: ' + FINISH_CARD_CLAIM + '. When your failing tests are committed on a branch, call ' + finish + ' with uncovered (it sends the testsReady handoff): one {step, why} per original step these tests do not cover ([] if every step has a test; re-read the original proposal, not just your tests); the harness sets the handoff from your role and refuses a head that is not on the branch. With an "implement" handoff the harness takes over (' + TESTS_READY_CLAIM + '), so end your turn; do not implement in this session. If your model cannot handle the card, call ' + patch + ' with escalate {reason}: your next session starts ' + ONE_TIER_UP_CLAIM + ', and the reason goes in the card notes. A card\'s steps (shown on its line in my-tasks.md, the current one named) each carry a work kind, and your engine follows the current step\'s kind. Finish a step that is neither the tests step nor the last with ' + patch + ' stepDone; ' + STEP_CLAIM + ', so end your turn. For a status message to the Boss or another agent use the camp tool ' + campToolCall('inform', engine) + ' {to, subject, body}.';
 }
 
 /** The Boss's version: it creates cards and may change any field it plans with. */

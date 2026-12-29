@@ -12,7 +12,7 @@ import { applyReservations, parseReservations } from '../shared/reservations';
 import { isWeakModel } from '../shared/modelStrength';
 import { resolveNamedModel } from '../shared/modelCatalogCheck';
 import { SpawnParking } from './spawnParking';
-import { spawnRequestEngines, imageMakingSpawnError, getEngines, parseEngineList, engineRefId, getEngineThresholds, chooseSpawnEngine } from './engineChoice';
+import { spawnRequestEngines, imageMakingSpawnError, getEngines, parseEngineList, engineRefId, getEngineThresholds, chooseSpawnEngine, imageOnlySpawn } from './engineChoice';
 import { sameEntry } from '../shared/modelBalance';
 import { isExhausted } from './providerLimits';
 import { advanceHoldClock, idleOutsideHold } from '../shared/limitHold';
@@ -133,6 +133,8 @@ export async function processSpawnRequest(filePath: string): Promise<void> {
   if (!objective) { fail('missing "objective"'); return; }
   const spawnedFor = spawnedForFromRequest(raw);
   if (!spawnedFor.ok) { fail(spawnedFor.reason); return; }
+  const offCard = spawnedFor.cards.find((id) => hive.heldOffId(id));
+  if (offCard) { fail(`${offCard} is in a project Lime switched off`); return; }
 
   const spawnId = spawnWorkerId(raw, basename(filePath).replace(/\.json$/i, ''), (id) => liveWorkers.has(id));
   if (!spawnId.ok) { fail(spawnId.reason); return; }
@@ -160,10 +162,14 @@ export async function processSpawnRequest(filePath: string): Promise<void> {
   const tiers = parseModelTiers(cfgSpawn.modelTiers);
   const agy = agyOn(tiers);
   const sonnetBan = noSonnetWork({ kind: step?.kind ?? raw.kind, project: (card as { project?: unknown } | undefined)?.project });
-  const kindEngines = spawnRequestEngines({ hard, engines: raw.engines, command: raw.command, provider: raw.provider, kind: raw.kind }, agy);
+  const kindEngines = spawnRequestEngines({ hard, engines: raw.engines, command: raw.command, provider: raw.provider, kind: raw.kind }, agy, cfgSpawn);
   if (kindEngines) raw.engines = kindEngines;
   const imageErr = imageMakingSpawnError({ ...raw, defaultCommand: cfgSpawn.defaultCommand });
   if (imageErr) { fail(imageErr); return; }
+  const named = raw.command || raw.provider ? inferAgentProvider(raw.command, raw.provider) : undefined;
+  const held = imageOnlySpawn(named, raw.engines, step?.kind ?? raw.kind, cfgSpawn);
+  if ('error' in held) { fail(held.error); return; }
+  if (held.engines) raw.engines = held.engines as typeof raw.engines;
   const engineTable = getEngines(cfgSpawn);
   const difficultyOrder = engineOrderFor(parseEngineList(raw.engines), difficulty, (ref) => isWeakModel(engineTable[engineRefId(ref)]?.model));
   const now = Date.now();
@@ -266,6 +272,7 @@ export async function processSpawnRequest(filePath: string): Promise<void> {
     provider: raw.provider,
     role: 'worker',
     cwd,
+    spawnRequest: true,
     ...(spawnedFor.cards.length ? { spawnedFor: spawnedFor.cards } : {})
   };
   // Phase 2: grant this worker a broker capability over the currently-enabled
@@ -431,7 +438,9 @@ export async function ephemeralWorkerTick(): Promise<void> {
     //     worker-qa/worker-bizreview). A double teardown is a harmless no-op.
     for (const [workerId, rec] of [...liveWorkers]) {
       if (rec.releasing) continue;
-      if (workerSignaledDone(workerId, rec.spawnedAt)) {
+      // Parked by Lime's switch, not finished: release would drop its session and could remove its worktree.
+      const switchedOff = hive.holdsHeldCard(ptyToAgent.get(workerId) ?? workerId);
+      if (!switchedOff && workerSignaledDone(workerId, rec.spawnedAt)) {
         // Success: the worker already replied in-thread; just release it.
         rec.releasing = true;
         rec.outcome = 'done';
@@ -465,7 +474,7 @@ export async function ephemeralWorkerTick(): Promise<void> {
       const isHeld = limitWaits.has(agentId);
       rec.holdClock = advanceHoldClock(rec.holdClock ?? { heldMs: 0 }, isHeld, rawIdleMs, Date.now());
       const idleMs = idleOutsideHold(rawIdleMs, rec.holdClock);
-      if (!isHeld && idleMs > idleTimeoutMs) {
+      if (!switchedOff && !isHeld && idleMs > idleTimeoutMs) {
         rec.releasing = true;
         rec.outcome = 'reaped-idle';
         console.warn(`[worker] reaping idle ${workerId} (${Math.round(idleMs / 60000)}min idle)`);
@@ -501,7 +510,7 @@ export async function ephemeralWorkerTick(): Promise<void> {
         for (const path of hardSpawnRetryAt.keys()) if (!paths.has(path)) { hardSpawnRetryAt.delete(path); spawnParking.forget(path); }
       }
       for (const f of files) {
-        if (liveWorkers.size >= maxWorkers) break;
+        if ([...liveWorkers.keys()].filter((id) => !hive.holdsHeldCard(ptyToAgent.get(id) ?? id)).length >= maxWorkers) break;
         await processSpawnRequest(join(dir, f));
       }
     }

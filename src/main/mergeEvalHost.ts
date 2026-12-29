@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { HarnessFfMergeOutcome, HiveMessageLike, QueuedCampSuite, RosterEntry } from './harnessFfMerge';
 import type { CampSuiteEvidence, CampSuitePlan } from './campMergeSuite';
 import type { LandDeps, LandScope } from './mergeLandPush';
+import type { RuleSkips } from './projects';
 import type { PreflightOptions, PreflightResult } from './mergePreflight';
 import type { ProjectSuite } from './projects';
 
@@ -21,6 +22,7 @@ export interface FfMergeInput {
   repos: { GT?: string; HoHo?: string; Camp?: string; [kind: string]: string | undefined };
   bases?: Record<string, string>;
   suites?: Record<string, ProjectSuite>;
+  ruleSkips?: Record<string, RuleSkips>;
   localOnlyAgents?: string[];
   roster: readonly RosterEntry[];
   closing: boolean;

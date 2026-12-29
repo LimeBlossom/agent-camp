@@ -92,6 +92,7 @@
     "noteAria": "{{name}} 的笔记"
   },
   "askMe": {
+    "showCode": "查看代码",
     "openCard": "打开卡片",
     "openCardTitle": "打开此提问所属的卡片（简介、步骤和备注）",
     "allProjects": "全部",
@@ -377,6 +378,14 @@
       "hardStopDesc": "触发时直接终止智能体，而不仅是约束。关闭 = 先引导（推荐）。",
       "killOnTrip": "触发即终止",
       "steerFirst": "先引导",
+      "hotFile": {
+        "title": "每周热点文件检查",
+        "day": "星期",
+        "lookbackMonths": "回溯（月）",
+        "perProject": "每个项目的审查数",
+        "minFixCommits": "最少新修复数",
+        "restWeeks": "审查后间隔（周）"
+      },
       "saved": "已保存"
     },
     "memory": {
@@ -611,6 +620,8 @@
     "saveAsProject": "另存为项目",
     "saveAsProjectTitle": "把这个文件夹保存到你的项目里，下次一键选择",
     "directAssignOnly": "仅限直接分配（不加入任务池）",
+    "poolRoleMissing": "角色“{{role}}”没有任务池条目，因此该智能体只会收到直接分配给它的卡片。如需添加，请在 config.json 中设置 poolAssignment.roles。",
+    "poolRoleBad": "config.json 中已忽略：{{detail}}",
     "gitIsolation": "Git 隔离（独立工作树）",
     "resumeSession": "恢复会话 ID（可选）",
     "resumePlaceholder": "粘贴 Claude 会话 ID 以继续其对话",
@@ -1605,6 +1616,9 @@
     "daysAgo": "{{days}} 天前",
     "closes": "{{day}}截止",
     "closesLabel": "截止日期",
+    "target": "Camp 目标日期：{{day}}",
+    "targetLabel": "Camp 目标日期",
+    "noClosingDate": "没有已知的截止日期",
     "next": "{{holder}}：{{step}}",
     "readyToSubmit": "可以提交",
     "openLink": "打开链接",
@@ -1634,7 +1648,7 @@
     "untickHint": "如果该卡片并未完成此步骤，请取消勾选。这会解除卡片关联。",
     "remove": "删除",
     "markSubmitted": "标记为已提交",
-    "submittedPlaceholder": "凭证：确认号、链接或邮件",
+    "submittedPlaceholder": "备注（可选）：确认号、链接或邮件",
     "submittedSend": "标记为已提交",
     "skip": "跳过",
     "skippedPlaceholder": "为什么跳过？",

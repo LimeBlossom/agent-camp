@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
 const { classifyBossHold, openBossHolds, bossHoldsSection } = loadTs('src/shared/bossHold.ts');
-const { approvalSourceOf, approvalAskBody, rebaseInstruction } = loadTs('src/main/bossHoldRouting.ts');
+const { approvalSourceOf, approvalHoldMail, rebaseInstruction } = loadTs('src/main/bossHoldRouting.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { computeWaitingOn } = loadTs('src/shared/waitingOn.ts');
 const { bossCompactResumeText } = loadTs('src/shared/hiveNudge.ts');
@@ -30,30 +30,22 @@ test('classifyBossHold: a cause passed by the writer wins over the prose', () =>
   assert.equal(classifyBossHold(hold('anything'), 'approval'), 'approval');
 });
 
-test('approval hold becomes a Lime ask the patch planner accepts, and the card waits on Lime not the Boss', () => {
-  const card = { id: 'c1', title: 'Thing', status: 'doing', assignee: 'w1', tokens: { net: 'higher' }, review: { by: 'r' }, bossTriage: { at: 'x', reason: 'r' }, reviewPassed: { ...passed, step: 1 } };
+test('an approval hold with a merge to run is a Boss mail naming the merge, not a Lime ask', () => {
+  const card = { id: 'c1', title: 'Thing', description: 'Do the thing.', status: 'doing', assignee: 'w1', reviewPassed: { ...passed, step: 1 } };
   const action = approvalSourceOf(card, {});
   assert.equal(action.head, SHA);
-  const body = approvalAskBody(card, { reason: "tokens.net is higher, so the merge needs Lime's approval", netHigher: true, action });
-  assert.equal(body.humanQAAppend.tokensAsk, true);
-  assert.match(body.humanQAAppend.q, /Reply \*\*good\*\* to merge/);
-  const plan = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: [card], now: '2026-12-15T00:00:00Z', body });
-  assert.equal(plan.ok, true, plan.reason);
-  const next = { ...card, ...plan.patch, review: undefined, bossTriage: undefined };
-  assert.ok(next.approveAction, 'the same approveAction ask_lime writes');
-  const waits = computeWaitingOn(next, [next]).map((w) => w.kind);
-  assert.ok(waits.includes('lime'), waits.join());
-  assert.ok(!waits.includes('boss-triage'), waits.join());
+  const mail = approvalHoldMail(card, { reason: 'net higher', action });
+  assert.match(mail.subject, /^c1: approval held/);
+  for (const part of ['Do the thing.', action.branch, action.worktree, SHA, action.target, 'on_approve']) assert.ok(mail.body.includes(part), part);
 });
 
-test('approval hold with no merge to run is a yes/no ask', () => {
-  const card = { id: 'c2', title: 'Image', status: 'doing', assignee: 'w1' };
+test('an approval hold with no merge to run is a document mail with no merge wording', () => {
+  const card = { id: 'c2', title: 'Plan', status: 'doing' };
   assert.equal(approvalSourceOf(card, {}), undefined);
-  const body = approvalAskBody(card, { reason: "the card needs Lime's approval", netHigher: false });
-  assert.equal(body.humanQAAppend.answers, 'yes_no');
-  assert.equal(body.approveAction, undefined);
-  const plan = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: [card], now: '2026-12-15T00:00:00Z', body });
-  assert.equal(plan.ok, true, plan.reason);
+  const mail = approvalHoldMail(card, { reason: 'approve the merge', document: { paths: ['/h/research/c2/plan.md'], questions: ['Which way?'] } });
+  assert.match(mail.body, /\/h\/research\/c2\/plan\.md/);
+  assert.match(mail.body, /Which way\?/);
+  assert.doesNotMatch(mail.body, /merge|Branch:/i);
 });
 
 test('approvalSourceOf takes the reviewer hint over reviewPassed', () => {

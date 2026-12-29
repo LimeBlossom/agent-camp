@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { branchCarries, isContinuation } from './cardClone';
+import { isMountLink } from './mountLinks';
 import { claudeConfigDir } from './claudeConfigFence';
 import { projectEntries } from './projects';
 
@@ -25,6 +27,22 @@ export interface CardRepoWork {
 type Git = (cwd: string, args: string[]) => { ok: boolean; out: string };
 
 const CLAUDE_CONFIG_BASE = 'main';
+const STATUS_TIMEOUT_MS = 60_000;
+const STATUS_MAX_BUFFER = 256 * 1024 * 1024;
+
+/** Porcelain rows as repo-relative paths (a rename counts as its new path). */
+export function dirtyPaths(cwd: string): string[] | undefined {
+  const r = spawnSync('git', ['status', '--porcelain', '-z', '--untracked-files=all'], { cwd, encoding: 'utf8', timeout: STATUS_TIMEOUT_MS, maxBuffer: STATUS_MAX_BUFFER });
+  if (r.status !== 0) return undefined;
+  const parts = r.stdout.split('\0').filter(Boolean);
+  const files: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const row = parts[i];
+    if (!(row.startsWith('?? ') && isMountLink(cwd, row.slice(3)))) files.push(row.slice(3));
+    if (row[0] === 'R' || row[0] === 'C') i++;
+  }
+  return files;
+}
 
 /** The usual trunks a card branch forks from, in the order they are tried. */
 export const TRUNK_REFS = ['refs/heads/lime/local', 'refs/heads/main', 'refs/heads/master'];
@@ -34,6 +52,13 @@ export function gitDirOf(dir: string, git: Git): string | undefined {
   if (!existsSync(dir)) return undefined;
   const found = git(dir, ['rev-parse', '--git-common-dir']);
   return found.ok ? realpathSync(resolve(dir, found.out)) : undefined;
+}
+
+/** Whether `dir` is in the live ~/.claude repo, which no branch merge may move: finish_card's claudeChange is the one way in. */
+export function claudeMergeRefusal(dir: string): string | undefined {
+  const git: Git = (cwd, args) => { const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }); return { ok: r.status === 0, out: (r.stdout ?? '').trim() }; };
+  const live = gitDirOf(claudeConfigDir(), git);
+  return live && gitDirOf(dir, git) === live ? 'no branch merges into ~/.claude (the claude-config repo): the worker sends the files with finish_card claudeChange, and Camp applies what Lime approves' : undefined;
 }
 
 /** The repos a card's commits may sit in, by git dir: every projects.json repo, the claude-config repo and the caller's

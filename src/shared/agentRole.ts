@@ -7,6 +7,9 @@
  * captions are status, not a job.
  */
 
+/** The registry role that makes a live agent the reviewer (card 2441; see reviewReport.ts). */
+export const REVIEWER_ROLE = 'Code Reviewer';
+
 const TRANSIENT_ROLE_RE = /^(on\s+)?standby$|^(idle|awaiting|paused|resumed|working|thinking|archived|starting up|reconnecting…?|running the floor|a fresh harness)$/i;
 
 export function isDurableRole(text: string | undefined | null): boolean {

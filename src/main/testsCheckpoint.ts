@@ -11,7 +11,8 @@ import { cardSteps, currentStep, isCoverageCard, isTestsStep, stepLabel, type St
 import type { SwitchResult } from './modelSwitch';
 import { isTestsOnlyRole } from '../shared/agentRole';
 
-export type CheckpointOutcome = 'restart' | 'no-restart';
+/** 'test-fix' is a no-restart settle the base run proved (card task-20261228191334-819): a result quoting the old failure does not undo it. */
+export type CheckpointOutcome = 'restart' | 'no-restart' | 'test-fix';
 
 export interface TestsReady { branch: string; worktree: string; head: string; then: string; uncovered?: unknown }
 
@@ -58,6 +59,10 @@ export interface CheckpointDeps {
   switcher: {
     freshRestart(agentId: string, reason: string, opts?: { repick?: boolean }): Promise<SwitchResult>;
   };
+  /** True while the card's project is switched off: the checkpoint waits as under turnsHeld. */
+  heldOff?: (cardId: string) => boolean;
+  /** The saved copy of the waits a switch holds (projectSwitches.ts checkpointWaits). */
+  waits?: { load(): [string, { cardId: string; ready: TestsReady }][]; save(rows: [string, { cardId: string; ready: TestsReady }][]): void };
   /** Whether a restart or shutdown is pending (restartPending.ts newTurnHeld): the checkpoint waits, then resumeHeld replays it. */
   turnsHeld(): boolean;
   ledger(event: Record<string, unknown>): void;
@@ -134,6 +139,18 @@ export function settledOnRedDeclaredRun(card: { result?: unknown; testsCheckpoin
   return card.testsCheckpoint?.outcome === 'no-restart' && declaredRun(card.result) === 'red';
 }
 
+/** A done written after the checkpoint resolved for its sender is finished work, even at the testsReady head (the fix sat
+ *  in the tests commit): the reviewer judges whether the tests cover it. A done from before an implement restart is not,
+ *  and neither is one on a no-restart settle whose declared run is red. The caller checks which head the done names. */
+export function finishedAfterCheckpoint(card: { result?: unknown; testsReady?: { then?: unknown; head?: string }; testsCheckpoint?: { state?: string; outcome?: string; assignee?: string; head?: string; resolvedAt?: string } }, sender: string, writtenAtMs: number): boolean {
+  const cp = card.testsCheckpoint;
+  if (card.testsReady?.then !== 'implement' || !cp || !checkpointSettledFor(card, sender)) return false;
+  if (cp.outcome === 'restart' && !(writtenAtMs > Date.parse(cp.resolvedAt ?? ''))) return false;
+  return !settledOnRedDeclaredRun(card);
+}
+
+export const TEST_FIX_CONTINUE = 'No restart is coming: the base run confirmed your test-fix (the old test fails on the merge base), so your testsReady head is the whole fix and there is no implement session. Send your done now.';
+
 export const ALL_UNCOVERED_CONTINUE = 'No restart is coming: your testsReady names every step uncovered, so there is no implement session. Continue the card in this session now, through to your done message.';
 
 export const COVERAGE_CONTINUE = 'No restart is coming: this is a coverage step, its tests already pass on the base and there is no code to implement. Continue the card in this session now, through to your done message.';
@@ -147,6 +164,8 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
   /** Checkpoints that arrived under a pending restart or shutdown, latest per agent. A restart that fires drops them:
    *  the next session starts on the card with testsReady set, on its implement step. */
   const held = new Map<string, { cardId: string; ready: TestsReady }>();
+  /** The card and head of each wait a switch has held. */
+  const switchHeld = new Set<string>();
 
   /** Whether a testsReady declaration from `agentId` on `cardId` starts the checkpoint. */
   function eligible(agentId: string, cardId: string, ready: TestsReady) {
@@ -185,6 +204,8 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
     const hit = eligible(agentId, cardId, ready);
     if (!hit) return { fired: false };
     const { a, card } = hit;
+    // Ahead of the not-live settle below, which would mail the worker about a held card.
+    if (deps.heldOff?.(cardId)) return wait(agentId, cardId, ready);
     if (!a.live) {
       // Mid-restart (stall restart): no session to end, and a silent skip left the checkpoint pending forever (card 863). Settle with no restart and tell the worker.
       deps.settle(cardId, `Checkpoint: testsReady head ${ready.head.slice(0, 8)} arrived while ${a.name} was not live; no implement session. The worker continues on the card.`, 'no-restart', ready.head);
@@ -200,7 +221,7 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
       return { fired: false };
     }
     if (coversNoStep(card, ready)) {
-      if (deps.turnsHeld()) return wait(agentId, cardId, ready);
+      if (deps.turnsHeld() || deps.heldOff?.(cardId)) return wait(agentId, cardId, ready);
       deps.settle(cardId, `Checkpoint: testsReady head ${ready.head.slice(0, 8)} declares every step uncovered; no implement session. The worker continues on the card.`, 'no-restart', ready.head);
       deps.ledger({ kind: 'tests-checkpoint', phase: 'all-uncovered', agentId, cardId, branch: ready.branch, head: ready.head });
       deps.tell(agentId, cardId, ALL_UNCOVERED_CONTINUE);
@@ -218,7 +239,7 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
       deps.tell(agentId, cardId, FIX_IN_HEAD_CONTINUE);
       return { fired: false };
     }
-    if (deps.turnsHeld()) return wait(agentId, cardId, ready);
+    if (deps.turnsHeld() || deps.heldOff?.(cardId)) return wait(agentId, cardId, ready);
     const before = currentStep({ ...card, testsReady: undefined });
     const after = currentStep({ ...card, testsReady: ready });
     const repick = after.kind !== undefined && after.kind !== before.kind;
@@ -292,12 +313,18 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
    *  whole: nothing is settled, written or sent. The fix-in-head settle starts no turn, so it still runs. */
   function wait(agentId: string, cardId: string, ready: TestsReady): { fired: boolean } {
     held.set(agentId, { cardId, ready });
+    if (deps.heldOff?.(cardId)) switchHeld.add(`${cardId} ${ready.head}`);
+    saveWaits();
     deps.ledger({ kind: 'tests-checkpoint', phase: 'held', agentId, cardId, branch: ready.branch, head: ready.head });
     return { fired: false };
   }
 
   /** Replays each held checkpoint once through onSignal (the hold was lifted without a restart). */
   async function resumeHeld(): Promise<void> {
+    for (const [agentId, w] of deps.waits?.load() ?? []) {
+      switchHeld.add(`${w.cardId} ${w.ready.head}`);
+      if (!held.has(agentId)) held.set(agentId, w);
+    }
     const waiting = [...held.entries()];
     held.clear();
     for (const [agentId, { cardId, ready }] of waiting) {
@@ -305,6 +332,11 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
         deps.ledger({ kind: 'tests-checkpoint', phase: 'resume-failed', agentId, cardId, error: String(e) });
       }
     }
+    saveWaits();
+  }
+
+  function saveWaits(): void {
+    deps.waits?.save([...held].filter(([, w]) => switchHeld.has(`${w.cardId} ${w.ready.head}`)));
   }
 
   return { onSignal, observe, restartFailed, restartSettled, resumeHeld };

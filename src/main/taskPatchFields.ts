@@ -131,6 +131,10 @@ export function badField(b: Raw, allowBlocked = false): string | null {
       if (qa.tokensAsk !== true && !isRaw(b.approveAction) && !isVisualAskText(qa.q)) return 'humanQAAppend approves needs an on_approve merge, tokens or an image on the same ask';
     }
     if (qa.answers === undefined && qa.secret === undefined && !isRaw(b.approveAction)) return 'humanQAAppend without answers, approveAction (on_approve) or secret is not a decision Lime can answer on the phone or desktop; ask it with ask_lime kind "decision" and answers "yes_no" or the option labels (create_card question_md + answers), or send the note as resultsAppend';
+    if (qa.configChange !== undefined) {
+      const c = qa.configChange;
+      if (!isRaw(c) || ![c.diff, c.base, c.tree, c.why].every(text) || qa.answers !== 'yes_no' || b.approveAction !== undefined) return 'humanQAAppend configChange comes from ask_lime on_approve {"type": "claude-config"}: {diff, base, tree, why} on a yes_no ask with no approveAction';
+    }
     if (qa.secret !== undefined) {
       if (!secretSlotBackend(qa.secret)) return 'humanQAAppend secret must be "apikey:<backend>" for a known backend';
       if (qa.answers !== undefined || b.approveAction !== undefined) return 'humanQAAppend secret is a key field; it takes no answers or approveAction';

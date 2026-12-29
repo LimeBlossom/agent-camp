@@ -20,9 +20,13 @@
  * most method bodies live in the hive*.ts modules beside it (card 4500), behind one-line delegates.
  */
 import type { AgentBalancerPatch, AgentBalancerState, AgentModelEntry } from '../shared/modelBalance';
+import type { WorkerProjects } from '../shared/poolProjects';
+import { freeBytesOn, type LowDiskDeps } from './lowDiskGuard';
+import { hiveScratchRoot } from './workspacePaths';
 import { AppendQueue, LatestWriter } from './asyncFileWriter';
 import { nodeAsyncGit, nodeHiveStore, type HiveStore } from './hiveSeams';
 import { type ApproveAction, git as approvedGit, patchIds } from './approvedMerge';
+import { cardBase } from './cardRange';
 import { type GateResolution, resolvedFromChain } from './gateResolution';
 import { holdsUnseenCommit, isCleanRebaseOf } from './cleanRebase';
 import { AsyncGitReads } from './asyncGitReads';
@@ -63,12 +67,14 @@ import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { joinNote } from './taskPatch';
+import type { CardEngineBlock } from './taskPatchShared';
 import { loadMessageTemplate } from './messageTemplates';
 import { pruneApprovedScratch } from './approvedMerge';
 import { askedApproveAction } from '../shared/approveAsked';
 import { observeMemory } from './memoryGuard';
 import { retireSupersededAsks } from '../shared/taskLedger';
-import { runGtMergeSuite } from './gtMergeSuite';
+import { runGtCoreCheck, runGtMergeSuite } from './gtMergeSuite';
+import { GT_CARRY_CHECK_TIMEOUT_MS } from './gtCarryCheck';
 import { warnOnce } from './cardClone';
 import { BATCH_REVIEW_HOLD_MS, CAMP_BATCH_LAND_AT, HELD_ASK_SWEEP_MS, CAMP_MCP_CHECK_DELAY_MS, CAMP_SUITE_JOB_BOUND_MS, GT_SUITE_JOB_BOUND_MS, MEMORY_OBSERVE_MS, RED_ON_BASE_DEADLINE_MS, writeIfChanged, writeIfChangedIn, type AgentMeta, type FfEvalRun, type GateConflictStack, type HeldDone, type HiveMessage, type HiveTask, type MergeNotice, type PieceHeldDone, type Registry, type ReviewHeldDone } from './hiveTypes';
 import type { VisualBlindHeard } from './visualVerdict';
@@ -76,6 +82,7 @@ import * as hiveSetup from './hiveSetup';
 import * as hivePrompts from './hivePrompts';
 import * as hiveRouting from './hiveRouting';
 import * as hivePool from './hivePool';
+import * as hiveSwitches from './hiveSwitches';
 import * as hiveMerge from './hiveMerge';
 import type { SuiteLaneRun } from './suiteLaneRuns';
 import type { MergeFinishedInput, MergeRunningInput } from '../shared/mergeProgress';
@@ -108,6 +115,7 @@ import * as hivePromptFiles from './hivePromptFiles';
 import * as hivePaths from './hivePaths';
 import * as hiveEmit from './hiveEmit';
 import * as hiveRoutePass from './hiveRoutePass';
+import { sweepConfigChanges } from './claudeConfigApply';
 import { MergeOnlySkipLog } from '../shared/mergeOnly';
 import type { UnityLimitSource } from './unityBrokerConfig';
 
@@ -463,9 +471,9 @@ export class HiveManager {
   mergeOnlySource: (() => boolean) | null = null;
   mergeOnlySkips = new MergeOnlySkipLog();
   poolWorkerCountSource?: () => number;
-  poolWorkerConfigSource?: (id: string) => { projects: readonly string[]; kinds: readonly string[]; needs?: readonly string[] } | undefined;
+  poolWorkerConfigSource?: (id: string) => { projects: WorkerProjects; kinds: readonly string[]; needs?: readonly string[] } | undefined;
   poolWorkerNeedsSource?: (id: string) => readonly string[] | undefined;
-  poolEnrollSink?: (id: string, role: string) => void;
+  poolEnrollSink?: (id: string, role: string, quiet?: boolean) => void;
   /** Told each log row's kind after it is queued for log.jsonl. */
   logSink?: (kind: unknown) => void;
   closingSessionInfo: { active: boolean; startedAt: number; generation: number } = {
@@ -494,6 +502,12 @@ export class HiveManager {
   verdictInFlight: string | null = null;
   /** Set while a done's merge attempt skipped on an approval hold, so the done still opens its code review. */
   lastApprovalHeld = false;
+  /** The done the router is working on, so an approval mail sent meanwhile carries it. */
+  routingDone: HiveMessage | null = null;
+  /** The last approval mail that reached the Boss, so a merge refusal knows whether its reason was in one. */
+  lastApprovalMail: { cardId: string; body: string } | null = null;
+  /** The card whose review opens once the merge evaluation of its done returns; its approval hold waits for that review. */
+  reviewOpening: string | null = null;
   /** Card 2441: set when the last autoFfMergeOnDone took the done into the merge path (its merge review runs or ran). */
   lastMergeFlowStarted = false;
   /** The card of the done the last autoFfMergeOnDone queued for the Camp suite. */
@@ -510,6 +524,8 @@ export class HiveManager {
   readonly replayFileHashes = new Map<string, string>();
   replayHashesLoaded = false;
   redOnBaseRuns = new Set<Promise<void>>();
+  /** Agents whose session waits on a base check run and its checkpoint (hivePool.awaitsBaseCheck). */
+  baseCheckSessions = new Set<{ agentId: string }>();
   redOnBaseDeps: { run: (worktree: string, head: string, cardId?: string, kind?: string) => Promise<RedOnBaseResult | null>; deadlineMs: number } = { run: (w, h, c, k) => redOnBaseFor({ worktree: w, head: h, kind: k }, c, redOnBase), deadlineMs: RED_ON_BASE_DEADLINE_MS };
   testsReadyObserver: ((sender: string, cardId: string, ready: NonNullable<HiveTask['testsReady']>) => void | Promise<{ fired: boolean }>) | null = null;
   stepObserver: ((sender: string, cardId: string, from: CurrentStep, to: CurrentStep) => void) | null = null;
@@ -628,6 +644,7 @@ export class HiveManager {
   setPoolOwnerSettled(...a: Parameters<typeof hivePool.setPoolOwnerSettled>) { return hivePool.setPoolOwnerSettled.call(this, ...a); }
   setOwnerQuotaBlocked(...a: Parameters<typeof hivePool.setOwnerQuotaBlocked>) { return hivePool.setOwnerQuotaBlocked.call(this, ...a); }
   setAgentOff(...a: Parameters<typeof hivePool.setAgentOff>) { return hivePool.setAgentOff.call(this, ...a); }
+  setCardEngineBlock(...a: Parameters<typeof hivePool.setCardEngineBlock>) { return hivePool.setCardEngineBlock.call(this, ...a); }
   setPoolWorkerUnavailableSource(...a: Parameters<typeof hivePool.setPoolWorkerUnavailableSource>) { return hivePool.setPoolWorkerUnavailableSource.call(this, ...a); }
   setPoolOwnerFence(...a: Parameters<typeof hivePool.setPoolOwnerFence>) { return hivePool.setPoolOwnerFence.call(this, ...a); }
   setPoolWorkerConfigSource(...a: Parameters<typeof hivePool.setPoolWorkerConfigSource>) { return hivePool.setPoolWorkerConfigSource.call(this, ...a); }
@@ -641,6 +658,7 @@ export class HiveManager {
   poolOwnerSettled?: (id: string) => true | string;
   ownerQuotaBlocked?: (id: string) => boolean;
   agentOff?: (id: string) => boolean;
+  cardEngineBlock?: CardEngineBlock;
   poolWorkerUnavailableSource?: (id: string) => boolean;
   poolLedgerChanged?: () => void;
   poolOwnerPaused?: (id: string) => boolean;
@@ -651,10 +669,18 @@ export class HiveManager {
   isAgentUnavailableOrOff(...a: Parameters<typeof hivePool.isAgentUnavailableOrOff>) { return hivePool.isAgentUnavailableOrOff.call(this, ...a); }
   isPoolOwnerRestarting(...a: Parameters<typeof hivePool.isPoolOwnerRestarting>) { return hivePool.isPoolOwnerRestarting.call(this, ...a); }
   isPoolCardOffItsWorker(...a: Parameters<typeof hivePool.isPoolCardOffItsWorker>) { return hivePool.isPoolCardOffItsWorker.call(this, ...a); }
+  unfinishedWorkHold(...a: Parameters<typeof hivePool.unfinishedWorkHold>) { return hivePool.unfinishedWorkHold.call(this, ...a); }
   hasStartedOnSendBack(...a: Parameters<typeof hivePool.hasStartedOnSendBack>) { return hivePool.hasStartedOnSendBack.call(this, ...a); }
   isPoolAssigneeNotFree(...a: Parameters<typeof hivePool.isPoolAssigneeNotFree>) { return hivePool.isPoolAssigneeNotFree.call(this, ...a); }
   doneHeld(...a: Parameters<typeof hivePool.doneHeld>) { return hivePool.doneHeld.call(this, ...a); }
-  offerCards<T extends { id?: unknown }>(agentId: string, open: readonly T[]): { cards: T[]; heldCards?: T[] } { return hivePool.offerCards.call(this, agentId, open) as { cards: T[]; heldCards?: T[] }; }
+  heldOff(card: unknown) { return hiveSwitches.heldOff.call(this, card); }
+  holdsHeldCard(agentId: string) { return hiveSwitches.holdsHeldCard.call(this, agentId); }
+  heldOffId(cardId: string) { return hiveSwitches.heldOffId.call(this, cardId); }
+  resumableCardIds(agentId: string) { return hiveSwitches.resumableCardIds.call(this, agentId); }
+  heldOffCards(agentId?: string) { return hiveSwitches.heldOffCards.call(this, agentId); }
+  wakingInbox(...a: Parameters<typeof hiveSwitches.wakingInbox>) { return hiveSwitches.wakingInbox.call(this, ...a); }
+  offerCards<T extends { id?: unknown }>(agentId: string, open: readonly T[]) { return hivePool.offerCards.call(this, agentId, open) as { cards: T[]; heldCards?: T[]; awaitingCheck?: true }; }
+  awaitsBaseCheck(...a: Parameters<typeof hivePool.awaitsBaseCheck>) { return hivePool.awaitsBaseCheck.call(this, ...a); }
   ownWorkReason(...a: Parameters<typeof hivePool.ownWorkReason>) { return hivePool.ownWorkReason.call(this, ...a); }
   requeuePoolCard(...a: Parameters<typeof hivePool.requeuePoolCard>) { return hivePool.requeuePoolCard.call(this, ...a); }
   fallbackWorkerFor(...a: Parameters<typeof hivePool.fallbackWorkerFor>) { return hivePool.fallbackWorkerFor.call(this, ...a); }
@@ -720,7 +746,7 @@ export class HiveManager {
   /** DESIGN_REVIEW_ROUND_CAP: the card waits in boss-triage and the Boss decides; its rework clears the hold. */
   holdDesignForBoss(cardId: string, round: number, findings: string[]): void {
     const card = ((this.readLedger() ?? []) as Array<HiveTask | null>).find((t) => t?.id === cardId);
-    this.patchTask(cardId, { bossTriage: { at: new Date().toISOString(), reason: `design review still blocking after ${round} rounds` } });
+    this.patchTask(cardId, { bossTriage: { at: new Date().toISOString(), reason: `design review still blocking after ${round} rounds`, waitingOn: 'boss' } });
     this.appendLog({ kind: 'design-round-capped', id: cardId, round });
     this.bossException(cardId, 'design-round-cap', `design-round-cap:${round}`, `${cardId}: design review still blocking after ${round} rounds, decide what happens`, [
       `${cardId} (${card?.title ?? ''}) has had ${round} design reviews and the last one still blocks, so Camp held it instead of sending the design back again.`,
@@ -741,11 +767,11 @@ export class HiveManager {
   }
 
   /** Record the checkpoint on the card as done, note the outcome and hand a blocked card back to its assignee as todo. The "implement now" mail is sendCheckpointMail's, sent once the fresh session exists. */
-  /** The third argument is the outcome ('restart' | 'no-restart') or, from older callers, the head; head defaults to the card's testsReady head. */
+  /** The third argument is the outcome (CheckpointOutcome) or, from older callers, the head; head defaults to the card's testsReady head. */
   settleTestsCheckpoint(cardId: string, note: string, outcomeOrHead?: string, headArg?: string): void {
     const card = (this.readLedger() ?? []).find((t) => !!t && typeof t === 'object' && (t as HiveTask).id === cardId) as HiveTask | undefined;
     if (!card) return;
-    const outcome = outcomeOrHead === 'restart' || outcomeOrHead === 'no-restart' ? outcomeOrHead : undefined;
+    const outcome = outcomeOrHead === 'restart' || outcomeOrHead === 'no-restart' || outcomeOrHead === 'test-fix' ? outcomeOrHead : undefined;
     const head = headArg ?? (outcome ? undefined : outcomeOrHead) ?? card.testsReady?.head;
     const now = new Date().toISOString();
     this.patchTask(cardId, {
@@ -832,8 +858,10 @@ export class HiveManager {
   submoduleWarned = warnOnce();
   /** Agent id -> card whose start a failed park refused; retrying cannot help, so wakes wait. */
   cloneHolds = new Map<string, string>();
+  /** The low-disk settings and the free-space reading a checkout decides from. Off until mainBoot gives it config.json's lowDisk. */
+  lowDiskDeps: LowDiskDeps = { settings: () => ({ enabled: false }), readFree: () => freeBytesOn(hiveScratchRoot()) };
   /** Agent id -> the card clone refusal that last stopped its fresh start (cleared when a clone succeeds); the pick loop detector names it. */
-  lastCloneRefusal = new Map<string, { card: string; error: string; kind: 'dirty' | 'live' | 'held'; at: string }>();
+  lastCloneRefusal = new Map<string, { card: string; error: string; kind: 'dirty' | 'live' | 'held' | 'low-disk'; at: string }>();
   cloneRefusalHeld(...a: Parameters<typeof hiveMerge.cloneRefusalHeld>) { return hiveMerge.cloneRefusalHeld.call(this, ...a); }
   releaseCloneHold(...a: Parameters<typeof hiveMerge.releaseCloneHold>) { return hiveMerge.releaseCloneHold.call(this, ...a); }
   ledgerBatch: {
@@ -947,6 +975,9 @@ export class HiveManager {
   campSuiteRunner: typeof runCampMergeSuite = runCampMergeSuite;
   /** Runs the WWR gate (card 3987) on a prepared GT plan; tests replace it. */
   gtSuiteRunner: typeof runGtMergeSuite = runGtMergeSuite;
+  /** Builds Core on a commit a carried WWR green would land, within the time limit (gtCarryCheck.ts); tests replace both. */
+  gtCoreCheckRunner: typeof runGtCoreCheck = runGtCoreCheck;
+  gtCoreCheckTimeoutMs = GT_CARRY_CHECK_TIMEOUT_MS;
   /** Verdicts of a batch gate (WWR or Camp), by repo and candidate tree, each for the queued done it covers; used once. */
   readonly gtBatchVerdicts = new Map<string, CampSuiteResult>();
   /** Batch gate runs by lane, repo, base, combined tree and files, saved with the verdicts so a restart resumes a bisect. */
@@ -1039,6 +1070,10 @@ export class HiveManager {
   readonly snapshots = new LatestWriter();
 
     routeSettled(...a: Parameters<typeof hiveRoutePass.routeSettled>) { return hiveRoutePass.routeSettled.call(this, ...a); }
+    /** Card 650: finish, report and push the ~/.claude changes approved so far (Camp start and the credits timer). */
+    async configApplySweep(): Promise<void> { try { sweepConfigChanges(this); } catch (e) { console.error('[claude-config sweep]', e); } }
+    /** Card 650: resolves once the config-change work started so far has settled (it is synchronous today). */
+    configApplyIdle(): Promise<void> { return Promise.resolve(); }
 
   routeOnce(...a: Parameters<typeof hiveRoutePass.routeOnce>) { return hiveRoutePass.routeOnce.call(this, ...a); }
   routeDepth = 0;
@@ -1133,6 +1168,8 @@ export class HiveManager {
   readonly rebaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   armRebaseTimeout(...a: Parameters<typeof hiveMerge.armRebaseTimeout>) { return hiveMerge.armRebaseTimeout.call(this, ...a); }
   clearRebaseTimeout(...a: Parameters<typeof hiveMerge.clearRebaseTimeout>) { return hiveMerge.clearRebaseTimeout.call(this, ...a); }
+  renewRebaseWait(...a: Parameters<typeof hiveMerge.renewRebaseWait>) { return hiveMerge.renewRebaseWait.call(this, ...a); }
+  renewRebaseWaitOnRefusal(...a: Parameters<typeof hiveDoneGates.renewRebaseWaitOnRefusal>) { return hiveDoneGates.renewRebaseWaitOnRefusal.call(this, ...a); }
   resumeApprovedRebaseTimers(...a: Parameters<typeof hiveMerge.resumeApprovedRebaseTimers>) { return hiveMerge.resumeApprovedRebaseTimers.call(this, ...a); }
   expireApprovedRebase(...a: Parameters<typeof hiveMerge.expireApprovedRebase>) { return hiveMerge.expireApprovedRebase.call(this, ...a); }
 
@@ -1251,6 +1288,7 @@ export class HiveManager {
   postMergeCloseout(...a: Parameters<typeof hiveDoneGates.postMergeCloseout>) { return hiveDoneGates.postMergeCloseout.call(this, ...a); }
   closeoutNow(...a: Parameters<typeof hiveDoneGates.closeoutNow>) { return hiveDoneGates.closeoutNow.call(this, ...a); }
   retryInUseCleanups(...a: Parameters<typeof hiveDoneGates.retryInUseCleanups>) { return hiveDoneGates.retryInUseCleanups.call(this, ...a); }
+  rebaseDoneWaiting(...a: Parameters<typeof hiveDoneGates.rebaseDoneWaiting>) { return hiveDoneGates.rebaseDoneWaiting.call(this, ...a); }
   retryApprovedMergeOnDone(...a: Parameters<typeof hiveDoneGates.retryApprovedMergeOnDone>) { return hiveDoneGates.retryApprovedMergeOnDone.call(this, ...a); }
   mergeReviewPassedOnDone(...a: Parameters<typeof hiveDoneGates.mergeReviewPassedOnDone>) { return hiveDoneGates.mergeReviewPassedOnDone.call(this, ...a); }
   holdReviewPassedRun(...a: Parameters<typeof hiveDoneGates.holdReviewPassedRun>) { return hiveDoneGates.holdReviewPassedRun.call(this, ...a); }
@@ -1318,7 +1356,6 @@ export class HiveManager {
   requeueReviewCards(...a: Parameters<typeof hiveReview.requeueReviewCards>) { return hiveReview.requeueReviewCards.call(this, ...a); }
   validReviewWait(...a: Parameters<typeof reviewWaitRoute.validReviewWait>) { return reviewWaitRoute.validReviewWait.call(this, ...a); }
   routeReviewWait(...a: Parameters<typeof reviewWaitRoute.routeReviewWait>) { return reviewWaitRoute.routeReviewWait.call(this, ...a); }
-  refreshReviewWaitAsk(...a: Parameters<typeof reviewWaitRoute.refreshReviewWaitAsk>) { return reviewWaitRoute.refreshReviewWaitAsk.call(this, ...a); }
   revalidateReviewWait(...a: Parameters<typeof reviewWaitRoute.revalidateReviewWait>) { return reviewWaitRoute.revalidateReviewWait.call(this, ...a); }
   clearReviewWait(...a: Parameters<typeof reviewWaitRoute.clearReviewWait>) { return reviewWaitRoute.clearReviewWait.call(this, ...a); }
   withdrawReviewWaitAsk(...a: Parameters<typeof reviewWaitRoute.withdrawReviewWaitAsk>) { return reviewWaitRoute.withdrawReviewWaitAsk.call(this, ...a); }
@@ -1340,6 +1377,9 @@ export class HiveManager {
   /** Card id to when its passed-review closeout was last kept. */
   readonly keptCloseoutAt = new Map<string, number>();
   harnessCardId(...a: Parameters<typeof hiveReview.harnessCardId>) { return hiveReview.harnessCardId.call(this, ...a); }
+  finishedTestsHeadCard(...a: Parameters<typeof hiveReview.finishedTestsHeadCard>) { return hiveReview.finishedTestsHeadCard.call(this, ...a); }
+  reportUnreviewedHold(...a: Parameters<typeof hiveReview.reportUnreviewedHold>) { return hiveReview.reportUnreviewedHold.call(this, ...a); }
+  recoverStuckTestsHeadDones(...a: Parameters<typeof hiveReview.recoverStuckTestsHeadDones>) { return hiveReview.recoverStuckTestsHeadDones.call(this, ...a); }
   openReviewCard(...a: Parameters<typeof hiveReview.openReviewCard>) { return hiveReview.openReviewCard.call(this, ...a); }
   reviewerAcceptStands(...a: Parameters<typeof hiveReview.reviewerAcceptStands>) { return hiveReview.reviewerAcceptStands.call(this, ...a); }
   reviewerPassedAtTip(...a:Parameters<typeof hiveReview.reviewerPassedAtTip>) { return hiveReview.reviewerPassedAtTip.call(this, ...a); }
@@ -1367,6 +1407,7 @@ export class HiveManager {
   reviewWaitingOnMerge(...a: Parameters<typeof hiveReview.reviewWaitingOnMerge>) { return hiveReview.reviewWaitingOnMerge.call(this, ...a); }
   reviewInfoOf(...a: Parameters<typeof hiveReview.reviewInfoOf>) { return hiveReview.reviewInfoOf.call(this, ...a); }
   gitAncestor(...a: Parameters<typeof hiveReview.gitAncestor>) { return hiveReview.gitAncestor.call(this, ...a); }
+  cardRepoBranch(...a: Parameters<typeof hiveReview.cardRepoBranch>) { return hiveReview.cardRepoBranch.call(this, ...a); }
   reviewMergeInfo(...a: Parameters<typeof hiveReview.reviewMergeInfo>) { return hiveReview.reviewMergeInfo.call(this, ...a); }
   /** True when every commit of the branch tip (over its merge-base with the target) has a patch id in the passed review's commits; a base-only rebase and a conflict the gate resolved stay covered. */
   reviewPassedCoversTip(rp: ReviewPassed, info: { repo?: string; head?: string; target?: string; worktree?: string }, resolutions: readonly GateResolution[] = []): boolean {
@@ -1375,7 +1416,7 @@ export class HiveManager {
     if (info.head === rp.head) return true;
     // The reviewed head lives in the shared object store, so read it from the same repo: a removed rp.worktree must not hide it.
     const rpCwd = cwd;
-    const baseOf = (dir: string, head: string) => this.gitRead(dir, ['merge-base', info.target as string, head]).stdout.trim();
+    const baseOf = (dir: string, head: string) => cardBase(dir, info.target as string, head, (d, a) => this.gitRead(d, a));
     const idsOf = (dir: string, head: string) => { const base = baseOf(dir, head); return base ? patchIds(dir, `${base}..${head}`) : null; };
     const reviewed = idsOf(rpCwd, rp.head);
     if (!reviewed) return false; // unreadable: treat the pass as stale so a review card opens
@@ -1469,7 +1510,6 @@ export class HiveManager {
   closeDroppedWorktree(...a: Parameters<typeof hiveTaskMessages.closeDroppedWorktree>) { return hiveTaskMessages.closeDroppedWorktree.call(this, ...a); }
   notifyTestsReady(...a: Parameters<typeof hiveTaskMessages.notifyTestsReady>) { return hiveTaskMessages.notifyTestsReady.call(this, ...a); }
   baseCheckHold(...a: Parameters<typeof hiveTaskMessages.baseCheckHold>) { return hiveTaskMessages.baseCheckHold.call(this, ...a); }
-  mailNetHigherHold(...a: Parameters<typeof hiveTaskMessages.mailNetHigherHold>) { return hiveTaskMessages.mailNetHigherHold.call(this, ...a); }
   bossId(...a: Parameters<typeof hiveTaskMessages.bossId>) { return hiveTaskMessages.bossId.call(this, ...a); }
   isBossActor(...a: Parameters<typeof hiveTaskMessages.isBossActor>) { return hiveTaskMessages.isBossActor.call(this, ...a); }
   isBossLaneActor(...a: Parameters<typeof hiveTaskMessages.isBossLaneActor>) { return hiveTaskMessages.isBossLaneActor.call(this, ...a); }
@@ -1566,6 +1606,8 @@ export class HiveManager {
   waitForCleanTree(...a: Parameters<typeof mergeWait.waitForCleanTree>) { return mergeWait.waitForCleanTree.call(this, ...a); }
   retryMergeWaits() { return mergeWait.retryMergeWaits.call(this); }
   routeBossHold(...a: Parameters<typeof hiveBossHold.routeBossHold>) { return hiveBossHold.routeBossHold.call(this, ...a); }
+  handApprovalToBoss(...a: Parameters<typeof hiveBossHold.handApprovalToBoss>) { return hiveBossHold.handApprovalToBoss.call(this, ...a); }
+  rerunHandoff(...a: Parameters<typeof hiveBossHold.rerunHandoff>) { return hiveBossHold.rerunHandoff.call(this, ...a); }
   recheckOpenMergeAsks(...a: Parameters<typeof hiveBossHold.recheckOpenMergeAsks>) { return hiveBossHold.recheckOpenMergeAsks.call(this, ...a); }
   sweepBossHolds(...a: Parameters<typeof hiveBossHold.sweepBossHolds>) { return hiveBossHold.sweepBossHolds.call(this, ...a); }
   bossCompactLine() { return hiveBossHold.bossCompactLine.call(this); }
@@ -1589,6 +1631,8 @@ export class HiveManager {
   workerContextFor(...a: Parameters<typeof hiveContext.workerContextFor>) { return hiveContext.workerContextFor.call(this, ...a); }
   liftDirtyWaits(...a: Parameters<typeof hiveContext.liftDirtyWaits>) { return hiveContext.liftDirtyWaits.call(this, ...a); }
   liftBranchHeldWaits(...a: Parameters<typeof hiveContext.liftBranchHeldWaits>) { return hiveContext.liftBranchHeldWaits.call(this, ...a); }
+  liftLowDiskWaits(...a: Parameters<typeof hiveContext.liftLowDiskWaits>) { return hiveContext.liftLowDiskWaits.call(this, ...a); }
+  lowDiskHold(...a: Parameters<typeof hiveContext.lowDiskHold>) { return hiveContext.lowDiskHold.call(this, ...a); }
   liveHolder(...a: Parameters<typeof hiveContext.liveHolder>) { return hiveContext.liveHolder.call(this, ...a); }
 
   manifestLinted = false;

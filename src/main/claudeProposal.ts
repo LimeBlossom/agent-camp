@@ -2,10 +2,11 @@
  * A worker's proposed change to the claude-config repo (~/.claude), from its copy to the live folder.
  * The jail keeps ~/.claude read-only, and systemd runs code from it outside the jail, so the worker
  * edits a clone in its own scratch folder. Main builds one commit from the named files (on no branch),
- * the reviewer reads that commit, and main fast-forwards the live repo to it after the accept.
+ * the reviewer reads that commit, and main fast-forwards the live repo to it after the accept when every
+ * file is in a folder open to workers. Any other change goes to Lime after the accept (claudeConfigApply.ts).
  * No git runs inside the worker's clone: its .git/config is the worker's to write.
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, sep } from 'node:path';
@@ -15,7 +16,7 @@ import { campTempDir } from './campTempDir';
 export const DEFAULT_CLAUDE_WRITABLE_DIRS: readonly string[] = ['bin/daily-review'];
 
 /** Path segments no listed folder may be or sit in: the config and code that unjailed sessions load, and secrets. */
-const DENIED = /^(hooks|rules|skills|agents|commands|plugins|\.git|settings.*|.*credentials.*|claude\.md|.*\.env)$/i;
+const DENIED = /^(hooks|rules|skills|agents|commands|plugins|memory|\.git|settings.*|.*credentials.*|claude\.md|.*\.env)$/i;
 
 const GIT_TIMEOUT_MS = 60_000;
 /** The folder holds scripts and prompts; anything larger is a mistake. */
@@ -26,7 +27,16 @@ const LAND_TRIES = 3;
 export interface ClaudeWritable { dirs: string[]; refused: Array<{ entry: string; why: string }> }
 
 /** What finish_card carries: the worker's clone, the ~/.claude commit it was cloned at, and the files it changed. */
-export interface ClaudeChangeArg { dir: string; base: string; paths: string[] }
+export interface ClaudeChangeArg { dir: string; base: string; paths: string[]; /** finish_card listed every changed file itself. */ byDefault?: boolean }
+
+/** One file of a change; `to` is its "mode sha" after it, '' when the change deletes it. */
+export interface ClaudeFile { path: string; to: string }
+
+/** 'review': the reviewer's accept lands it (every file is in claudeWritableDirs). 'lime': Lime is asked after the accept. */
+export type ClaudeRoute = 'review' | 'lime';
+
+/** A change before its commit is made: `tree` on `base`. */
+export interface ClaudePlan { route: ClaudeRoute; base: string; tree: string; files: ClaudeFile[] }
 
 /** The proposal kept on the card. `head` is the exact commit the reviewer reads and main applies. */
 export interface ClaudeChange {
@@ -35,12 +45,20 @@ export interface ClaudeChange {
   paths: string[];
   /** Digest of the named files' content: the same files on a newer base are the same work (sentBackWork.ts). */
   files: string;
+  /** The send-back mark when the last done carrying it was taken; another mark now means an earlier cycle's patch. */
+  mark?: string;
+  /** Unset on a change from before Lime's route existed: it lands on the accept. */
+  route?: ClaudeRoute;
+  /** The send-back mark when a done brought the change: another mark now means it was sent back as it is. */
+  proposed?: string;
   /** Set by the accept of `head`: the send-back mark then, and whether the card already merged nothing. */
   accepted?: { mark: string; noMerge?: true };
   /** The live commit that carries it. */
   landed?: string;
-  /** Why it was not applied when the card closed. */
+  /** Why it was not applied. On the 'lime' route the card stays open for new files, unless it was 'dropped' with its card. */
   failed?: string;
+  /** Lime's no, as told to the worker. */
+  declined?: string;
 }
 
 const real = (p: string): string | null => {
@@ -132,7 +150,7 @@ function readCopy(dir: string, path: string): { mode: string; data: Buffer } | n
   } finally { closeSync(fd); }
 }
 
-const refName = (cardId: string): string => `refs/camp/claude/${cardId.replace(/[^\w-]/g, '_')}`;
+export const refName = (cardId: string): string => `refs/camp/claude/${cardId.replace(/[^\w-]/g, '_')}`;
 
 /** The tree of `from` with `edit` applied, built in an index of its own: the live index may hold another session's work. */
 async function buildTree(root: string, from: string, edit: (env: Record<string, string>) => Promise<void>): Promise<string> {
@@ -158,17 +176,24 @@ const TREE_MODE = '040000';
 
 const same = (a: { mode: string; sha: string } | null, b: { mode: string; sha: string } | null): boolean => a?.mode === b?.mode && a?.sha === b?.sha;
 
-/** A named path in git's spelling, inside an open folder. */
-function openPath(root: string, dirs: string[], named: string): string {
+/** A named path in git's spelling. */
+function claudePath(named: string): string {
   const p = posix.normalize(named);
-  if (isAbsolute(p) || p.endsWith('/') || p.split('/').some((s) => s === '..' || s.toLowerCase() === '.git') || !dirs.some((d) => within(join(root, p), d))) {
-    throw new Error(`${named} is not in a ~/.claude folder open to workers (${dirs.map((d) => relative(root, d)).join(', ') || 'none is'})`);
-  }
+  if (isAbsolute(p) || p.endsWith('/') || p.split('/').some((s) => s === '..' || s.toLowerCase() === '.git')) throw new Error(`${named} is not a file in ~/.claude`);
+  return p;
+}
+
+const isOpenPath = (root: string, dirs: string[], p: string): boolean => dirs.some((d) => within(join(root, p), d));
+
+/** A named path inside an open folder. */
+function openPath(root: string, dirs: string[], named: string): string {
+  const p = claudePath(named);
+  if (!isOpenPath(root, dirs, p)) throw new Error(`${named} is not in a ~/.claude folder open to workers (${dirs.map((d) => relative(root, d)).join(', ') || 'none is'})`);
   return p;
 }
 
 /** The commit a reviewer reads: `change.paths` as they are in the worker's clone, on top of `change.base`. Throws the reason it cannot be made. */
-export async function proposeClaudeChange(o: { configDir: string; dirs: string[]; scratch: string; change: ClaudeChangeArg; cardId: string; title: string; prior?: ClaudeChange }): Promise<ClaudeChange> {
+export async function proposeClaudeChange(o: { configDir: string; dirs: string[]; scratch: string; change: ClaudeChangeArg; cardId: string; title: string; prior?: ClaudeChange; /** Throws why the change cannot go on, before anything is kept. */ check: (plan: ClaudePlan) => void }): Promise<ClaudeChange> {
   const root = real(o.configDir);
   const scratch = real(o.scratch);
   const dir = real(o.change.dir);
@@ -176,7 +201,9 @@ export async function proposeClaudeChange(o: { configDir: string; dirs: string[]
   if (!dir || !scratch || !within(dir, scratch)) throw new Error('claudeChange.dir is not a folder in your scratch folder');
   const { base } = o.change;
   if (!(await git(root, ['merge-base', '--is-ancestor', base, 'HEAD'])).ok) throw new Error(`base ${base.slice(0, 9)} is not a commit of the live ~/.claude branch`);
-  const paths = [...new Set(o.change.paths.map((p) => openPath(root, o.dirs, p)))].sort();
+  const paths = [...new Set(o.change.paths.map(claudePath))].sort();
+  const route: ClaudeRoute = paths.every((p) => isOpenPath(root, o.dirs, p)) ? 'review' : 'lime';
+  const files: ClaudeFile[] = [];
   const digest = createHash('sha256');
   const tree = await buildTree(root, base, async (env) => {
     for (const p of paths) {
@@ -186,15 +213,22 @@ export async function proposeClaudeChange(o: { configDir: string; dirs: string[]
       const now = file && { mode: file.mode, sha: await must(root, ['hash-object', '-w', '--stdin', '--path', p], { input: file.data }) };
       if (same(was, now)) throw new Error(`${p} ${now ? 'is unchanged' : 'does not exist'}`);
       await setEntry(root, env, p, now);
+      files.push({ path: p, to: now ? `${now.mode} ${now.sha}` : '' });
       digest.update(`${p}\0${now ? `${now.mode} ${now.sha}` : 'deleted'}\0`);
     }
   });
+  o.check({ route, base, tree, files });
   // The same files sent again stay the commit the reviewer already has.
-  if (o.prior?.base === base && (await git(root, ['rev-parse', `${o.prior.head}^{tree}`])).out === tree) return o.prior;
+  if (o.prior?.base === base && o.prior.route === route && (await git(root, ['rev-parse', `${o.prior.head}^{tree}`])).out === tree) return o.prior;
   const head = await must(root, ['commit-tree', tree, '-p', base, '-m', `${o.title}\n\nCard: ${o.cardId}`]);
   // Keeps the commit from git's cleanup until the card closes.
   await must(root, ['update-ref', refName(o.cardId), head]);
-  return { base, head, paths, files: digest.digest('hex') };
+  return { base, head, paths, files: digest.digest('hex'), route };
+}
+
+/** Deletes the refs of ended changes, each only while it still names that change's commit. */
+export function dropClaudeRefs(configDir: string, ended: ReadonlyArray<{ id: string; head: string }>): void {
+  for (const { id, head } of ended) spawnSync('git', ['-C', configDir, 'update-ref', '-d', refName(id), head], { timeout: GIT_TIMEOUT_MS });
 }
 
 export async function dropClaudeRef(configDir: string, cardId: string): Promise<void> {

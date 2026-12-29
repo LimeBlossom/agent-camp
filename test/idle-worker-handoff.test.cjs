@@ -13,7 +13,8 @@ const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 const stallLadderMod = loadTs('src/main/stallLadder.ts');
 const { runStallLadderBeat, StallLadder } = stallLadderMod;
 const { NoProgressWatch, NO_PROGRESS_MS, IDLE_NO_PROGRESS_MS, noProgressPendingWork, campHeldCardIds } = loadTs('src/main/quotaWatch.ts');
-const { todoNudgeText, WAITING_CARD_LINE, cardStartRefusal, cardSetKey, openCards } = loadTs('src/main/todoNudge.ts');
+const { todoNudgeText, waitingCardLine, cardStartRefusal, cardSetKey, openCards } = loadTs('src/main/todoNudge.ts');
+const WAITING_CARD_LINE = waitingCardLine('claude-repl');
 const { stallWorkFor, StallSkipLog } = loadTs('src/main/stallWork.ts');
 const { tasksOf } = loadTs('src/shared/dormantWake.ts');
 const { answeredWithoutWork, createStallNudgeHandler, stallGate } = loadTs('src/main/stallLadder.ts');
@@ -51,7 +52,7 @@ test('the nudge tells a worker to park any card that waits on something outside 
 test('a refused card start names the doing cards that would stop the restart', () => {
   const held = cardStartRefusal('next', ['a', 'b']);
   assert.match(held, /cannot restart you while you hold cards in doing: `a`, `b`/);
-  assert.match(held, /park it with patch_my_card waitingOn/);
+  assert.match(held, /park it with mcp__camp__patch_my_card waitingOn/);
   assert.doesNotMatch(held, /"blocked"/);
   assert.doesNotMatch(cardStartRefusal('next', []), /hold cards in doing/);
 });
@@ -118,7 +119,7 @@ test('a worker with two doing cards goes quiet after it answers the nudge: the n
     ...stallLadderMod, noProgressPendingWork, campHeldCardIds, cardSetKey, openCards, stallWorkFor, tasksOf, IDLE_NO_PROGRESS_MS,
     live, dormant: [], reg, now: 0, beatTasks: undefined, ladderNudges, idleStallNudged,
     quietHolds: new Map(), quietHoldsLoaded: true, quietHoldsPath: '', quietWaitTold: new Map(), stallSkipLog: new StallSkipLog(), writeQuietHolds: () => {},
-    hive: { registry: () => reg, tasks: () => ({ tasks: [doing('A'), doing('B')] }), inbox: () => [], appendLog: () => {}, send: () => {}, patchTask: () => true },
+    hive: { registry: () => reg, tasks: () => ({ tasks: [doing('A'), doing('B')] }), inbox: () => [], wakingInbox: () => [], heldOff: () => false, appendLog: () => {}, send: () => {}, patchTask: () => true },
     limitRosterAgents: () => ({ live, dormant: [] }), liveSessions: new Map(), readConfig: () => ({}),
     closingTime: { isActive: () => false }, switchingHeld: () => false, checkpointRestarts: new Map(), limitWaits: new Map(),
     agentSdkScheduler: { isRunning: () => false },
@@ -170,7 +171,7 @@ test('a roster limit wait does not silence the ladder while that agent has a hea
     stallWorkFor, openCards, campHeldCardIds, readConfig: () => ({ agentSdkAgents: ['w'] }),
     closingTime: { isActive: () => false }, switchingHeld: () => false, checkpointRestarts: new Map(),
     limitWaits: new Map([['w', { provider: 'claude' }]]), agentSdkScheduler: { isRunning: (id) => id === 'w' && running },
-    hive: { inbox: () => [] }, unityBroker: { waitingCardIds: () => new Set() }, stuckEscalator: { holds: () => false },
+    hive: { inbox: () => [], wakingInbox: () => [], heldOff: () => false }, unityBroker: { waitingCardIds: () => new Set() }, stuckEscalator: { holds: () => false },
     todoNudger: { nudgeCards: (_id, cards) => cards }, stallRows: undefined, live: [], stallNudgeHandler: {}
   };
   const { stallWorkOf } = liftNudgeAndBeat(scope);

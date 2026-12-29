@@ -83,10 +83,15 @@ test('the Dispatcher cannot withdraw an ask', () => {
   assert.notEqual(loadTs('src/shared/bossLane.ts').dispatcherEditRefusal('task-patch', { id: 'c1', withdrawAsk: { reason: REASON } }), null);
 });
 
-test('any other Camp ask is still not the Boss\'s to withdraw', (t) => {
-  const f = floor(t, [card({ humanQA: [ask({ askedBy: 'harness', answers: ['Approve', 'Reject'] })] })]);
-  assert.equal(withdraw(f).outcome, 'refused');
-  assert.equal(f.read().humanQA[0].dismissedAt, undefined);
+test('the Boss withdraws any unanswered ask Camp wrote (card 551), a worker\'s ask stays', (t) => {
+  const merge = ask({ q: 'Send it to a reviewer?', askedBy: 'harness', answers: ['Yes', 'No'] });
+  const f = floor(t, [card({ humanQA: [merge], review: { by: 'lime', requestedAt: '2026-12-28T00:00:00Z', asks: 1 } })]);
+  applied(withdraw(f));
+  assert.ok(f.read().humanQA[0].dismissedAt);
+  assert.equal(f.read().review, undefined, 'the wait on Lime ends with the ask');
+  const g = floor(t, [card({ humanQA: [ask({ askedBy: 'wally' })] })]);
+  assert.equal(withdraw(g).outcome, 'refused');
+  assert.equal(g.read().humanQA[0].dismissedAt, undefined);
 });
 
 test('an unfinished dependsOn card keeps the card waiting and its worker unstarted', (t) => {

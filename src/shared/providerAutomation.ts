@@ -226,17 +226,6 @@ export function clearCommandForProvider(
   return contextCommandsForProvider(provider).clear;
 }
 
-/** Claude exposes remote control as a slash command; Codex and Kimi have no
- * equivalent. */
-export function remoteControlCommandForProvider(
-  provider: AgentProvider,
-  sessionName?: string
-): string | null {
-  if (provider !== 'claude') return null;
-  const name = sessionName?.trim();
-  return name ? `/remote-control ${name}` : '/remote-control';
-}
-
 /** Initial TUI output needs a short provider-specific settle before typing. */
 export function terminalReadySettleMs(provider: AgentProvider): number {
   switch (provider) {

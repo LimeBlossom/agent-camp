@@ -46,7 +46,7 @@ export function unityLimitsText(source: UnityLimitSource): string {
 export const UNITY_LIMITS_CLAIM = unityLimitsText({});
 
 /** The config keys the broker reads; typed from HarnessConfig so a renamed key fails the typecheck. */
-export type UnityBrokerTuning = Pick<HarnessConfig, 'unityEditorRoot' | 'unitySharedLibraryRoot' | 'unitySharedLibraryRefreshDays' | 'unityMaxConcurrent' | 'unityMinMemAvailableGb' | 'unityMaxMemPressureAvg10' | 'unityStallMinutes' | 'unityStartupStallMinutes' | 'unityImportStallMinutes' | 'unityRunLimitMinutes' | 'unityLogLoopMinutes' | 'unityAgentCooldownSec' | 'unityGateHoldSec' | 'unityHeavyMethods' | 'unityHistoryLimitMultiplier' | 'unityHistoryLimitFloorSec' | 'unityHistoryMinRuns' | 'unityHistoryWindow' | 'unitySliceMemoryHighGb' | 'unitySliceMemoryMaxGb' | 'unitySliceSwapMaxGb' | 'unitySliceWeight' | 'unityExpectedGbDefault' | 'unityExpectedGbHeavy' | 'unityMemoryHistoryRuns' | 'unityMemoryMaxPasses' | 'unityRepeatFailureLimit' | 'unityOverloadLoadPerCore' | 'unityOverloadIoPressure' | 'unityCaptureLimit' | 'unityUiCaptureLimit' | 'unityCaptureMethods' | 'unityUiCaptureMethods' | 'unityCaptureLimitProjects' | 'unityCaptureGitTimeoutSec' | 'unityLongestWaitMinutes'>;
+export type UnityBrokerTuning = Pick<HarnessConfig, 'unityEditorRoot' | 'unitySharedLibraryRoot' | 'unitySharedLibraryRefreshDays' | 'unityMaxConcurrent' | 'unityMinMemAvailableGb' | 'unityMaxMemPressureAvg10' | 'unityStallMinutes' | 'unityStartupStallMinutes' | 'unityImportStallMinutes' | 'unityRunLimitMinutes' | 'unityLogLoopMinutes' | 'unityAgentCooldownSec' | 'unityGateHoldSec' | 'unityHeavyMethods' | 'unityHistoryLimitMultiplier' | 'unityHistoryLimitFloorSec' | 'unityHistoryMinRuns' | 'unityHistoryWindow' | 'unitySliceMemoryHighGb' | 'unitySliceMemoryMaxGb' | 'unitySliceSwapMaxGb' | 'unitySliceWeight' | 'unityExpectedGbDefault' | 'unityExpectedGbHeavy' | 'unityMemoryHistoryRuns' | 'unityMemoryMaxPasses' | 'unityGateWaitMinutes' | 'unityRepeatFailureLimit' | 'unityOverloadLoadPerCore' | 'unityOverloadIoPressure' | 'unityCaptureLimit' | 'unityUiCaptureLimit' | 'unityCaptureMethods' | 'unityUiCaptureMethods' | 'unityCaptureLimitProjects' | 'unityCaptureGitTimeoutSec' | 'unityLongestWaitMinutes'>;
 
 export function unityBrokerConfigDeps(read: () => UnityBrokerTuning): {
   editorRoot: () => string | undefined;
@@ -95,7 +95,7 @@ export function unityBrokerConfigDeps(read: () => UnityBrokerTuning): {
       const c = read();
       return {
         sliceHighGb: c.unitySliceMemoryHighGb, sliceMaxGb: c.unitySliceMemoryMaxGb, sliceSwapGb: c.unitySliceSwapMaxGb, sliceWeight: c.unitySliceWeight,
-        expectedGb: c.unityExpectedGbDefault, expectedHeavyGb: c.unityExpectedGbHeavy, historyRuns: c.unityMemoryHistoryRuns, maxPasses: c.unityMemoryMaxPasses
+        expectedGb: c.unityExpectedGbDefault, expectedHeavyGb: c.unityExpectedGbHeavy, historyRuns: c.unityMemoryHistoryRuns, maxPasses: c.unityMemoryMaxPasses, gateWaitMinutes: c.unityGateWaitMinutes
       };
     },
     codeState: codeStateOf,

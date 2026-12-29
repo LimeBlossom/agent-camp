@@ -11,10 +11,14 @@
  * - capture_page: PNG of Camp's phone page at phone or desktop size, rendered in-process (no token leaves Camp)
  */
 
+import { configAskOf, configQuestion } from './claudeConfigApply';
 import * as fs from 'node:fs';
 import { TOKENS_SHAPE, stripLimeApproval, tokensError, tokensHasApproval } from '../shared/closeFields';
+import { logMergeRuleSkip, mergeLedgerTasks } from './mergeLedger';
+import { cardRuleHoldMessage, type CheckRun } from './ruleCheck';
 import { closeFieldsReason, netHigherApproved } from './taskPatch';
 import { approvalPendingReason, declaresNetHigher, deriveDiffTokens, harnessDerivedTokens, headBreaksPromptRender, liftStaleHold, needsLimeApproval, promptTextDelta, renderBrokenByBranch, typedMergeBranch, type LookAt } from './harnessFfMerge';
+import { mergeRoster } from './harnessFfMergeRepo';
 import { cardOwner } from '../shared/settleHandoff';
 import { fenceFromCard, isFence, pathsOutsideFence } from './mergeFence';
 import { findingIdsForCard, mergeLinkPatch } from './reviewVerdicts';
@@ -33,17 +37,18 @@ import { CREDITS_CARD_MODES, RUN_CREDITS_CARD_ACT, validateCreditsCardRunRequest
 import { fleetLimitHold } from './standupGate';
 import { pushTarget } from './pushTarget';
 import { BOSS_PUSH_ACT, validateBossPush } from './bossPush';
+import { unplayableMediaInstruction, VIDEO_EXT } from './bossHoldRouting';
 import { mergePreflight, mergePreflightAsync, resolveTargetRef } from './mergePreflight';
 import { approveReplyLine, cleanupMergedWorktree, headOnBranch, approvalNewCommitsNote, limeApprovalCovers, resolveBranchTip, validateApproveAction, type ApproveAction, type CleanupResult } from './approvedMerge';
-import { cardHasMergeSource, cardNeedsVisualVerdict, hasValidVisualPass, MEDIA_REFS, noVisualVerdictInstruction } from './visualVerdict';
+import { cardHasMergeSource, hasValidVisualPass, mergeAskLook, type MergeAskLook, noVisualVerdictInstruction } from './visualVerdict';
 import { PUSH_ASK_ANSWERS } from './withdrawAsk';
-import { approveAnswersError, limeApprovalError, missingApproveAnswersError } from './askApproveAnswers';
+import { approveAnswersError, badAnswers, limeApprovalError, missingApproveAnswersError } from './askApproveAnswers';
 import { isVisualAskText } from '../shared/visualAsk';
 import { inReview } from './mergeNote';
 import { UNITY_HOLD_FILE } from './unityBroker';
 import { withdrawOutboxFile } from './outboxClaim';
 import { hiveScratchRoot } from './workspacePaths';
-import { projectEntry, projectNames } from './projects';
+import { projectEntry, projectNames, ruleSkipsByRepo } from './projects';
 import { validateProjectFocus, writeProjectFocus } from './projectFocus';
 import { checkSetEffort, SET_EFFORT_ACT } from '../shared/setEffort';
 import { createBody } from './campCreateBody';
@@ -53,10 +58,9 @@ export type { FloorOptions, FloorResult } from './campFloorSummary';
 import { workedByLine, type CardModelRun } from '../shared/cardModels';
 import { ASK_KINDS, RESULT_LABELS, isResultLabel, questionShapedResult } from '../shared/resultsFeed';
 import { isCardNeeds } from '../shared/cardNeeds';
-import { reworkEscalateError } from '../shared/reworkEscalate';
+import { reworkEscalateError, reworkNoCodeChangeError } from '../shared/reworkEscalate';
 import { asksForWork, isSpawnWorkerId, workMailRefusal } from '../shared/workMail';
 import { isBossMailAlias } from './bossMail';
-import { imageReadabilityError } from './askImageReadability';
 import { WORK_KIND_GUIDE, WORK_KINDS, artCodeKindError, imageMakingEngineError } from '../shared/workKind';
 import { stepsError } from '../shared/cardSteps';
 import { DIFFICULTIES } from '../shared/difficulty';
@@ -67,6 +71,7 @@ import { secretSlotBackend } from './backendKeys';
 import { cardRelationError } from '../shared/cardRelations';
 import { ambiguousCardRefReason, resolveCardRef, resolveCardRefList } from '../shared/cardRef';
 import { SAVE_OPPORTUNITY, saveOpportunity } from './opportunityTool';
+import { cardEditOpportunityError, hiveOpportunities, opportunityTag, opportunityTagError, type OpportunityTag } from './opportunityGate';
 import { BOSS_CHAT_VIA, BOSS_RECORDED_VIA, writeAskAnswer } from './askRelay';
 import { undefinedSubjectError } from '../shared/askSubject';
 import { laneError } from '../shared/smallLane';
@@ -74,8 +79,11 @@ import { CAPTURE_PAGE_ACT, CAPTURE_ROUTES, CAPTURE_UI_KEYS, CAPTURE_VIEWS, valid
 import { CAPTURE_WAIT_MS } from './pageCapture';
 import { runThroughWorktreeRace } from './gitWorktreeRace';
 import { withRepoMergeLock } from './repoMergeLock';
+import { claudeMergeRefusal } from './cardRepoWork';
 import { missingNumberedItems } from './askNumberedRefs';
 import { IMAGE_EXT, unlabeledImagesError } from './askImageLabels';
+import { copyAndEmbedImages, type CopyAndEmbedResult, type JudgedStill, namedMediaPaths, relocateQuestionMedia, unnamedMedia } from './askMedia';
+export { copyAndEmbedImages, relocateQuestionMedia } from './askMedia';
 import { campCardBarError, harmFieldsOf } from '../shared/campCardBar';
 import { CREATE_STATUSES, DEPENDS_ON_ERROR, FENCE_ERROR, NEEDS_ERROR, YES_NO, type McpToolDefinition } from './campToolSchemas';
 import { CAMP_MCP_TOOLS, getCampMcpTools, getValidProjects } from './campToolRegistry';
@@ -138,155 +146,7 @@ export function validateAskLimeQuestion(questionMd: string, hasMedia = false): V
   return missingNumberedItems(prose);
 }
 
-/** The judged still an ask carries (Snivy's PASS). Its question counts for the size test, as it did when the PASS was recorded. */
-export interface JudgedStill {
-  imagePath: string;
-  question: string;
-  /** Who put the image in the ask, when the caller did not: a refusal then names the judged image, not one the caller passed. */
-  addedBy?: 'ask_lime' | 'the harness';
-}
-
-/** Why an ask cannot carry the image at `file`, or null. The judged still is checked with its own question as well as the ask's. */
-function askImageError(file: string, questionMd: string, judged?: JudgedStill): string | null {
-  if (!judged || path.normalize(file) !== path.normalize(judged.imagePath)) return imageReadabilityError(file, questionMd);
-  const error = imageReadabilityError(file, `${questionMd}\n${judged.question}`);
-  if (!error || !judged.addedBy) return error;
-  return `${judged.addedBy} added ${judged.imagePath} to this ask because Snivy's visual PASS judged it, and that image is refused, not one you passed; only a new visual_verdict PASS on another image replaces it. ${error}`;
-}
-
-export interface CopyAndEmbedOptions {
-  hiveRoot: string;
-  agentId: string;
-  questionMd: string;
-  images?: string[];
-  videos?: string[];
-  /** ask_lime only: refuse an image Lime cannot read text in. Card results (resultsAppend) are not checked. */
-  refuseUnreadable?: boolean;
-  /** The judged still an ask carries; checked with its own question (see askImageError). */
-  judged?: JudgedStill;
-  copyFn?: (src: string, dest: string) => void;
-  mkdirFn?: (dir: string) => void;
-}
-
-export interface CopyAndEmbedResult {
-  formattedMd: string;
-  copiedPaths: string[];
-}
-
-/** shots/<basename> while that name is free or already holds these bytes; otherwise <stem>-<content hash><ext>, so a copy never replaces a shot an open ask still shows. */
-function shotDest(shotsDir: string, src: string): string {
-  const bytes = fs.readFileSync(src);
-  const plain = path.join(shotsDir, path.basename(src));
-  if (!fs.existsSync(plain) || fs.readFileSync(plain).equals(bytes)) return plain;
-  const ext = path.extname(src);
-  const hash = createHash('sha256').update(bytes).digest('hex').slice(0, SHOT_HASH_CHARS);
-  return path.join(shotsDir, `${path.basename(src, ext)}-${hash}${ext}`);
-}
-
-const SHOT_HASH_CHARS = 12;
-
-/** Copies images/videos to hive/agents/<id>/shots, embeds images as ![alt](dest) and videos as backticked absolute paths. */
-export function copyAndEmbedImages(opts: CopyAndEmbedOptions): CopyAndEmbedResult {
-  const copyFn = opts.copyFn ?? ((s, d) => fs.copyFileSync(s, d));
-  const mkdirFn = opts.mkdirFn ?? ((d) => { fs.mkdirSync(d, { recursive: true }); });
-  const images = opts.images ?? [];
-  const videos = opts.videos ?? [];
-  if (!images.length && !videos.length) return { formattedMd: opts.questionMd, copiedPaths: [] };
-
-  const shotsDir = path.join(opts.hiveRoot, 'agents', opts.agentId, 'shots');
-  mkdirFn(shotsDir);
-
-  const copiedPaths: string[] = [];
-  const embeds: string[] = [];
-
-  for (const src of images) {
-    if (!IMAGE_EXT.test(src)) throw new Error(`Not an image file: ${src}`);
-    const unreadable = opts.refuseUnreadable ? askImageError(src, opts.questionMd, opts.judged) : null;
-    if (unreadable) throw new Error(unreadable);
-    const dest = shotDest(shotsDir, src);
-    copyFn(src, dest);
-    copiedPaths.push(dest);
-    embeds.push(`![${path.basename(src, path.extname(src))}](${dest})`);
-  }
-
-  for (const src of videos) {
-    const dest = shotDest(shotsDir, src);
-    copyFn(src, dest);
-    copiedPaths.push(dest);
-    embeds.push(`\`${dest}\``);
-  }
-
-  return { formattedMd: `${opts.questionMd.trimEnd()}\n\n${embeds.join('\n\n')}`, copiedPaths };
-}
-
-const MEDIA_PATH_EXT = /\.(?:png|jpe?g|gif|webp|svg|mp4|m4v|webm|mp3|m4a|aac|ogg|oga|opus|wav|flac)$/i;
-
-/** The files an ask names with its images and its media refs, each resolved as relocateQuestionMedia resolves a ref, so spelling does not change which file it is. */
-function namedMediaPaths(hiveRoot: string, questionMd: string, images: string[]): Set<string> {
-  const hive = hiveRoot.replace(/\/+$/, '');
-  const named = new Set(images.map((p) => path.normalize(p)));
-  for (const m of questionMd.matchAll(MEDIA_REFS)) {
-    const ref = (m[1] ?? m[2] ?? m[3] ?? '').trim();
-    if (!ref || !MEDIA_PATH_EXT.test(ref) || /^[a-z][a-z0-9+.-]*:/i.test(ref)) continue;
-    named.add(ref.startsWith('/') ? path.normalize(ref) : path.join(hive, ref));
-  }
-  return named;
-}
-
-export interface RelocateMediaOptions {
-  hiveRoot: string;
-  agentId: string;
-  cardId: string;
-  questionMd: string;
-  /** The judged still, when the ask carries it: a picture the question names is checked as the ask checks it. */
-  judged?: JudgedStill;
-  existsFn?: (p: string) => boolean;
-  copyFn?: (src: string, dest: string) => void;
-  mkdirFn?: (dir: string) => void;
-}
-
-/** Lime's views serve media from card-attachments/<card>/ and agents/<id>/shots/. Any other local picture, video or sound the question names is copied into card-attachments/<card>/ and relinked; one that does not exist is an error. */
-export function relocateQuestionMedia(opts: RelocateMediaOptions): { questionMd: string; error?: string } {
-  const exists = opts.existsFn ?? ((p: string) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
-  const copyFn = opts.copyFn ?? ((s: string, d: string) => fs.copyFileSync(s, d));
-  const mkdirFn = opts.mkdirFn ?? ((d: string) => { fs.mkdirSync(d, { recursive: true }); });
-  const hive = opts.hiveRoot.replace(/\/+$/, '');
-  const attachDir = path.join(hive, 'card-attachments', opts.cardId.trim());
-  const served = [path.join(hive, 'card-attachments') + path.sep, path.join(hive, 'agents', opts.agentId, 'shots') + path.sep];
-  const moved = new Map<string, string>();
-  const taken = new Set<string>();
-  let error: string | undefined;
-  const out = opts.questionMd.replace(MEDIA_REFS, (whole: string, a?: string, b?: string, c?: string) => {
-    const ref = (a ?? b ?? c ?? '').trim();
-    if (error || !ref || !MEDIA_PATH_EXT.test(ref) || /^[a-z][a-z0-9+.-]*:/i.test(ref)) return whole;
-    const abs = ref.startsWith('/') ? path.normalize(ref) : path.join(hive, ref);
-    if (IMAGE_EXT.test(abs)) {
-      const unreadable = askImageError(abs, opts.questionMd, opts.judged);
-      if (unreadable) { error = unreadable; return whole; }
-    }
-    if (served.some((r) => abs.startsWith(r))) return whole;
-    let dest = moved.get(abs);
-    if (!dest) {
-      if (!exists(abs)) {
-        error = `${ref} is not a file that exists. Lime can only see media under card-attachments/${opts.cardId.trim()}/ (or the images / videos arguments); put the file there or pass it as images / videos.`;
-        return whole;
-      }
-      const ext = path.extname(abs);
-      const stem = path.basename(abs, ext);
-      let n = 1;
-      dest = path.join(attachDir, `${stem}${ext}`);
-      while (taken.has(dest) || (exists(dest) && dest !== abs)) dest = path.join(attachDir, `${stem}-${++n}${ext}`);
-      taken.add(dest);
-      mkdirFn(attachDir);
-      copyFn(abs, dest);
-      moved.set(abs, dest);
-    }
-    return whole.split(ref).join(dest);
-  });
-  return error ? { questionMd: opts.questionMd, error } : { questionMd: out };
-}
-
-export interface AskLimeOptions {
+export interface AskLimeOptions extends OpportunityTag {
   hiveRoot: string;
   agentId: string;
   cardId: string;
@@ -356,22 +216,14 @@ function defaultOutbox(hiveRoot: string, agentId: string): string {
   return path.join(hiveRoot, 'agents', agentId, 'outbox');
 }
 
-/** Why a decision's answers do not make it answerable, or null when they do. */
-function badAnswers(answers: unknown, questionMd: string): string | null {
-  if (answers === YES_NO) return null;
-  if (!Array.isArray(answers) || answers.length < 2 || !answers.every((a) => typeof a === 'string' && a.trim())) {
-    return `a decision needs answers: "${YES_NO}", or two or more option labels from the question (e.g. ["A","B"]). With nothing to choose it is a result.`;
-  }
-  const missing = (answers as string[]).filter((a) => !questionMd.includes(a.trim()));
-  return missing.length ? `answers ${missing.join(', ')} do not appear in question_md; name each option in the question.` : null;
-}
-
 export function askLime(opts: AskLimeOptions): AskLimeResult {
   if (!opts.cardId?.trim()) return { ok: false, error: 'card_id is required.' };
   const supersededBy = existingCard(opts.hiveRoot, opts.cardId.trim())?.supersededBy;
   if (typeof supersededBy === 'string' && supersededBy) return { ok: false, error: `card ${opts.cardId.trim()} was superseded by ${supersededBy}; an ask on it cannot land. Ask on ${supersededBy} instead.` };
   const check = validateAskLimeQuestion(opts.questionMd, !!(opts.images?.length || opts.videos?.length));
   if (!check.valid) return { ok: false, error: check.error };
+  const untracked = opportunityTagError(opts.questionMd, opts, hiveOpportunities(opts.hiveRoot));
+  if (untracked) return { ok: false, error: untracked };
   if (opts.kind !== 'decision' && opts.kind !== 'result') return { ok: false, error: `kind is required: "decision" (blocks the card until Lime answers) or "result" (Results tab, nothing to answer); got ${JSON.stringify(opts.kind ?? null)}.` };
   const unnamed = opts.kind === 'decision' ? undefinedSubjectError(opts.questionMd) : null;
   if (unnamed) return { ok: false, error: unnamed };
@@ -399,8 +251,8 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
   const aaErr = approveAnswersError(opts, visual, badAnswers(opts.answers, opts.questionMd));
   if (aaErr) return { ok: false, error: aaErr };
   let action: ApproveAction | undefined;
-  let judged: JudgedStill | undefined;
-  if (opts.onApprove !== undefined) {
+  let judged: JudgedStill | undefined; let look: MergeAskLook | undefined; const config = configAskOf(opts); if (config?.ok === false) return { ok: false, error: config.error };
+  if (!config && opts.onApprove !== undefined) {
     const bad = validateApproveAction(opts.onApprove, 'input');
     if (bad) return { ok: false, error: bad };
     const given = Object.fromEntries(Object.entries(opts.onApprove as Record<string, unknown>).filter(([, v]) => v !== undefined)) as Record<string, string>;
@@ -414,15 +266,24 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
       return { ok: false, error: `on_approve: ${given.branch} is already merged into ${given.target}; nothing to approve. Post kind "result" with the outcome, or a keep/revert decision, instead.` };
     }
     const card = existingCard(opts.hiveRoot, opts.cardId.trim());
-    if (card && cardNeedsVisualVerdict(card as Record<string, unknown>, action)) {
+    look = card ? mergeAskLook(card as Record<string, unknown>, action, opts.hiveRoot) : undefined;
+    if (look?.unplayable.length) return { ok: false, error: unplayableMediaInstruction(opts.cardId.trim(), look.unplayable) };
+    if (card && look?.needsPass) {
       const pass = hasValidVisualPass(card as Record<string, unknown>, action.head, action);
       if (!pass.ok) return { ok: false, error: noVisualVerdictInstruction(opts.cardId.trim(), action.head, pass.reason) };
       judged = { imagePath: pass.verdict.imagePath, question: pass.verdict.question ?? '' };
     }
   }
+  const named = namedMediaPaths(opts.hiveRoot, opts.questionMd, [...(opts.images ?? []), ...(opts.videos ?? [])]);
   // Card 650: Lime approves the still Snivy judged at this head, so the ask always carries it.
-  const judgedAdded = !!judged && !opts.questionMd.includes(judged.imagePath) && !namedMediaPaths(opts.hiveRoot, opts.questionMd, opts.images ?? []).has(path.normalize(judged.imagePath));
-  const images = judged && judgedAdded ? [judged.imagePath, ...(opts.images ?? [])] : opts.images;
+  const judgedAdded = !!judged && !opts.questionMd.includes(judged.imagePath) && !named.has(path.normalize(judged.imagePath));
+  const judgedIsVideo = !!judged && VIDEO_EXT.test(judged.imagePath);
+  // Card 688: the card's other review media goes with the ask too, and a judged video is one of its clips.
+  const fromCard = (paths: string[] | undefined): string[] => (look?.attach && paths ? unnamedMedia(paths, new Set([...named, ...(judged ? [path.normalize(judged.imagePath)] : [])])) : []);
+  const images = judged && judgedAdded && !judgedIsVideo ? [judged.imagePath, ...(opts.images ?? [])] : opts.images;
+  const cardImages = fromCard(look?.images);
+  const addedVideos = [...(judged && judgedAdded && judgedIsVideo ? [judged.imagePath] : []), ...fromCard(look?.videos)];
+  const videos = addedVideos.length ? [...addedVideos, ...(opts.videos ?? [])] : opts.videos;
   const judgedStill = judged && (judgedAdded ? { ...judged, addedBy: 'ask_lime' as const } : judged);
   if (opts.kind === 'decision' && !secret && (visual || judged)) {
     const missing = missingApproveAnswersError(opts.answers, opts.approveAnswers, opts.onApprove);
@@ -437,7 +298,8 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
       agentId: opts.agentId,
       questionMd: relocated.questionMd,
       images,
-      videos: opts.videos,
+      videos,
+      cardImages,
       refuseUnreadable: true,
       judged: judgedStill,
       copyFn: opts.copyFn,
@@ -453,16 +315,21 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
   // The harness adds which model did the work, so no ask can leave it out.
   const workedBy = workedByLine(existingCard(opts.hiveRoot, opts.cardId.trim())?.models as CardModelRun[] | undefined);
   if (workedBy) embedded = { ...embedded, formattedMd: `${embedded.formattedMd.trimEnd()}\n\n${workedBy}` };
+  // Card 688: a merge ask that shows nothing says why, so a visual card that slipped through shows at once.
+  const noMediaLine = look?.noMediaLine ?? (embedded.leftOut.length ? 'No picture: every image the card names failed the readability check.' : undefined);
+  if (action && noMediaLine && !embedded.copiedPaths.length && !images?.length && !videos?.length && !namedMediaPaths(opts.hiveRoot, opts.questionMd, []).size) {
+    embedded = { ...embedded, formattedMd: `${embedded.formattedMd.trimEnd()}\n\n${noMediaLine}` };
+  }
   if (opts.kind === 'result') {
-    const patchPayload = { to: 'harness', act: 'task-patch', body: { id: opts.cardId.trim(), resultsAppend: { text: embedded.formattedMd, label: opts.label } } };
+    const patchPayload = { to: 'harness', act: 'task-patch', body: { id: opts.cardId.trim(), resultsAppend: { text: embedded.formattedMd, label: opts.label, ...opportunityTag(opts) } } };
     const outboxPath = writeOutbox(opts.outboxDir ?? defaultOutbox(opts.hiveRoot, opts.agentId), `result-${opts.cardId}`, patchPayload, opts.writeFileFn);
     return { ok: true, patchPayload, outboxPath, formattedQuestion: embedded.formattedMd };
   }
-  const q = action ? `${embedded.formattedMd}\n\n${approveReplyLine(action)}` : embedded.formattedMd;
+  const q = action ? `${embedded.formattedMd}\n\n${approveReplyLine(action)}` : config?.ok ? configQuestion(existingCard(opts.hiveRoot, opts.cardId.trim())?.humanQA, embedded.formattedMd, config.block, config.change.diff) : embedded.formattedMd;
   const patchPayload = {
     to: 'harness',
     act: 'task-patch',
-    body: { id: opts.cardId.trim(), humanQAAppend: { q, ...(secret ? { secret } : action && opts.approveAnswers === undefined ? {} : { answers: opts.answers }), ...(opts.approveAnswers !== undefined ? { approves: opts.approveAnswers } : {}), ...(opts.tokens !== undefined ? { tokensAsk: true } : {}) }, ...(action ? { approveAction: action } : {}), ...(opts.tokens !== undefined ? { tokens: opts.tokens } : {}) }
+    body: { id: opts.cardId.trim(), humanQAAppend: { q, ...(config ? { answers: YES_NO, configChange: config.change } : secret ? { secret } : action && opts.approveAnswers === undefined ? {} : { answers: opts.answers }), ...(opts.approveAnswers !== undefined ? { approves: opts.approveAnswers } : {}), ...(opts.tokens !== undefined ? { tokensAsk: true } : {}), ...opportunityTag(opts) }, ...(action ? { approveAction: action } : {}), ...(opts.tokens !== undefined ? { tokens: opts.tokens } : {}) }
   };
   const outboxPath = writeOutbox(opts.outboxDir ?? defaultOutbox(opts.hiveRoot, opts.agentId), `ask-${opts.cardId}`, patchPayload, opts.writeFileFn);
   const existing = action ? undefined : existingCard(opts.hiveRoot, opts.cardId.trim());
@@ -473,13 +340,15 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
     ? 'already merged: this ask is post-hoc'
     : !action && inReview(existing)
       ? 'card is in merge review and has no on_approve: Lime\'s answer will notify you only (no auto-merge); pass on_approve if you want auto-merge (moved targets rebase + retry automatically)'
-      : undefined;
+      : embedded.leftOut.length
+        ? `left out of this ask, images the card names and you did not pass: ${embedded.leftOut.join(' ')}`
+        : undefined;
   return { ok: true, patchPayload, outboxPath, formattedQuestion: q, ...(warning ? { warning } : {}) };
 }
 
 export const askHuman = askLime;
 
-export interface CreateCardOptions {
+export interface CreateCardOptions extends OpportunityTag {
   assignment?: unknown;
   preferredAssignee?: unknown;
   hiveRoot?: string;
@@ -528,13 +397,16 @@ export interface CreateCardResult {
 }
 
 /** The ask a new card carries, or why it cannot be asked. */
-function createAsk(opts: CreateCardOptions): { error?: string; ask?: { q: string; answers: unknown } } {
+function createAsk(opts: CreateCardOptions): { error?: string; ask?: { q: string; answers: unknown; opportunity?: string; noOpportunity?: string } } {
   const q = opts.questionMd?.trim();
-  if (!q) return opts.answers !== undefined ? { error: 'answers need the question_md they answer.' } : {};
+  if (!q) {
+    if (opts.answers !== undefined) return { error: 'answers need the question_md they answer.' };
+    return opts.opportunity !== undefined || opts.noOpportunity !== undefined ? { error: 'opportunity and noOpportunity need the question_md they are about.' } : {};
+  }
   const check = validateAskLimeQuestion(q);
   if (!check.valid) return { error: check.error };
-  const bad = undefinedSubjectError(q) ?? badAnswers(opts.answers, q) ?? unlabeledImagesError(q);
-  return bad ? { error: bad } : { ask: { q, answers: opts.answers } };
+  const bad = undefinedSubjectError(q) ?? opportunityTagError(q, opts, hiveOpportunities(opts.hiveRoot || process.env.HIVE_ROOT)) ?? badAnswers(opts.answers, q) ?? unlabeledImagesError(q);
+  return bad ? { error: bad } : { ask: { q, answers: opts.answers, ...opportunityTag(opts) } };
 }
 
 const hiveJson = (hiveRoot: string | undefined, file: string): Record<string, unknown> | null => {
@@ -594,8 +466,7 @@ function cardHasMerge(hiveRoot: string, id: string): boolean {
   const repo = project?.ok ? project.entry.repo : null;
   if (!repo) return false;
   const agents = (hiveJson(hiveRoot, 'registry.json')?.agents ?? {}) as Record<string, { name?: string } | null>;
-  const roster = Object.entries(agents).map(([agentId, a]) => ({ id: agentId, name: a?.name }));
-  return typedMergeBranch(repo, card, cardOwner(card), roster) !== null;
+  return typedMergeBranch(repo, card, cardOwner(card), mergeRoster(agents)) !== null;
 }
 
 /** imageMakingEngineError for a card's kind and assignee, either of which may come from the card on file. */
@@ -702,8 +573,8 @@ export interface PatchCardOptions {
   steps?: unknown;
   /** Other task-patch fields, passed through to the harness unchanged (resultsAppend, netAllow, ...). */
   passthrough?: Record<string, unknown>;
-  /** A send-back: the fix list and the escalation choice (card 2478). */
-  rework?: { fixes: string; escalate: false | { reason: string } };
+  /** A send-back: the fix list, the escalation choice (card 2478), and whether the next done may stay at the same head. */
+  rework?: { fixes: string; escalate: false | { reason: string }; noCodeChange?: boolean };
   outboxDir?: string;
   writeFileFn?: (path: string, content: string) => void;
 }
@@ -781,6 +652,8 @@ export function patchCard(typed: PatchCardOptions): PatchCardResult {
   }
   const unnamed = undefinedSubjectError(opts.humanQAAppend?.q);
   if (unnamed) return { ok: false, error: `humanQAAppend: ${unnamed}` };
+  const untracked = cardEditOpportunityError({ humanQAAppend: opts.humanQAAppend, resultsAppend: opts.passthrough?.resultsAppend }, hiveOpportunities(opts.hiveRoot || process.env.HIVE_ROOT));
+  if (untracked) return { ok: false, error: untracked };
   const media = embedResultMedia(opts);
   if (!media.ok) return { ok: false, error: media.error };
   if (media.resultsAppend) opts.passthrough = { ...opts.passthrough, resultsAppend: media.resultsAppend };
@@ -810,9 +683,9 @@ export function patchCard(typed: PatchCardOptions): PatchCardResult {
   if (rework !== undefined) {
     const fixes = typeof rework?.fixes === 'string' ? rework.fixes.trim() : '';
     if (!fixes) return { ok: false, error: 'rework needs fixes: the fix list the fresh session works from.' };
-    const escalateError = reworkEscalateError(body.id, rework.escalate);
-    if (escalateError) return { ok: false, error: escalateError };
-    body.rework = { fixes, escalate: rework.escalate };
+    const reworkError = reworkEscalateError(body.id, rework.escalate) ?? reworkNoCodeChangeError(body.id, rework.noCodeChange);
+    if (reworkError) return { ok: false, error: reworkError };
+    body.rework = { fixes, escalate: rework.escalate, ...(rework.noCodeChange ? { noCodeChange: true } : {}) };
   }
   const relationError = putCardRelations(opts, body);
   if (relationError) return { ok: false, error: relationError };
@@ -1264,6 +1137,8 @@ export interface MergeOptions {
   cardId?: string;
   hiveRoot?: string;
   allowOutsideFence?: boolean;
+  /** Runs check-wikilinks for the rule hold (tests inject one). */
+  wikilinkRun?: CheckRun;
   /** Card 2506: the jailed Boss cannot push; queue a push-branch message for Camp main instead. */
   brokerPush?: boolean;
   /** Post-merge closeout of the worker's scratch worktree; unset runs none. */
@@ -1330,16 +1205,6 @@ export function mcpMergeCloseout(hiveRoot: string, cardId: string | undefined): 
   };
 }
 
-/** Tasks from the hive ledger, or none when it is unreadable. */
-function mergeLedgerTasks(hiveRoot: string): readonly unknown[] {
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(hiveRoot, 'tasks.json'), 'utf8')) as { tasks?: unknown };
-    return Array.isArray(raw.tasks) ? raw.tasks : [];
-  } catch {
-    return [];
-  }
-}
-
 /** True when the card still waits on Lime: an open ask always does, a visual decision until an approving answer covers the head
  *  (`at`), and a bare approvalRequired hold until the tokens approval lands. */
 function approvalHeld(card: Record<string, unknown>, at: LookAt): boolean {
@@ -1354,7 +1219,7 @@ function approvalPendingRefusal(cardId: string, card: Record<string, unknown>): 
 /** merge_preflight with a cardId: the pending-approval refusal, or null. */
 function preflightApprovalHold(hiveRoot: string, cardId: string | undefined, repo = '', target = '', branch = ''): string | null {
   if (!cardId) return null;
-  const card = liftStaleHold(mergeLedgerTasks(hiveRoot).find((t) => (t as { id?: unknown } | null)?.id === cardId) as Record<string, unknown> | undefined, repo, target, branch);
+  const card = liftStaleHold(mergeLedgerTasks(hiveRoot)?.find((t) => (t as { id?: unknown } | null)?.id === cardId) as Record<string, unknown> | undefined, repo, target, branch);
   if (!card || !approvalHeld(card, { repo, target, head: `refs/heads/${branch.replace(/^refs\/heads\//, '')}` })) return null;
   if (repo && target && branch && limeApprovalCovers(card, repo, target, `refs/heads/${branch.replace(/^refs\/heads\//, '')}`, branch)) return null;
   return approvalPendingRefusal(cardId, card) + approvalNewCommitsNote(card, repo, target, `refs/heads/${branch.replace(/^refs\/heads\//, '')}`);
@@ -1424,13 +1289,15 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
   if (!opts.repo || !opts.branch || !opts.target) {
     return { ok: false, error: 'repo, branch, and target are required (worktree is optional).' };
   }
+  const closed = claudeMergeRefusal(opts.repo);
+  if (closed) return { ok: false, error: closed };
   // `refs/heads/x` and `x` are one target: the push, the merge links, the cleanup and the merge listener all take the bare name.
   opts = { ...opts, target: resolveTargetRef(opts.target).branch };
 
   // The merge is recorded on the card it names; without a cardId, on the card that owns the branch.
   const linked: { cardId?: string; note: string } = opts.cardId
     ? { cardId: opts.cardId, note: '' }
-    : opts.hiveRoot ? resolveMergeCard(mergeLedgerTasks(opts.hiveRoot), opts.branch) : { note: 'no cardId and no hive ledger: pass cardId to record the merge on a card' };
+    : opts.hiveRoot ? resolveMergeCard(mergeLedgerTasks(opts.hiveRoot) ?? [], opts.branch) : { note: 'no cardId and no hive ledger: pass cardId to record the merge on a card' };
   const linkCardId = linked.cardId;
 
   // 1. Check dirty paths in target repo
@@ -1447,8 +1314,8 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
   // Full ref names: a bare name that also matches a tag or remote ref fetches the wrong commit.
   const branchRef = opts.branch.startsWith('refs/') ? opts.branch : `refs/heads/${opts.branch}`;
   const { ref: targetRef, branch: targetBranch } = resolveTargetRef(opts.target);
-  // Card 784: the fetch lands in a ref of this call's own. The gate fetches into the shared FETCH_HEAD of the same repo, and a merge
-  // that read FETCH_HEAD after it picked another card's commit and reported it as its own.
+  // Card 784: the fetch lands in a ref of this call's own. FETCH_HEAD is shared by every fetch in the repo, and a
+  // merge that read it after another fetch picked another card's commit and reported it as its own.
   const incoming = `refs/camp-merge/${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   type Landed = { landed: true; mode: 'fast-forward' | 'cherry-pick'; tip: string; newHead: string; alreadyPresent: string[] };
 
@@ -1459,8 +1326,10 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
     }
 
     // 2b. A PokeCamp card needs Lime's approval before a net-higher change merges, whoever runs the merge (card 2074).
-    const hold = linkCardId && opts.hiveRoot ? netHigherMergeHold(mergeLedgerTasks(opts.hiveRoot), linkCardId, opts.repo, targetRef, opts.branch, incoming) : null;
+    const hold = linkCardId && opts.hiveRoot ? netHigherMergeHold(mergeLedgerTasks(opts.hiveRoot) ?? [], linkCardId, opts.repo, targetRef, opts.branch, incoming) : null;
     if (hold) return { ok: false, error: hold };
+    const ruleHeld = cardRuleHoldMessage(linkCardId, opts.hiveRoot ? mergeLedgerTasks(opts.hiveRoot) : [], { repo: opts.repo, targetRef, branchRef: incoming, skips: ruleSkipsByRepo(opts.hiveRoot)[path.resolve(opts.repo)], run: opts.wikilinkRun, skipped: (reason) => logMergeRuleSkip(opts.hiveRoot, { id: linkCardId, head: spawnSync('git', ['-C', opts.repo, 'rev-parse', incoming], { encoding: 'utf8' }).stdout?.trim() ?? '', reason }) });
+    if (ruleHeld) return { ok: false, error: ruleHeld };
 
     // 3. Check which paths are touched by incoming commits
     const logRes = spawnSync('git', ['-C', opts.repo, 'log', `${targetRef}..${incoming}`, '--name-only', '--format='], { encoding: 'utf8' });
@@ -1503,12 +1372,15 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
     const verify = (mode: 'fast-forward' | 'cherry-pick', alreadyPresent: string[]): MergeResult | Landed => {
       const newHead = spawnSync('git', ['-C', opts.repo, 'rev-parse', `${targetRef}^{commit}`], { encoding: 'utf8' }).stdout.trim();
       const holdsTip = spawnSync('git', ['-C', opts.repo, 'merge-base', '--is-ancestor', tip, targetRef]).status === 0;
-      // A fast-forward must leave the branch head under the target (a cherry-pick rewrites shas, so the patch ids are checked below).
+      // A fast-forward must leave the branch head under the target (a cherry-pick rewrites shas, so its content is checked below).
       if (!tip || (mode === 'fast-forward' && !holdsTip)) return fail(`Merge reported success but ${targetRef} (${newHead.slice(0, 12)}) does not contain the branch head ${tip.slice(0, 12)}`);
-      // Card 784: ok only when every commit of the branch is on the target, by patch id, and the target still grows from where it started.
+      // Card 784: ok only when every commit of the branch is on the target (its tree, else by patch id), and the target still grows from where it started.
       const unmoved = spawnSync('git', ['-C', opts.repo, 'merge-base', '--is-ancestor', start, newHead]).status === 0;
       const missing = patchesNotIn(opts.repo, newHead, tip, start);
-      if (unmoved && missing && !missing.length) return { landed: true, mode, tip, newHead, alreadyPresent };
+      // A pick whose context lines moved gets another patch id: a target holding exactly git's own merge of start and tip lacks nothing.
+      const merged = spawnSync('git', ['-C', opts.repo, 'merge-tree', '--write-tree', start, tip], { encoding: 'utf8' });
+      const whole = merged.status === 0 && merged.stdout.split('\n')[0] === spawnSync('git', ['-C', opts.repo, 'rev-parse', `${newHead}^{tree}`], { encoding: 'utf8' }).stdout.trim();
+      if (unmoved && (whole || (missing && !missing.length))) return { landed: true, mode, tip, newHead, alreadyPresent };
       const why = !unmoved
         ? `${opts.target} moved to ${newHead.slice(0, 12)}, which no longer holds its start ${start.slice(0, 12)}`
         : missing ? `${opts.target} (${newHead.slice(0, 12)}) lacks ${missing.length} commit(s) of ${opts.branch}: ${missing.map((s) => s.slice(0, 12)).join(', ')}`
@@ -1563,7 +1435,7 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
   // Card 2232: a failed push keeps the merge (nothing is forced or rewound); Camp files the ASK ME and the result says so.
   let askError: string | undefined;
   if (pushed.push === 'failed' && linkCardId && opts.hiveRoot && opts.outboxDir) {
-    const asked = askLime({ hiveRoot: opts.hiveRoot, agentId: 'harness', cardId: linkCardId, kind: 'decision', answers: [...PUSH_ASK_ANSWERS], outboxDir: opts.outboxDir, questionMd: `**Camp merged ${tip.slice(0, 8)} into ${opts.target} but the push failed; was it pushed?**\n\nThe merge came from the merge tool (card ${linkCardId}) and sits local only.\n\nPush error:\n\n${(pushed.pushError ?? '').slice(0, 300)}\n\nNothing was forced. Answer "Pushed" once pushed, or "Leave local".` });
+    const asked = askLime({ hiveRoot: opts.hiveRoot, agentId: 'harness', cardId: linkCardId, kind: 'decision', answers: [...PUSH_ASK_ANSWERS], noOpportunity: 'a failed push', outboxDir: opts.outboxDir, questionMd: `**Camp merged ${tip.slice(0, 8)} into ${opts.target} but the push failed; was it pushed?**\n\nThe merge came from the merge tool (card ${linkCardId}) and sits local only.\n\nPush error:\n\n${(pushed.pushError ?? '').slice(0, 300)}\n\nNothing was forced. Answer "Pushed" once pushed, or "Leave local".` });
     if (!asked.ok) askError = asked.error;
   } else if (pushed.push === 'failed') {
     // No card, hive root or outbox to file the ASK ME through: say so, never a silent unpushed success.
@@ -1631,6 +1503,7 @@ export function handleCampMcpCall(
           videos: Array.isArray(args.videos) ? args.videos.filter((i): i is string => typeof i === 'string') : undefined,
           onApprove: args.on_approve === null ? undefined : args.on_approve,
           tokens: args.tokens, approveAnswers: args.approve_answers,
+          opportunity: args.opportunity, noOpportunity: args.noOpportunity,
           outboxDir
         }));
       case 'create_card': {
@@ -1668,6 +1541,7 @@ export function handleCampMcpCall(
           status: str(args.status),
           questionMd: str(args.question_md),
           answers: args.answers,
+          opportunity: args.opportunity, noOpportunity: args.noOpportunity,
           dependsOn: args.dependsOn as string[] | undefined,
           waitUntil: args.waitUntil, outboxDir
         }));
@@ -1748,7 +1622,7 @@ export function handleCampMcpCall(
             hiveRoot: context.hiveRoot,
             allowOutsideFence: args.allowOutsideFence === true,
             brokerPush: true,
-            closeout: mcpMergeCloseout(context.hiveRoot, str(args.cardId) ?? resolveMergeCard(mergeLedgerTasks(context.hiveRoot), str(args.branch) ?? '').cardId),
+            closeout: mcpMergeCloseout(context.hiveRoot, str(args.cardId) ?? resolveMergeCard(mergeLedgerTasks(context.hiveRoot) ?? [], str(args.branch) ?? '').cardId),
             outboxDir
           }));
         } finally { finish(); }

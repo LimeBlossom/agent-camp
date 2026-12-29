@@ -50,7 +50,7 @@ async function gate(t, run) {
   const silent = { ...run, failed: 1, failures: run.failures.filter((f) => f.label.endsWith('silent server')) };
   await runCampMergeSuite({ repo: '/camp', base: 'a'.repeat(40), candidate: 'b'.repeat(40) }, {
     runSnapshot: async () => silent,
-    rerunFiles: async () => ({ tests: 2, failed: 0, failures: [] }),
+    rerunFiles: async () => ({ tests: 2, failed: 0, failures: [], passed: silent.failures.map((f) => f.key) }),
     onSuiteFlake: (flake) => hive.suiteFlakeSeen('task-merging', flake)
   });
   hive.appends.flushSync();

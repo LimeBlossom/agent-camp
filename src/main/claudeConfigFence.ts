@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
+import { gitDirsOf } from './gitDirs';
 import { projectEntry, type ProjectEntryResult } from './projects';
 
 const real = (p: string): string => {
@@ -10,6 +11,14 @@ const real = (p: string): string => {
 /** The claude-config repo folder (`CLAUDE_CONFIG_DIR` when set, else `~/.claude`). */
 export const claudeConfigDir = (env: NodeJS.ProcessEnv = process.env, home = homedir()): string =>
   env.CLAUDE_CONFIG_DIR || join(home, '.claude');
+
+/** The live claude-config repo's git dirs, resolved: no worker may write in them. */
+export const liveClaudeGitDirs = (home = homedir()): string[] =>
+  [...new Set([join(home, '.claude'), claudeConfigDir(process.env, home)].flatMap(gitDirsOf).map(real))];
+
+/** Whether `dir` is one of those git dirs or sits in one. */
+export const inLiveClaudeGit = (dir: string, home = homedir()): boolean =>
+  liveClaudeGitDirs(home).some((g) => real(dir) === g || real(dir).startsWith(g + sep));
 
 const claudeConfigPrefixes = (home: string, configDir: string): string[] => {
   const prefixes = new Set<string>(['~/.claude']);
@@ -38,13 +47,14 @@ export function isClaudeConfigFence(fence: unknown, home = homedir(), configDir 
   return Array.isArray(fence) && fence.length > 0 && fence.every((g) => typeof g === 'string' && claudeConfigRelativeGlob(g, home, configDir) !== null);
 }
 
-/** Resolves a card's `{ repo, base }` from projects.json, routing `~/.claude`-fenced cards to the claude-config repo. */
-export function cardRepoEntry(root: string, project: string, fence: unknown, env: NodeJS.ProcessEnv = process.env, home = homedir()): ProjectEntryResult {
+/** Resolves a card's `{ repo, base }` from projects.json. A `~/.claude`-fenced card has no repo to branch in: its worker
+ *  edits a private copy of `claudeCopy` (claudeCopy.ts). */
+export function cardRepoEntry(root: string, project: string, fence: unknown, env: NodeJS.ProcessEnv = process.env, home = homedir()): ProjectEntryResult & { claudeCopy?: string } {
   const r = projectEntry(root, project);
   if (!r.ok) return r;
   const configDir = claudeConfigDir(env, home);
   if (isClaudeConfigFence(fence, home, configDir)) {
-    return { ok: true, entry: { name: r.entry.name, repo: configDir, base: 'main' } };
+    return { ok: true, entry: { name: r.entry.name, repo: null }, claudeCopy: configDir };
   }
   return r;
 }

@@ -10,14 +10,17 @@ const steps: OpportunityStep[] = [
   { id: 's2', title: 'Finish the store page', owner: 'camp', due: '2027-01-14', cardId: 'c1' },
   { id: 's3', title: 'Write the budget and get two quotes from suppliers who can deliver before the end of the quarter', owner: 'human', due: '2027-01-12' },
   { id: 's4', title: 'Gather the registration papers', owner: 'human', due: '2027-01-05', doneAt: 'x' },
-  { id: 's5', title: 'Draft the talk outline', owner: 'camp', due: '2027-02-20', cardId: 'c2' }
+  { id: 's5', title: 'Draft the talk outline', owner: 'camp', due: '2027-02-20', cardId: 'c2' },
+  { id: 's6', title: 'Pick the team', owner: 'human', due: '2027-01-20' }
 ];
 const state = { steps, notified: [], opportunities: [
   opp('a', 'Winter showcase', '2027-01-20', ['s1', 's2'], { url: 'https://example.com', kind: 'festival', project: 'Demo', notes: 'May close early. Needs a press kit link.' }),
   opp('b', 'Regional small-business equipment grant, second application round of the year', '2027-01-31', ['s4', 's3'], { kind: 'grant' }),
   opp('c', 'Conference talk', '2027-03-15', ['s5']),
+  { ...opp('f', 'Snow sculpture festival', '', ['s6'], { url: 'https://example.com/snow', kind: 'festival', notes: 'The organizer publishes no closing date.' }), closes: undefined, decideBy: '2027-01-25' },
   opp('d', 'Domain renewal', '2027-01-02', []),
-  opp('e', 'Autumn fair', '2026-10-01', [], { outcome: { kind: 'submitted', proof: 'Confirmation 4411', at: '', by: 'human' } })
+  opp('e', 'Autumn fair', '2026-10-01', [], { outcome: { kind: 'submitted', proof: 'Confirmation 4411', at: '', by: 'human' } }),
+  opp('g', 'Spring open call', '2026-09-15', [], { outcome: { kind: 'submitted', at: '', by: 'human' } })
 ] };
 const cards = [{ id: 'c1', status: 'todo', assignee: 'w' }, { id: 'c2', status: 'doing', assignee: 'w' }];
 const stub: Record<string, unknown> = { hiveOpportunities: async () => ({ ok: true, views: opportunityViews(state, cards, TODAY) }) };

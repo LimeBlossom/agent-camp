@@ -4,11 +4,10 @@
  * so the harness can act on a verdict with no Boss turn.
  */
 
+import { campToolCall, type CampToolEngine } from './campToolCall';
 import { OWED_QUESTION_SHAPE, type OwedQuestion, parseOwedQuestion } from './owedQuestion';
 import { CARD_HARMS, harmFieldsOf, harmShapeError, type CardHarmFields } from './campCardBar';
 import { coverageStepsOf, tokensError } from './closeFields';
-
-export const REVIEWER_ROLE = 'Code Reviewer';
 
 /** A reviewer's role may name the projects it reviews first: "Code Reviewer (PokeCamp)" or "Code Reviewer (WWR, Vault)". */
 const REVIEWER_ROLE_PATTERN = /^Code Reviewer(?:\s*\(([^)]*)\))?$/;
@@ -37,6 +36,8 @@ export interface ReviewReport {
   verdict: ReviewVerdict;
   fixes: ReviewFix[];
   escalate: false | { reason: string };
+  /** On a send_back: no commit is asked for, so the next done may name the same head. */
+  noCodeChange?: boolean;
   coverage: Array<{ step: number; evidence: string }>;
   tokens?: unknown;
   leftovers: ReviewLeftover[];
@@ -92,10 +93,10 @@ export function pickReviewer(
 export const REPORT_VERDICT_FORMS = ['"false"', '"fixed"', '{"verdict": "real", "missed": true}', '{"verdict": "real", "card": "<follow-up card id>", "outOfScope": "<why it is outside this card>"}'] as const;
 
 /** How the reviewer reports on a review card: the shape parseReviewReport reads, as one line for the card text. */
-export function reviewReportShape(reviewCardId: string, cardId: string, steps: readonly { title: string }[]): string {
+export function reviewReportShape(reviewCardId: string, cardId: string, steps: readonly { title: string }[], engine: CampToolEngine): string {
   const numbered = steps.map((s, i) => `${i + 1} "${s.title}"`).join(', ');
-  return `Report: call finish_card with cardId ${reviewCardId}, brief, summary and the typed report in the finish_card "review" field (a JSON object) {"card": "${cardId}", "head": "<full sha you reviewed>", "verdict": "accept" | "send_back", `
-    + '"fixes": [{"where", "scenario", "expected"}] (at least one on a send_back), "escalate": false | {"reason"}, '
+  return `Report: call ${campToolCall('finish_card', engine)} with cardId ${reviewCardId}, brief, summary and the typed report in its "review" field (a JSON object) {"card": "${cardId}", "head": "<full sha you reviewed>", "verdict": "accept" | "send_back", `
+    + '"fixes": [{"where", "scenario", "expected"}] (at least one on a send_back), "escalate": false | {"reason"}, optional "noCodeChange": true (a send_back whose fixes need no commit), '
     + `"coverage": [{"step": <number>, "evidence"}] (an accept needs one entry for each of ${cardId}'s steps: ${numbered}), `
     + '"tokens": {"net": "lower" | "same" | "higher", "adds", "removes", "payer", "reason"} (all five non-empty; write "none" where nothing applies), '
     + '"leftovers": [{"title", "scenario", "harm"?, "harmEvidence"?}] (only an out-of-scope defect in behaviour that ships, with the input or state and the wrong result it gives today; a missing test for working behaviour, a comment, docblock, import or naming point, a tidy, a "could/consider" idea or a race with no reproducing scenario is neither a leftover nor a send-back reason; on a PokeCamp card a leftover gets its own card only with "harm": ' + CARD_HARMS.map((h) => `"${h}"`).join(' | ') + ' and "harmEvidence", where it was seen, else it stays a note; [] if none), "reviewVerdicts": {"<sha>#<n>": ' + REPORT_VERDICT_FORMS.join(' | ') + '} (every merge-review finding listed; a bare "real" is refused), '
@@ -129,6 +130,8 @@ export function reviewReportError(r: unknown, opts: ReviewStepsOpts): string | u
     if (!isObj(f) || !text(f.where) || !text(f.scenario) || !text(f.expected)) return 'each review fix needs where, scenario and expected';
   }
   if (r.escalate !== false && !(isObj(r.escalate) && text(r.escalate.reason))) return 'review.escalate must be false or {"reason": "..."}';
+  if (r.noCodeChange !== undefined && typeof r.noCodeChange !== 'boolean') return 'review.noCodeChange must be true or false';
+  if (r.noCodeChange === true && r.verdict !== 'send_back') return 'review.noCodeChange is only for a send_back';
   if (r.leftovers !== undefined) {
     if (!Array.isArray(r.leftovers)) return 'review.leftovers must be a list of {title, scenario}';
     for (const l of r.leftovers) {

@@ -24,6 +24,7 @@ export const BOSS_MAIL_KIND_LANE = {
   'merge-review-findings': 'decider',
   'held-after-sendbacks': 'decider',
   'send-back-cap': 'decider',
+  'done-held': 'decider',
   'check-held': 'decider',
   'send-back-refused': 'decider',
   'gate-decline-cap': 'decider',
@@ -31,6 +32,8 @@ export const BOSS_MAIL_KIND_LANE = {
   'reviewer-decision': 'decider',
   'verdicts-recorded': 'decider',
   'lime-approval': 'decider',
+  'approval-hold': 'decider',
+  'held-work': 'decider',
   'friction-digest': 'decider',
   'card-proposal': 'decider',
   'owed-question': 'decider',
@@ -124,7 +127,7 @@ export const DISPATCHER_TOOL_REFUSAL = (tool: string): string =>
 /** Card fields only the Decider sets: closes, verdicts, approvals and merge calls. */
 export const DECIDER_ONLY_CARD_FIELDS: readonly string[] = [
   'supersededBy', 'approveAction', 'approvalRequired', 'reviewPassed', 'reviewVerdicts', 'merge',
-  'writingLoadAccept', 'netAllow', 'dirtyWorktreeResolution', 'triageResolved', 'videoEvidence', 'noVideoReason', 'humanQAAppend', 'owedQuestionSettled',
+  'writingLoadAccept', 'playerTextAnswer', 'netAllow', 'dirtyWorktreeResolution', 'triageResolved', 'videoEvidence', 'noVideoReason', 'humanQAAppend', 'owedQuestionSettled',
   'withdrawAsk'
 ];
 

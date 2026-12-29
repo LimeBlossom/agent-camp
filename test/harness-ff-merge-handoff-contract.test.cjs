@@ -206,8 +206,12 @@ test('through outbox: a required or open Lime approval holds a green handoff', a
     assert.ok(hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending'));
     assert.equal(hive.inbox('w1').length, 0);
     const boss = hive.inbox('god');
-    assert.equal(boss.length, 1, 'the existing done message carries the reason');
+    assert.equal(boss.length, 1, 'one mail holds both the done and the reason it is held');
     assert.match(boss[0].body, /ask_lime.*on_approve/);
+    assert.ok(boss[0].body.includes(GREEN), 'the done body rides in it');
+    assert.match(`${boss[0].subject}\n${boss[0].body}`, /wwr-task-1 done/, 'the done subject rides in it');
+    assert.ok(boss[0].from === 'w1' || /Done from w1:/.test(boss[0].body), 'the done sender rides in it');
+    assert.match(boss[0].body, /approval/i);
   }
 });
 

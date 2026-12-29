@@ -41,6 +41,7 @@ function beatWith(mode, nudgeResult) {
     enabled: () => true,
     registry: () => ({ godId: 'god', agents: { w: { provider: 'claude' } } }),
     inbox: () => [{ id: 'm1' }],
+    wakingInbox: () => [{ id: 'm1' }],
     claimNudgeIds: (a, ids, closing) => ledger.claim(a, ids, closing),
     releaseNudgeIds: (a, ids, closing) => { releases.push([a, ids, closing]); ledger.release(a, ids, closing); }
   };

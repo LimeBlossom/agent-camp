@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { removeTreeSync } from './removeTree';
 import { campTempDir } from './campTempDir';
+import { cardBaseAsync } from './cardRange';
 import { cleanGitEnv, suiteNode } from './suiteNode';
 import { removeWorktreeGuarded } from './worktreeGuard';
 
@@ -62,8 +63,9 @@ export function baseCheckNotice(cardId: string): string {
   return `Your testsReady on ${cardId} is accepted. The harness is running the new tests against the merge base; when that settles, a fresh session starts you on the implementation (or the harness mails you why none is needed). End your turn now and do not start implementing in this session.`;
 }
 
-/** Card 2217: a test-fix check also runs the base's own versions of the tests the branch changed or deleted. */
-export interface RedOnBaseOptions { testFix?: boolean }
+/** Card 2217: a test-fix check also runs the base's own versions of the tests the branch changed or deleted.
+ *  deriveTestFix (card task-20261228191334-819): do the same, unasked, for a tests-only diff that changes or deletes an existing test. */
+export interface RedOnBaseOptions { testFix?: boolean; deriveTestFix?: boolean }
 
 /** The kind a testsReady declares when the red was a broken test and the product code is correct. */
 export const TEST_FIX_KIND = 'test-fix';
@@ -110,10 +112,13 @@ async function runTests(cwd: string, files: string[]): Promise<'pass' | 'fail' |
 /** The merge base of `head` over BASES (or knownBase) and the test files the branch added or changed since it; null when unreadable or none. */
 export async function changedTests(worktree: string, head: string, knownBase?: string, allowNone = false): Promise<{ base: string; files: string[] } | null> {
   // knownBase: the target tip before a merge (card 2195), when the merge base is no longer derivable from the target.
-  let base: string | undefined = knownBase;
+  let base: string | null | undefined = knownBase;
   for (const ref of knownBase ? [] : BASES) {
-    const r = await git(worktree, ['merge-base', ref, head]);
-    if (r.ok && r.stdout.trim()) { base = r.stdout.trim(); break; }
+    base = await cardBaseAsync(worktree, ref, head, async (cwd, args) => {
+      const r = await git(cwd, args);
+      return { status: r.ok ? 0 : 1, stdout: r.stdout };
+    });
+    if (base) break;
   }
   if (!base) return null;
   const diff = await git(worktree, ['diff', '--name-only', '--no-renames', '--diff-filter=AM', base, head]);
@@ -162,7 +167,7 @@ async function runDetached(worktree: string, at: string, files: string[], kind: 
  * resolvable base, no test files changed, git failure): an unreadable setup never blocks a worker.
  */
 export async function redOnBase(worktree: string, head: string, knownBase?: string, cardId?: string, runAt?: string, opts: RedOnBaseOptions = {}): Promise<RedOnBaseResult | null> {
-  const changedSet = await changedTests(worktree, head, knownBase, opts.testFix === true);
+  const changedSet = await changedTests(worktree, head, knownBase, opts.testFix === true || opts.deriveTestFix === true);
   if (!changedSet) return null;
   const { base, files } = changedSet;
   // Every changed path, deletions included: one src path anywhere makes the diff a src change.
@@ -170,16 +175,20 @@ export async function redOnBase(worktree: string, head: string, knownBase?: stri
   if (!changed.ok) return null;
   const testsOnly = changed.stdout.split('\n').map((l) => l.trim()).filter(Boolean).every((f) => f.startsWith(TESTS_DIR));
   let oldFiles: string[] | undefined;
-  if (opts.testFix) {
+  if (opts.testFix || (opts.deriveTestFix && testsOnly)) {
     // Card 2217: the base's test files the branch changed or deleted, run as they are on the base.
     const before = await git(worktree, ['diff', '--name-only', '--no-renames', '--diff-filter=MD', base, head]);
     if (!before.ok) return null;
     oldFiles = before.stdout.split('\n').map((l) => l.trim()).filter((f) => TEST_FILE.test(f));
     if (!files.length && !oldFiles.length) return null;
   }
+  // Nothing was asked for: with no new or changed test to run, only a delete-only tests diff goes on.
+  if (!opts.testFix && !files.length && !oldFiles?.length) return null;
   // runAt: the test files are the ones knownBase..head changed, but they run against this tip (a Small close runs a card's own tests against the pre-merge tip).
   const run = await runDetached(worktree, runAt ?? base, files, 'red-on-base', head, oldFiles);
   if (!run) return null;
+  // A derived check of a delete-only diff whose old test passes confirms nothing and ran nothing else: unrunnable, as before.
+  if (!opts.testFix && !files.length && !run.oldRed) return null;
   const landed = !run.red && cardId ? await landedOnBase(worktree, cardId) : [];
   const old = oldFiles ? { oldRed: run.oldRed === true, oldFiles } : {};
   const greenAtHead = run.red && !testsOnly && !opts.testFix && !runAt ? await greenAtHeadOf(worktree, base, head, files) : null;
@@ -213,7 +222,7 @@ export async function redAtHead(worktree: string, head: string, knownBase?: stri
   return run && { red: run.red, files: changedSet.files, output: run.output };
 }
 
-/** Card 2217: the base check for one testsReady; a test-fix testsReady also runs the old tests on the base. `run` is the caller's redOnBase binding, so a stubbed module export still reaches it. */
+/** Card 2217: the base check for one testsReady; a test-fix testsReady, or one with no kind on a tests-only diff, also runs the old tests on the base. `run` is the caller's redOnBase binding, so a stubbed module export still reaches it. */
 export function redOnBaseFor(ready: { worktree: string; head: string; kind?: unknown }, cardId?: string, run: typeof redOnBase = redOnBase): Promise<RedOnBaseResult | null> {
-  return run(ready.worktree, ready.head, undefined, cardId, undefined, { testFix: ready.kind === TEST_FIX_KIND });
+  return run(ready.worktree, ready.head, undefined, cardId, undefined, { testFix: ready.kind === TEST_FIX_KIND, deriveTestFix: ready.kind === undefined });
 }

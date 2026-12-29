@@ -61,8 +61,8 @@ test('ff-merge still lists the commits when a concurrent fetch rewrites FETCH_HE
   const gitCmd = (cwd, args) => {
     const res = realGit(cwd, args);
     // Another fetch in the shared repo opens FETCH_HEAD for writing: it is empty until that fetch writes its lines.
-    // Emptied right after the first FETCH_HEAD read (the pin): nothing after that may depend on re-reading it.
-    if (args.some((a) => /FETCH_HEAD/.test(a))) fs.writeFileSync(path.join(cwd, '.git', 'FETCH_HEAD'), '');
+    // Emptied right after our own fetch: nothing after that may depend on reading it.
+    if (args[0] === 'fetch') fs.writeFileSync(path.join(cwd, '.git', 'FETCH_HEAD'), '');
     return res;
   };
   const out = evaluateAndExecuteFfMerge({ repo, kind: 'GT', branch: BRANCH, text: GREEN, worktree: repo, gitCmd });

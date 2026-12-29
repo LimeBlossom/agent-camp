@@ -8,7 +8,7 @@
 import { coverageError, tokensError, type CoverageEntry, type TokensField } from '../shared/closeFields';
 import type { CardStep } from '../shared/cardSteps';
 import type { GateResolution } from './gateResolution';
-import { attemptApprovedMerge, git, patchIds, validateApproveAction, type ApproveAction, type SettledAttempt } from './approvedMerge';
+import { attemptApprovedMerge, cardPatchIds, validateApproveAction, type ApproveAction, type MergeLanding, type SettledAttempt } from './approvedMerge';
 import { extractVerbatimTestLine } from './harnessFfMerge';
 
 export interface ReviewPassed {
@@ -46,24 +46,25 @@ export function validateReviewPassed(v: unknown, steps: readonly CardStep[]): st
 }
 
 export type ReviewPassedAttempt =
-  | { kind: 'merged'; head: string; before?: string; mode: 'fast-forward' | 'cherry-pick' | 'already-merged'; tip?: string }
+  | { kind: 'merged'; head: string; before?: string; mode: 'fast-forward' | 'cherry-pick' | 'merge' | 'already-merged'; tip?: string }
   | { kind: 'fallback'; reason: string }
   /** The commits were cherry-picked and their tests run off the main thread; `done` settles with the outcome. */
   | { kind: 'tests-pending'; done: Promise<ReviewPassedAttempt> };
 
-/** One attempt for a worker's done on a card with a passed review. Never pushes. */
-export function attemptReviewPassedMerge(rp: ReviewPassed, doneText: string, steps: readonly CardStep[], resolutions: readonly GateResolution[] = []): ReviewPassedAttempt {
+/** One attempt for a worker's done on a card with a passed review. Never pushes. `held` says whether the Boss holds the card:
+ *  asked before anything runs, and again before a run lands. */
+export function attemptReviewPassedMerge(rp: ReviewPassed, doneText: string, steps: readonly CardStep[], resolutions: readonly GateResolution[] = [], held?: () => boolean, landing?: MergeLanding): ReviewPassedAttempt {
   const fallback = (reason: string): ReviewPassedAttempt => ({ kind: 'fallback', reason });
+  if (held?.()) return fallback('the Boss held the card before the done');
   const tests = extractVerbatimTestLine(doneText);
   if (!tests.ok) return fallback(tests.reason ?? 'the done has no verbatim green test summary');
   if (!/^#\s*fail\s+0\s*$/m.test(doneText)) return fallback('the done has no verbatim "# fail 0" line from the full suite');
   const invalid = validateReviewPassed(rp, steps);
   if (invalid) return fallback(invalid);
-  const base = git(rp.worktree, ['merge-base', rp.target, rp.head]).stdout.trim();
-  const reviewed = base ? patchIds(rp.worktree, `${base}..${rp.head}`) : null;
+  const reviewed = cardPatchIds(rp.worktree, rp.target, rp.head);
   if (!reviewed || !reviewed.length) return fallback(`could not read the reviewed commits at ${rp.head.slice(0, 8)}`);
   const action: ApproveAction = { type: 'merge', repo: rp.repo, worktree: rp.worktree, branch: rp.branch, target: rp.target, head: rp.head };
-  const attempt = attemptApprovedMerge(action, reviewed, undefined, resolutions);
+  const attempt = attemptApprovedMerge(action, reviewed, undefined, resolutions, held, landing);
   if (attempt.kind === 'review-wait' || attempt.kind === 'review-blocked' || attempt.kind === 'review-unrunnable' || attempt.kind === 'writing-hold') return fallback('the merge review holds this head'); // no lookup is passed here, so unreachable
   if (attempt.kind === 'tests-pending') return { kind: 'tests-pending', done: attempt.done.then((a) => settleReviewPassed(a, rp)) };
   return settleReviewPassed(attempt, rp);

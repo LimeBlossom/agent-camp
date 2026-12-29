@@ -148,6 +148,19 @@ test('T20: with the reviewer seat archived the done waits in a typed review wait
   assert.equal(f.tip(), f.base);
 });
 
+test('a needs_boss hold whose reason reads like an approval stays the Boss\'s through the sweep', async (t) => {
+  const f = await floor(t);
+  f.done();
+  await f.waitReview();
+  f.report(f.accept({ needs_boss: { reason: "the scope change needs Lime's approval" } }));
+  await f.settled(() => f.bossMail().length > 0, 'the needs_boss mail');
+  await quiet(f);
+  const held = f.card().bossTriage;
+  assert.equal(held.waitingOn, 'boss');
+  assert.deepEqual(f.hive.sweepBossHolds(), []);
+  assert.deepEqual(f.card().bossTriage, held);
+});
+
 // ---- stale and superseded reports ------------------------------------------
 
 test('T13: an invalid report (send_back with no fixes) is refused to the reviewer and changes nothing', async (t) => {

@@ -58,7 +58,7 @@ import { liveModelOf } from './mainLimits';
 import { agentSdkScheduler, agentSdkWorker, creditsCardRunner, creditsLedger, sdkSpawnRefusalLogged } from './mainBrokers';
 import { runAgentSdkBeat } from './mainServices';
 import { bossCodexDraftPtys } from './mainNudges';
-import { agentLabel, withAgentSessionName } from './agentSessionName';
+import { agentLabel, withAgentSessionName, withBossRemoteControl } from './agentSessionName';
 
 // ─── IPC: pty lifecycle ─────────────────────────────────────────────────────
 /** Codex stores its rollout transcripts under a PER-AGENT CODEX_HOME
@@ -1125,7 +1125,8 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
       const label = agentLabel(opts.hive);
       if (label) args.push('--remote-control-session-name-prefix', label);
     }
-    args.splice(0, args.length, ...withAgentSessionName(args, opts.hive));
+    // The Boss gets Remote Control from its launch flag, not a typed /remote-control.
+    args.splice(0, args.length, ...withAgentSessionName(withBossRemoteControl(args, opts.hive), opts.hive));
     // Coarse runaway cap.
     if (typeof cfg.maxTurns === 'number' && cfg.maxTurns > 0 && !args.includes('--max-turns')) {
       args.push('--max-turns', String(cfg.maxTurns));

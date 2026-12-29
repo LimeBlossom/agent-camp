@@ -1,6 +1,7 @@
 /** How the renderer shows an Agent SDK worker: it has no PTY, so it is drawn from a small snapshot main
  *  publishes (`agent-sdk:state`): the enrolled ids, the wakes currently running with their progress, and the
  *  last wake's outcome for each idle worker. */
+import { redactSecrets } from './redactSecrets';
 
 /** The running wake's latest step: a tool call (its label) or the model's reply text. */
 export interface SdkWakeStep { label: string; at: number }
@@ -33,33 +34,6 @@ export interface SdkStateSource {
 
 const TOOL_LABEL_MAX = 120;
 const ELLIPSIS = '...';
-const REDACTED = '[redacted]';
-
-const VALUE = `(?:"[^"]*"|'[^']*'|[^\\s"'&]+)`;
-const CREDENTIAL_WORD = '(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)';
-
-/** Credential-shaped text in a tool's detail (a Bash command can carry one), replaced before the label reaches the phone.
- *  Covers: Authorization / Bearer values (quoted or not), --token-style flags and name=value / name: value pairs whose
- *  name contains token, password, secret, api key, access key or credential (env assignments, header lines, query strings),
- *  user:password@ in a URL, AWS AKIA/ASIA key ids, JWTs, and sk- / gh*_ / xox*- prefixed keys. Any other secret shape is not caught. */
-const SECRET_PATTERNS: RegExp[] = [
-  new RegExp(`(\\bAuthorization:\\s*["']?(?:Bearer\\s+|Basic\\s+|Token\\s+)?)${VALUE}`, 'gi'),
-  /(\bBearer\s+)[^\s"']+/gi,
-  // A flag is credential-shaped when its LAST name segment is the credential word (--token, --api-key, --client-secret):
-  // --max-tokens, --token-limit and --no-credential-check carry no credential, so their values pass through.
-  new RegExp(`(--?(?:[A-Za-z0-9]+[-_])*${CREDENTIAL_WORD}(?:=|\\s+))${VALUE}`, 'gi'),
-  new RegExp(`(\\b[\\w-]*${CREDENTIAL_WORD}[\\w-]*\\s*[=:]\\s*)${VALUE}`, 'gi'),
-  /(\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)[^\s@/]+(?=@)/gi,
-  /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
-  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
-  /\b(?:sk|gh[pousr]|xox[baprs])[-_][A-Za-z0-9_-]{8,}/g,
-];
-
-/** The detail with its credential-shaped values replaced by a marker. */
-export function redactSecrets(text: string): string {
-  return SECRET_PATTERNS.reduce((out, re) => out.replace(re, (match: string, lead?: unknown) => (typeof lead === 'string' ? `${lead}${REDACTED}` : REDACTED)), text);
-}
-
 /** One step's label: the tool name and what it was asked to do (the runner sends the detail), clipped to one line. */
 export function toolLabel(name: string, detail?: string): string {
   const line = redactSecrets(detail ?? '').replace(/\s+/g, ' ').trim();

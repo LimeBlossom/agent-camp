@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { runGtSnapshot, gtLanesFor } = loadTs('src/main/gtMergeSuite.ts');
+const { runGtSnapshot, gtLanesFor, gtGateRoot } = loadTs('src/main/gtMergeSuite.ts');
 const { gitignoredAssetMounts } = loadTs('src/main/unityAssetMounts.ts');
 
 const GREEN_TRX = '<TestRun><Results><UnitTestResult testName="Core.Tests.Ok" outcome="Passed" /></Results><ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" failed="0" /></ResultSummary></TestRun>';
@@ -111,6 +111,30 @@ test('a gate copy takes the quiet snapshot when Unity has the repo open, and hol
   assert.equal(fs.readFileSync(path.join(libraryOf(f), 'from-snapshot'), 'utf8'), 'quiet\n');
   assert.equal(fs.existsSync(path.join(libraryOf(f), 'from-repo')), false, 'the live Library was not read');
   assert.equal(held, 0, 'released after the copy');
+});
+
+// The carry check builds Core in the gate tree. It reads no Library, so it must not copy the live one.
+test('a Core build copies no Library, and the next full run still gets one', async (t) => {
+  const f = snapshotFloor(t);
+  const tree = path.join(gtGateRoot(f.deps.scratchRoot, f.repo), 'tree');
+  await runGtSnapshot(f.repo, f.first, f.deps, undefined, 'core-build');
+  assert.equal(fs.existsSync(path.join(tree, 'Library')), false);
+  await runGtSnapshot(f.repo, f.second, f.deps);
+  assert.equal(f.runs[0].seeded, true);
+});
+
+test('a Library copy that stops part way is never used by a later run', async (t) => {
+  const f = snapshotFloor(t);
+  const stuck = path.join(path.dirname(f.repo), 'stuck');
+  fs.mkdirSync(stuck);
+  fs.writeFileSync(path.join(stuck, 'from-stopped-copy'), 'part\n');
+  fs.writeFileSync(path.join(stuck, 'unreadable'), 'x\n', { mode: 0 });
+  const holdQuietLibrary = () => ({ library: stuck, release: () => {} });
+  await assert.rejects(runGtSnapshot(f.repo, f.first, { ...f.deps, holdQuietLibrary }));
+  await runGtSnapshot(f.repo, f.first, f.deps);
+  const project = f.runs[0].project;
+  assert.equal(f.runs[0].seeded, true, 'copied again, whole');
+  assert.equal(fs.existsSync(path.join(project, 'Library', 'from-stopped-copy')), false);
 });
 
 test('snapshots of one repo run one at a time in the shared worktree', async (t) => {

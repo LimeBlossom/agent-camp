@@ -5,7 +5,7 @@ import { WORK_KIND_GUIDE } from '../shared/workKind';
 import { CARD_NEEDS, CARD_NEEDS_DESCRIPTION } from '../shared/cardNeeds';
 import type { BossPatchField } from './taskPatchShared';
 import { HARM_EVIDENCE_SCHEMA, HARM_SCHEMA } from '../shared/campCardBar';
-import { ANSWERS_SCHEMA, STEPS_SCHEMA, LANE_SCHEMA, TESTS_SCHEMA, BLIND_SCHEMA, APPROVAL_REQUIRED_SCHEMA, CARD_RELATION_FIELDS, VALID_PROJECTS, CREATE_STATUSES, type McpToolDefinition } from './campToolSchemas';
+import { ANSWERS_SCHEMA, OPPORTUNITY_FIELDS, STEPS_SCHEMA, LANE_SCHEMA, TESTS_SCHEMA, BLIND_SCHEMA, APPROVAL_REQUIRED_SCHEMA, CARD_RELATION_FIELDS, VALID_PROJECTS, CREATE_STATUSES, type McpToolDefinition } from './campToolSchemas';
 
 const BLOCKS_MERGES_SCHEMA = { type: ['string', 'null'], description: "Project whose merges this card blocks: under that project's focus the pool claims it first. null clears." };
 
@@ -45,7 +45,8 @@ export const CREATE_CARD_TOOL: McpToolDefinition = {
       fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
       status: { type: 'string', enum: [...CREATE_STATUSES], description: 'todo (default; wakes the assignee unless waiting on dependsOn/humanQA/backlog), doing, or done' },
       question_md: { type: 'string', description: 'A decision for Lime, asked on the new card (same rules as ask_lime question_md); the card is born blocked until he answers' },
-      answers: ANSWERS_SCHEMA
+      answers: ANSWERS_SCHEMA,
+      ...OPPORTUNITY_FIELDS
     },
     required: ['title', 'project'],
     anyOf: [
@@ -79,10 +80,11 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       needs: { type: ['array', 'null'], items: { type: 'string', enum: [...CARD_NEEDS] }, description: CARD_NEEDS_DESCRIPTION },
       dirtyWorktreeResolution: { type: ['string', 'null'], enum: ['keep', 'discard', null] },
       designRows: { type: 'array', items: { type: 'string' }, description: 'Narrow a passed design: the test names of the rows to keep' },
-      withdrawAsk: { type: 'object', description: 'Boss: take back your ask or Camp\'s push ask', properties: { reason: { type: 'string' } }, required: ['reason'] },
+      withdrawAsk: { type: 'object', description: 'Boss: take back your ask or a Camp ask', properties: { reason: { type: 'string' } }, required: ['reason'] },
       triageResolved: { type: 'boolean', enum: [true], description: 'Boss: the ruling is made; drop this card from the waiting-on-you list without a note' },
       blocksMergesOf: BLOCKS_MERGES_SCHEMA,
       writingLoadAccept: { type: 'boolean', enum: [true], description: 'Accept the commits held as "game-writing load could not be verified"; the merge resumes' },
+      playerTextAnswer: { type: 'string', enum: ['keep', 'cut'], description: 'Rule on wording held as not asked for' },
       steps: STEPS_SCHEMA,
       tests: TESTS_SCHEMA,
       lane: LANE_SCHEMA,
@@ -102,17 +104,17 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       videoEvidence: { type: 'string', description: 'Absolute game video path' },
       noVideoReason: { type: 'string', description: 'Why no video applies' },
       coverage: { type: 'array', description: 'Closing a tests-first card whose handoff left uncovered steps: one entry per numbered step, {step, evidence} (shipped commit and its test); a step inside the card\'s scope that is not done goes back to its worker (send the card back), and only a step outside it is {step, card, outOfScope} (the follow-up card naming this one, and why the step lies outside it)', items: { type: 'object', properties: { step: { type: 'number' }, evidence: { type: 'string' }, card: { type: 'string' }, outOfScope: { type: 'string' } }, required: ['step'] } },
-      reviewVerdicts: { type: 'object', description: 'Closing a card whose merged commits have merge-review findings: {"<sha>#<n>": "false"|"fixed"} for every finding. A real finding inside the card\'s scope goes back to its worker on this card (send it back) and is judged "fixed" once fixed; only one outside its scope is {"verdict":"real","card":"<follow-up card id>","outOfScope":"<why it is outside this card>"}. The close is refused naming findings with no verdict; the harness records the verdicts' },
+      reviewVerdicts: { type: 'object', description: 'Merge-review verdicts: {"<sha>#<n>": "false"|"fixed"|{"verdict":"real","card":"<follow-up id>","outOfScope":"<why>"}}. With a reviewer on the floor, the Boss may send only the outOfScope form; it frees a held merge ask. A real finding in the card\'s scope goes back to its worker on this card, then is "fixed". A close with an unjudged finding is refused' },
       mergesAppend: { type: 'object', description: 'Link a merge to the card: {sha, repo, target}. The harness and the merge tool (with cardId) do it; use it only for a merge done by hand', properties: { sha: { type: 'string' }, repo: { type: 'string' }, target: { type: 'string' } }, required: ['sha', 'repo', 'target'] },
       merge: { type: 'boolean', description: 'false closes a dropped card unmerged' },
-      humanQAAppend: { type: 'object' },
+      humanQAAppend: { type: 'object', description: '{q, answers, opportunity? or noOpportunity? (as in create_card)}' },
       dependsOn: { type: 'array', items: { type: 'string' } },
       waitUntil: { type: ['string', 'null'], description: 'Park until this ISO time with a zone, e.g. 2026-12-09T08:25:00-06:00. null lifts it (needs notesAppend).' },
       backloggedAt: { type: ['string', 'null'], description: 'ISO time to shelve (only when Lime said backlog on this card; requires backlogQuote), or null to un-backlog' },
       backlogQuote: { type: 'string', description: 'Exact quote of Lime\'s answer on this card saying backlog; Camp refuses a shelve whose quote is not in the card\'s answers' },
       waitingOn: { type: 'null', description: 'Lift a park; needs notesAppend.' },
       fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
-      resultsAppend: { type: 'object', description: 'Add a Results tab entry: {text, label: "answer"|"check", images?, videos?}', properties: { text: { type: 'string' }, label: { type: 'string', enum: ['answer', 'check'] }, images: { type: 'array', items: { type: 'string' } }, videos: { type: 'array', items: { type: 'string' } } }, required: ['text', 'label'] },
+      resultsAppend: { type: 'object', description: 'Add a Results tab entry: {text, label: "answer"|"check", images?, videos?, opportunity? or noOpportunity? (as in create_card)}', properties: { text: { type: 'string' }, opportunity: { type: 'string' }, noOpportunity: { type: 'string' }, label: { type: 'string', enum: ['answer', 'check'] }, images: { type: 'array', items: { type: 'string' } }, videos: { type: 'array', items: { type: 'string' } } }, required: ['text', 'label'] },
       difficultyReason: { type: 'string' },
       deadline: { type: ['string', 'null'], description: 'ISO date the answer to this ask gates (a festival submission, a run); feeds the ASK ME priority; null clears it' },
       engine: { type: ['string', 'null'], description: 'Model override ("provider/model", or null to clear) from Lime\'s words; requires engineQuote' },
@@ -124,7 +126,7 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       testsReady: { type: 'object', description: 'Tests-first checkpoint {branch, worktree, head, uncovered}' },
       stepDone: { type: 'object', description: 'Finish a step {step, summary}' },
       escalate: { type: 'object', description: 'Escalate model tier {reason}' },
-      rework: { type: 'object', description: 'Send the card back to its worker: fixes (the fix list, kept on the card); escalate false for small errors or {reason} when the model failed (moves it up a tier). The card goes to todo and a fresh session starts', properties: { fixes: { type: 'string' }, escalate: { oneOf: [{ type: 'boolean', enum: [false] }, { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] }] } }, required: ['fixes', 'escalate'] }
+      rework: { type: 'object', description: 'Send the card back to its worker: fixes (the fix list, kept on the card); escalate false for small errors or {reason} when the model failed (moves it up a tier). The card goes to todo and a fresh session starts', properties: { fixes: { type: 'string' }, escalate: { oneOf: [{ type: 'boolean', enum: [false] }, { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] }] }, noCodeChange: { type: 'boolean', description: 'true when the fixes need no commit: the next done may stay at the same head and goes to review' } }, required: ['fixes', 'escalate'] }
     } satisfies Record<BossPatchField, object> & Record<string, object>,
     required: ['id']
   }

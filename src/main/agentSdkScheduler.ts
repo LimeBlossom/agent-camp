@@ -156,6 +156,8 @@ export interface AgentSdkSchedulerDeps {
   held?: (agentId: string) => boolean;
   /** True while the agent's done for the card waits in its outbox: finished work, no reason to wake. */
   doneHeld?: (agentId: string, cardId: string) => boolean;
+  /** True while the card's project is switched off. */
+  heldOff?: (cardId: string) => boolean;
   /** The settled spend per worker, persisted by the app; in memory when none is given. */
   costs?: SdkCostTotals;
   /** The agent's worktree, or undefined when it has none usable. */
@@ -513,7 +515,7 @@ export class AgentSdkScheduler {
       }
       const isBoss = boss !== undefined && agentId === boss.id;
       const inbox = d.inbox(agentId);
-      const why = dormantWakeReason(agentId, tasks, inbox, (id) => d.doneHeld?.(agentId, id) === true);
+      const why = dormantWakeReason(agentId, tasks, inbox, (id) => d.heldOff?.(id) === true || d.doneHeld?.(agentId, id) === true);
       const taskIds = new Set(why?.taskIds);
       const messageIds = new Set(why?.messageIds);
       const runnable = tasks.filter((t) => taskIds.has(String(t.id ?? '?')));

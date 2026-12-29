@@ -15,6 +15,9 @@ import { sdkEnrolledFor } from '../shared/sdkAgentView';
 import { reviewAuthorOf } from './reviewAuthor';
 import { type MergeReviewJob, MergeReviewer, MERGE_REVIEW_CARD, type MergeReviewVerdicts, type MergeReviewState } from './mergeReview';
 import { SdkRoute } from './mergeReviewRoute';
+import { git as approvedGit } from './approvedMerge';
+import { cardBase } from './cardRange';
+import { commitPatchId } from './cleanRebase';
 import { archiveMergeReviewFiles } from './mergeReviewArchive';
 import { findOnPath } from './unityBroker';
 import { CLAUDE_CLI_ENGINE, runEngineReview, DIFF_REVIEW_PROMPT, ENGINE_REVIEW_TIMEOUT_MS, routedRunReview, routeReview, designReviewEngine, runDesignReviewOnEngine } from './reviewRoute';
@@ -57,7 +60,7 @@ import { campInstallDir, closingTime, fileCampFailureCard, mailCampBoss, parkExt
 import { bootResume, reconcileMergeOnly } from './mainPool';
 import { agentWalk, engineTurns, pinUsable, stepBoundary } from './mainEngine';
 import { startEphemeralWorkerWatcher, workerTokensUsed } from './mainSpawnRequests';
-import { agentSdkScheduler, agentSdkWorker, ASK_RELAY_POLL_MS, askRelayTick, creditsJobBroker, creditsLedger, gamingModeMonitor, startDropFolderWatcher, unityBroker } from './mainBrokers';
+import { agentSdkScheduler, agentSdkWorker, ASK_RELAY_POLL_MS, askRelayTick, creditsJobBroker, creditsLedger, gamingModeMonitor, libvirtBroker, startDropFolderWatcher, unityBroker } from './mainBrokers';
 import { defaultUserData } from './appIdentity';
 import { startCrashGuard } from './campCrashGuard';
 import { externalRestartToken, EXTERNAL_RESTART_FILE, recoverExternalRestart } from './campExternalRestart';
@@ -126,6 +129,8 @@ export function installServices(): void {
     creditRefusal: reviewCreditRefusal,
     now: () => Date.now(),
     git: mergeReviewGit,
+    patchId: (repo, rev) => commitPatchId(repo, rev, approvedGit),
+    cardBase: (repo, target, head) => cardBase(repo, target, head, approvedGit),
     runReview: (job) => withMergeReviewTree(job, async (tree) => {
         const script = app.isPackaged ? join(process.resourcesPath, 'merge-review.mjs') : join(app.getAppPath(), 'resources', 'merge-review.mjs');
         const out = await creditsJobBroker.runCamp(script, [tree, readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR, String(MERGE_REVIEW_MAX_BUDGET_USD)], MERGE_REVIEW_TIMEOUT_SEC, `merge-review-${job.head.slice(0, 9)}`, hive.mergeReviewRunOptions(job.cardId));
@@ -219,7 +224,8 @@ export function installServices(): void {
     advance: (agentId, cardId, from, to) => stepBoundary.onStepAdvance(agentId, cardId, from, to),
     tell: (agentId, _cardId, text, subject) => { hive.send({ to: agentId, act: 'inform', subject: subject ?? 'Design review did not run', body: text, requires_reply: false }, 'harness'); },
     notifyBoss: (subject, body) => { hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'design-review'); },
-    ledger: (row) => { try { hive.appendLog(row as Parameters<typeof hive.appendLog>[0]); } catch { /* log unavailable */ } }
+    ledger: (row) => { try { hive.appendLog(row as Parameters<typeof hive.appendLog>[0]); } catch { /* log unavailable */ } },
+    heldOff: (cardId) => hive.heldOffId(cardId)
   });
   hive.claudeWritableSetting = () => readConfig().claudeWritableDirs;
   hive.claudeConfigDir = claudeConfigDir();
@@ -238,7 +244,7 @@ export function installServices(): void {
     activeCardsOf: (id) => hive.activeCardsOf(id),
     jobStarted: (agentId, cardId, jobId) => hive.markJobWaiting(cardId, agentId, `job ${jobId} queued; the result lands on this card`),
     jobResult: (agentId, cardId, entry, move) => hive.recordJobResult({ agentId, cardId, entry, move }),
-    notify: (id, subject, body) => { hive.send({ to: id, act: 'inform', subject, body, requires_reply: false }, 'job-runner'); },
+    notify: (id, subject, body, cardId) => { hive.send({ to: id, act: 'inform', subject, body, requires_reply: false, ...(cardId ? { cardId } : {}) }, 'job-runner'); },
     log: (event) => hive.appendLog(event),
     maxConcurrent: () => readConfig().unityMaxConcurrent,
     scope: inJobScope,
@@ -343,7 +349,9 @@ export let designReview!: ReturnType<typeof createDesignReview>;
 export let wwrReferenceRegen!: WwrReferenceRegen;
 export function startCreditsJobBroker(): void {
   if (liveTimers.creditsJobTimer || !hive.enabled()) return;
-  armLive(liveTimers, 'creditsJobTimer', () => { void creditsJobBroker.tick(); void mergeReviewer.tickReport(); hive.retryUnrunnableReviews(); void hive.retryInfraHolds().catch((e) => console.error('[merge infra hold retry]', e)); hive.resumeApprovedMerges(); void designReview.retryNoEngine(((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), designEngineUp).catch((e) => console.error('[design-review retry]', e)); });
+  armLive(liveTimers, 'creditsJobTimer', () => { void creditsJobBroker.tick(); void libvirtBroker.tick(); void mergeReviewer.tickReport(); hive.retryUnrunnableReviews(); void hive.retryInfraHolds().catch((e) => console.error('[merge infra hold retry]', e)); hive.resumeApprovedMerges(); void hive.configApplySweep(); void designReview.retryNoEngine(((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), designEngineUp).catch((e) => console.error('[design-review retry]', e)); });
+  // Card 650: an approved ~/.claude change a death or a failed push left unfinished picks up again.
+  void hive.configApplySweep();
   // Card 2441: a done waiting on its merge review or a replayed accept when the app stopped picks up again.
   void hive.resumeReviewWaits();
   hive.resumeClaudeChanges();
@@ -540,6 +548,7 @@ export function bootstrapHiveServices(): void {
   releaseWorkerWaits(true);
   try { hive.clearStaleBaseChecks(); } catch (e) { console.error('[base-check] stale clear failed:', e); }
   try { hive.restoreHeldState(); } catch (e) { console.error('[held-done] restore failed:', e); }
+  try { hive.recoverStuckTestsHeadDones(); } catch (e) { console.error('[tests-head] recovery failed:', e); }
   try { hive.retireSupersededAsks(); } catch (e) { console.error('[retire-asks] failed:', e); }
   try { hive.dropInertNetworkFlags(); } catch (e) { console.error('[network-flag] migration failed:', e); }
   try { hive.migrateWorkerCwds(Object.values(mergeRepos(hive.root()))); } catch (e) { console.error('[worker-cwd] migration failed:', e); }

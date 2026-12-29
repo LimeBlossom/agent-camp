@@ -72,7 +72,8 @@ test('whole-file timeouts that are green on the rerun pass, and the result says 
 
 test('the flake report of a whole-file timeout says it was one, and an assertion flake does not', async () => {
   const seen = [];
-  const lists = { cand: [run([timeout(A), assertion(B, 'adds up')])], reruns: [run([])] };
+  const red = assertion(B, 'adds up');
+  const lists = { cand: [run([timeout(A), red])], reruns: [{ ...run([]), passed: [red.key] }] };
   await runCampMergeSuite({ repo: '/r', candidate: 'cand', base: 'base' }, {
     runSnapshot: async () => lists.cand.shift(),
     rerunFiles: async () => lists.reruns.shift(),

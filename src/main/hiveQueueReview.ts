@@ -5,6 +5,7 @@ import { patchKeyOf, type QueuedCampSuite } from './harnessFfMerge';
 import type { HiveManager } from './hive';
 import type { HiveMessage } from './hiveTypes';
 import { type ReviewJob, type ReviewStop, reviewRunFailure, startReviewJob } from './reviewJobs';
+import { mergeRoster } from './harnessFfMergeRepo';
 
 /** Why a plan may queue: the reviewer accepted it at its tip, a done with no reviewer card passed the merge review,
  *  the Boss closed the card, or this Camp runs no merge review. */
@@ -75,7 +76,7 @@ export function reviewBeforeQueue(this: HiveManager, plan: QueuedCampSuite, done
   this.queueReviews.set(key, review);
   const root = this.root();
   const godId = this.registry().godId ?? 'god';
-  const roster = Object.entries(this.registry().agents).map(([id, a]) => ({ id, name: a.name }));
+  const roster = mergeRoster(this.registry().agents);
   const startedAt = Date.now();
   let outcome = 'ended';
   this.appendLog({ kind: 'queue-review-started', branch: plan.branch, target: plan.target, card: cardId ?? null, agentId: msg.from });

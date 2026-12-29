@@ -117,6 +117,12 @@ export function isArtCard(card: { kind?: unknown; steps?: unknown }): boolean {
   return Array.isArray(card.steps) && card.steps.some((s) => s && typeof s === 'object' && isArtWorkKind((s as { kind?: unknown }).kind));
 }
 
+/** A card with a look to judge: an art card, or one whose kind or any step kind is video. */
+export function hasLookStep(card: { kind?: unknown; steps?: unknown }): boolean {
+  if (isArtCard(card) || card.kind === 'video') return true;
+  return Array.isArray(card.steps) && card.steps.some((s) => s && typeof s === 'object' && (s as { kind?: unknown }).kind === 'video');
+}
+
 /** Asks for a kind on a new card that names art work but says nothing about what kind of work it is: no card kind,
  *  no kindReason, and no steps or some step without a kind. undefined when the card answers it or names no art. */
 export function artKindHintError(card: { kind?: unknown; kindReason?: unknown; steps?: unknown; project?: unknown; title?: unknown; description?: unknown }): string | undefined {

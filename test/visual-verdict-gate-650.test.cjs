@@ -20,6 +20,7 @@ const { logText } = require('../test-support/hive-log.cjs');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { askLime } = loadTs('src/main/campTools.ts');
+const { sameTreeCommitMs } = loadTs('src/main/visualVerdict.ts');
 const { handleHarnessFfMerge } = loadTs('src/main/harnessFfMerge.ts');
 
 function git(cwd, args, envExtra) {
@@ -212,6 +213,161 @@ test('refuses PASS verdict whose image predates the head commit', (t) => {
   });
 
   assert.ok(receipt, 'refusal must write a receipt');
+  assert.equal(receipt.outcome, 'refused');
+  assert.match(receipt.reason || '', /predates|before|older|commit/i);
+  assert.equal(f.card().visualVerdict, undefined);
+});
+
+// Same files, commit remade later: an image taken between the two commits is accepted.
+function remakeHead(repo, committerIso) {
+  git(repo.dir, ['commit', '--amend', '--no-edit'], { GIT_COMMITTER_DATE: committerIso });
+  return git(repo.dir, ['rev-parse', 'HEAD']);
+}
+
+function sendBrazierPass(f, head, img, outboxName) {
+  return f.sendOutbox('snivy', outboxName, {
+    to: 'harness',
+    act: 'visual-verdict',
+    receiptId: 'rcpt-' + outboxName.replace(/\.json$/, ''),
+    body: { id: 'c650', verdict: 'PASS', head, imagePath: img, question: 'Brazier check', depicts: 'none: flame effect' }
+  });
+}
+
+test('accepts image taken after the first same-tree commit when the head was remade with the same files', (t) => {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  const newHead = remakeHead(repo, '2026-12-20T14:00:00Z');
+  assert.notEqual(newHead, repo.headA);
+  const f = setupFloor(t, [baseCard(repo)], { projects: { GravityTactics: { repo: repo.dir, base: 'master' } } });
+  const img = path.join(f.hiveDir, 'research', 'c650', 'remade-still.png');
+  // Commit A is at 12:00:00Z, remade head at 14:00:00Z; image at 13:00:00Z sits between them.
+  writeImageWithMtime(img, Buffer.from('remade-still-bytes'), '2026-12-20T13:00:00Z');
+
+  const receipt = sendBrazierPass(f, newHead, img, 'vv-remade.json');
+  assert.ok(receipt, 'visual-verdict must write a receipt');
+  assert.equal(receipt.outcome, 'applied', JSON.stringify(receipt));
+  assert.equal(f.card().visualVerdict.head, newHead);
+});
+
+test('accepts image taken after a same-tree commit that was never a branch tip', (t) => {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  // Commit A (12:00Z) sits on a detached HEAD and is not in the branch's reflog; the branch is rebuilt on an empty
+  // same-tree commit at 14:00Z. The image at 13:00Z shows the same files as the head.
+  git(repo.dir, ['checkout', '--detach']);
+  git(repo.dir, ['branch', '-D', repo.branch]);
+  git(repo.dir, ['commit', '--allow-empty', '-m', 'empty remake'], {
+    GIT_AUTHOR_DATE: '2026-12-20T14:00:00Z',
+    GIT_COMMITTER_DATE: '2026-12-20T14:00:00Z'
+  });
+  git(repo.dir, ['branch', repo.branch, 'HEAD']);
+  git(repo.dir, ['checkout', repo.branch]);
+  const head = git(repo.dir, ['rev-parse', 'HEAD']);
+  assert.notEqual(head, repo.headA);
+  const f = setupFloor(t, [baseCard(repo)], { projects: { GravityTactics: { repo: repo.dir, base: 'master' } } });
+  const img = path.join(f.hiveDir, 'research', 'c650', 'ancestor-still.png');
+  writeImageWithMtime(img, Buffer.from('ancestor-still-bytes'), '2026-12-20T13:00:00Z');
+
+  const receipt = sendBrazierPass(f, head, img, 'vv-ancestor.json');
+  assert.ok(receipt, 'visual-verdict must write a receipt');
+  assert.equal(receipt.outcome, 'applied', JSON.stringify(receipt));
+  assert.equal(f.card().visualVerdict.head, head);
+});
+
+// A revert back to the target's tree: the target's own base commit is not this branch's work, so it must not bound the capture.
+test('refuses image taken after a revert back to the target tree (target history never bounds the capture)', (t) => {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  git(repo.dir, ['rm', '-q', 'Assets/Prefabs/Torch.prefab']);
+  git(repo.dir, ['commit', '-m', 'revert to base'], {
+    GIT_AUTHOR_DATE: '2026-12-20T14:00:00Z',
+    GIT_COMMITTER_DATE: '2026-12-20T14:00:00Z'
+  });
+  const revertHead = git(repo.dir, ['rev-parse', 'HEAD']);
+  const f = setupFloor(t, [baseCard(repo)], { projects: { GravityTactics: { repo: repo.dir, base: 'master' } } });
+  const img = path.join(f.hiveDir, 'research', 'c650', 'revert-still.png');
+  // Master's base (10:00Z) has the revert's tree; the branch's own commits are A (12:00Z) and the revert (14:00Z). Image at 13:00Z shows A's files.
+  writeImageWithMtime(img, Buffer.from('revert-still-bytes'), '2026-12-20T13:00:00Z');
+
+  const receipt = sendBrazierPass(f, revertHead, img, 'vv-revert.json');
+  assert.ok(receipt, 'visual-verdict must write a receipt');
+  assert.notEqual(receipt.outcome, 'applied', JSON.stringify(receipt));
+});
+
+// Target unset or unresolvable: the branch's own commits cannot be told apart from the base's, so the head's own time bounds (card 650 rework).
+function revertToBase(repo) {
+  git(repo.dir, ['rm', '-q', 'Assets/Prefabs/Torch.prefab']);
+  git(repo.dir, ['commit', '-m', 'revert to base'], {
+    GIT_AUTHOR_DATE: '2026-12-20T14:00:00Z',
+    GIT_COMMITTER_DATE: '2026-12-20T14:00:00Z'
+  });
+  return git(repo.dir, ['rev-parse', 'HEAD']);
+}
+
+test('target unset: sameTreeCommitMs gives no bound, so a revert back to the base files keeps the head time', (t) => {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  const revertHead = revertToBase(repo);
+  assert.equal(sameTreeCommitMs(repo.dir, repo.branch, revertHead, undefined, undefined), null);
+  assert.equal(sameTreeCommitMs(repo.dir, repo.branch, revertHead, undefined, ''), null);
+});
+
+test('refuses image older than the head when the target does not resolve and the branch was reverted to the base files', (t) => {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  const revertHead = revertToBase(repo);
+  assert.equal(sameTreeCommitMs(repo.dir, repo.branch, revertHead, undefined, 'no-such-ref'), null);
+  const f = setupFloor(t, [baseCard(repo)], { projects: { GravityTactics: { repo: repo.dir, base: 'no-such-ref' } } });
+  const img = path.join(f.hiveDir, 'research', 'c650', 'bad-target-still.png');
+  writeImageWithMtime(img, Buffer.from('bad-target-bytes'), '2026-12-20T13:00:00Z');
+
+  const receipt = sendBrazierPass(f, revertHead, img, 'vv-bad-target.json');
+  assert.equal(receipt.outcome, 'refused', JSON.stringify(receipt));
+  assert.match(receipt.reason || '', /predates/);
+});
+
+// A long branch lists more than spawnSync's 1 MiB default in the ancestor log; the same-tree commit must still bound the capture.
+test('accepts image taken after the first same-tree commit on a branch with thousands of commits', (t) => {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  const startUnix = Date.parse('2026-12-20T14:00:00Z') / 1000;
+  const lines = [];
+  for (let i = 0; i < 10000; i++) {
+    lines.push(`commit refs/heads/${repo.branch}`, `committer Test <test@example.com> ${startUnix + i} +0000`, 'data 5', 'empty');
+    if (i === 0) lines.push(`from ${repo.headA}`);
+    lines.push('');
+  }
+  execFileSync('git', ['fast-import', '--quiet'], { cwd: repo.dir, input: lines.join('\n') + '\n', stdio: ['pipe', 'ignore', 'pipe'] });
+  const head = git(repo.dir, ['rev-parse', repo.branch]);
+  assert.notEqual(head, repo.headA);
+  const f = setupFloor(t, [baseCard(repo)], { projects: { GravityTactics: { repo: repo.dir, base: 'master' } } });
+  const img = path.join(f.hiveDir, 'research', 'c650', 'long-history-still.png');
+  // Commit A (12:00Z) has the same files as the head; the image at 13:00Z is after A and before the head (14:00Z+).
+  writeImageWithMtime(img, Buffer.from('long-history-still-bytes'), '2026-12-20T13:00:00Z');
+
+  const receipt = sendBrazierPass(f, head, img, 'vv-long-history.json');
+  assert.ok(receipt, 'visual-verdict must write a receipt');
+  assert.equal(receipt.outcome, 'applied', JSON.stringify(receipt));
+  assert.equal(f.card().visualVerdict.head, head);
+});
+
+test('refuses image older than head when the head tree differs from the older commit', (t) => {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  const headB = repo.addCommitB('Assets/Prefabs/Torch.prefab', 'prefab-v2\n');
+  const f = setupFloor(t, [baseCard(repo)], { projects: { GravityTactics: { repo: repo.dir, base: 'master' } } });
+  const img = path.join(f.hiveDir, 'research', 'c650', 'different-tree-still.png');
+  // Commit A (12:00Z) has different files from head B (14:00Z); image at 13:00Z predates B.
+  writeImageWithMtime(img, Buffer.from('different-tree-bytes'), '2026-12-20T13:00:00Z');
+
+  const receipt = sendBrazierPass(f, headB, img, 'vv-different-tree.json');
+  assert.equal(receipt.outcome, 'refused');
+  assert.match(receipt.reason || '', /predates|before|older|commit/i);
+  assert.equal(f.card().visualVerdict, undefined);
+});
+
+test('refuses image older than the oldest same-tree commit after a remake', (t) => {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  const newHead = remakeHead(repo, '2026-12-20T14:00:00Z');
+  const f = setupFloor(t, [baseCard(repo)], { projects: { GravityTactics: { repo: repo.dir, base: 'master' } } });
+  const img = path.join(f.hiveDir, 'research', 'c650', 'pre-A-still.png');
+  // Oldest same-tree commit A is at 12:00Z; image at 11:00Z predates it.
+  writeImageWithMtime(img, Buffer.from('pre-A-bytes'), '2026-12-20T11:00:00Z');
+
+  const receipt = sendBrazierPass(f, newHead, img, 'vv-pre-A.json');
   assert.equal(receipt.outcome, 'refused');
   assert.match(receipt.reason || '', /predates|before|older|commit/i);
   assert.equal(f.card().visualVerdict, undefined);
@@ -740,7 +896,14 @@ test('overwriting judged image at same head fails SHA-256 check and refuses merg
 });
 
 // Row 21
-test('routeBossHold embeds judged still from valid visual PASS in Lime ask', (t) => {
+const bossApprovalMail = (f) => {
+  const inbox = path.join(f.hiveDir, 'agents', 'boss', 'inbox');
+  const names = fs.readdirSync(inbox).filter((n) => n.startsWith('approval-hold-'));
+  assert.equal(names.length, 1, 'one approval mail to the Boss');
+  return JSON.parse(fs.readFileSync(path.join(inbox, names[0]), 'utf8')).body;
+};
+
+test('routeBossHold lists the judged still from a valid visual PASS in the Boss mail', (t) => {
   const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
   const f = setupFloor(t, [baseCard(repo, { brief: 'Done with no inline image in brief.' })], {
     projects: { GravityTactics: { repo: repo.dir, base: 'master' } }
@@ -754,9 +917,9 @@ test('routeBossHold embeds judged still from valid visual PASS in Lime ask', (t)
     source: { repo: repo.dir, worktree: repo.dir, branch: repo.branch, target: repo.target, head: repo.headA }
   });
   assert.equal(routed, true);
-  const qa = f.card().humanQA;
-  assert.equal(qa?.length, 1, 'valid PASS must open Lime ask');
-  assert.match(qa[0].q, /!\[review\]\(.*shots\/judged-brazier\.png\)/);
+  assert.ok(!f.card().humanQA?.length, 'Camp writes no Lime ask');
+  const mail = bossApprovalMail(f);
+  assert.match(mail, /shots\/judged-brazier\.png/, 'the Boss mail lists the judged still');
 });
 
 // Row 22
@@ -833,9 +996,9 @@ test('non-visual code card and dropped or review-only card bypass visual verdict
     reason: 'tokens higher',
     source: { repo: repo.dir, worktree: repo.dir, branch: repo.branch, target: repo.target, head: repo.headA }
   }), true);
-  assert.equal(fCode.card('c-cs').humanQA?.length, 1, 'non-visual code card must bypass visual verdict gate');
+  assert.equal(fCode.card('c-cs').approvalHandoff?.to, 'boss', 'non-visual code card must bypass visual verdict gate');
 
-  // 2) bugFix with .cs-only diff: does not require visualVerdict (keeps askNeedsMedia behavior)
+  // 2) bugFix with .cs-only diff naming a proof image: card 688 makes it wait for a PASS like any named media
   const img = path.join(fCode.hiveDir, 'research', 'c-bug', 'bug.png');
   writeImageWithMtime(img, Buffer.from('bug-shot'), '2026-12-20T12:30:00Z');
   const fBug = setupFloor(t, [baseCard(repo, { id: 'c-bug', kind: 'code', bugFix: true, brief: `Fixed. ![review](${img})` })], {
@@ -845,7 +1008,8 @@ test('non-visual code card and dropped or review-only card bypass visual verdict
     reason: 'bug fix approval',
     source: { repo: repo.dir, worktree: repo.dir, branch: repo.branch, target: repo.target, head: repo.headA }
   }), true);
-  assert.equal(fBug.card('c-bug').humanQA?.length, 1, 'cs-only bugFix card must not require Snivy visualVerdict');
+  assert.equal(fBug.card('c-bug').approvalHandoff, undefined, 'a bugFix card naming media waits for a Snivy PASS');
+  assert.match(JSON.stringify(fBug.card('c-bug')), /no valid Snivy visual PASS/);
 
   // 3) Dropped card (merge: false) closes via planTaskEdit without visual verdict
   const fDrop = setupFloor(t, [baseCard(repo, { id: 'c-drop', kind: 'splat' })], {
@@ -1020,7 +1184,7 @@ test('a PASS on a readable capture and a FAIL on a small one are recorded', (t) 
   assert.equal(f.card().visualVerdict?.verdict, 'PASS');
 });
 
-test('a PASS exempted as a size test by its question or file name is accepted by the ask and by the harness merge ask', (t) => {
+test('a PASS exempted as a size test by its question or file name is accepted by the ask and by the harness approval hand-off', (t) => {
   for (const [name, question] of [['icons.png', 'Size test: do the icons still read?'], ['icons-size-test.png', 'Do the icons still read?']]) {
     const { repo, f, image, judge, ask } = readabilityFloor(t);
     const { file } = image(name, 900, 1521);
@@ -1030,7 +1194,8 @@ test('a PASS exempted as a size test by its question or file name is accepted by
       reason: 'art needs approval',
       source: { repo: repo.dir, worktree: repo.dir, branch: repo.branch, target: repo.target, head: repo.headA }
     });
-    assert.equal(f.card().humanQA?.length, 1, `${name}: the harness merge ask must open`);
+    assert.ok(f.card().approvalHandoff?.source, `${name}: the merge must be handed to the Boss`);
+    assert.equal(f.card().humanQA?.length ?? 0, 0, `${name}: Camp writes Lime no ask`);
   }
 });
 

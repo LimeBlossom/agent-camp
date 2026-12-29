@@ -138,7 +138,7 @@ test('vaultPassBrief carries the merges, the whole card and how to answer', () =
     brief: 'Decision: reuse the knockback path.'
   });
   assert.ok(body.startsWith('Card task-1 "WWR: Frozen units slide (Lime 1B)" (project WWR) closed after merging commit ' + SHA + ' into master in /repos/game; commit abcdef1234567 in /repos/game.'));
-  assert.match(body, /call your camp tool vault_pass with id "task-1" and a one-line verdict: "written <note> <commit sha>", "known /);
+  assert.match(body, /call your camp tool mcp__camp__vault_pass with id "task-1" and a one-line verdict: "written <note> <commit sha>", "known /);
   const heads = body.split('\n').filter((l) => l.startsWith('## '));
   assert.deepEqual(heads, ['## Description', "## Lime's answers", '## Worker notes', '## Boss notes', '## Results', '## Handoff brief']);
   assert.ok(body.includes('## Description\n\nLime ruled that a pushed Frozen unit slides.\nRules:\n1. no cap\n'), 'the description is kept whole, line breaks and all');

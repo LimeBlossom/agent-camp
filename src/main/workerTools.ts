@@ -8,9 +8,10 @@
 import { sessionFolderGone } from './sessionFolder';
 import * as fs from 'node:fs';
 import { FINISH_CARD_CLAIM } from './finishCardClaim';
-import { INTEGRATION_BRANCH } from './harnessFfMerge';
-import { branchExists, branchIntegratedIn, defaultGit, isAnotherWorkersBranch, landableBranch, typedMergeBranch } from './harnessFfMergeRepo';
+import { INTEGRATION_BRANCH, targetBranch } from './harnessFfMerge';
+import { branchExists, branchIntegratedIn, defaultGit, isAnotherWorkersBranch, landableBranch, mergeRoster, typedMergeBranch, type RosterEntry } from './harnessFfMergeRepo';
 import { OWED_QUESTION_SHAPE, parseOwedQuestion } from '../shared/owedQuestion';
+import { MERGE_KIND_PROJECT, type MergeKind } from './workspacePaths';
 import { stripAiCoAuthor } from './mergePreflight';
 import { mentionsCardId } from './doneCard';
 import * as path from 'node:path';
@@ -19,6 +20,7 @@ import { TESTS_READY_EVIDENCE_MAX_CHARS, TOKENS_SHAPE, tokensError } from '../sh
 import { WORKER_WAIT_FORMS, workerWaitShapeError } from '../shared/waitingOn';
 import { heldPieceHint, mayPatchHeldPiece, type HeldPieceRecord } from '../shared/heldPiece';
 import { branchCarries, cardText, cloneFolder, namedCardBranches } from './cardClone';
+import { cardBase } from './cardRange';
 import { isReviewerRole, reviewReportError } from '../shared/reviewReport';
 import { cardSteps } from '../shared/cardSteps';
 import { ownParkedCard } from '../shared/settleHandoff';
@@ -28,13 +30,21 @@ import { VAULT_PASS_ACT, vaultPassRequest } from './vaultPass';
 import { VISUAL_VERDICT_ACT, isVisualReviewerRole, visualVerdictRequest } from './visualVerdict';
 import { keeperOf } from './vaultKeeper';
 import { projectEntry } from './projects';
+import { confirmsReleasedHold } from './ruleCheck';
 import { swapScreenshots } from './screenshotSwap';
-import { isMountLink } from './mountLinks';
 import { shellQuote } from './unityAssetMounts';
 import { declaresRepoWork, noRepoCard } from './noRepoCard';
-import { cardRepoWork, gitDirOf, TRUNK_REFS, type CardRepoWork } from './cardRepoWork';
-import { claudeChangeShapeError } from './claudeProposal';
+import { cardRepoWork, dirtyPaths, gitDirOf, TRUNK_REFS, type CardRepoWork } from './cardRepoWork';
+import { claudeChangeShapeError, type ClaudeChangeArg } from './claudeProposal';
+import { claudeConfigDir, isClaudeConfigFence } from './claudeConfigFence';
+import { changedSinceStart, type StartState } from './readOnlyCheckouts';
 import { awaitQueuedEdit, sendMsg, type McpToolDefinition, type McpToolResponse } from './campTools';
+import { campToolCall, campToolEngine, type CampToolEngine, type CampToolName } from '../shared/campToolCall';
+
+export { campToolCall, type CampToolName } from '../shared/campToolCall';
+
+/** A tool a worker session lists: its name is one campToolCall can spell. */
+type WorkerToolDefinition = McpToolDefinition & { name: CampToolName };
 
 /** The one address a worker's done goes to. */
 const BOSS_ADDRESS = 'boss';
@@ -42,11 +52,11 @@ const SUBJECT_MAX_CHARS = 100;
 const COMMIT_TITLE_MAX_CHARS = 70;
 const GIT_TIMEOUT_MS = 60_000;
 
-export const WORKER_PATCH_FIELDS = ['id', 'status', 'notesAppend', 'brief', 'briefAppend', 'result', 'escalate', 'stepDone', 'tokens', 'waitingOn', 'symptomCheck', 'cannotReproduce'] as const;
+export const WORKER_PATCH_FIELDS = ['id', 'status', 'notesAppend', 'brief', 'briefAppend', 'result', 'escalate', 'stepDone', 'tokens', 'waitingOn', 'symptomCheck', 'cannotReproduce', 'ruleCheck'] as const;
 /** A worker only ever moves its own card to doing (CLOSE_CLAIM in taskPatchGates.ts). */
 const WORKER_STATUSES = ['doing'];
 
-export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
+export const WORKER_MCP_TOOLS: WorkerToolDefinition[] = [
   {
     name: 'finish_card',
     description: `Finish your card in one call: ${FINISH_CARD_CLAIM}. Already staged files are committed too. Refuses, writing nothing, on dirty files outside paths and the staged set, or an empty brief or summary. Never pushes: Camp merges and pushes. tokens (Token cost) ride on the done when your diff adds or removes session starts, wakes, mails or nudges.`,
@@ -57,7 +67,7 @@ export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
         brief: { type: 'string', description: 'Handoff brief: what was done, where, how it was checked' },
         summary: { type: 'string', description: 'One-line outcome: the done subject and default commit message' },
         paths: { type: 'array', items: { type: 'string' }, description: 'Repo-relative files to stage and commit; omit when everything is already staged or committed' },
-        claudeChange: { type: 'object', description: 'A ~/.claude change: {dir: your own clone of it in your scratch folder, base: the full SHA you cloned, paths: files relative to ~/.claude, [] to withdraw}. Camp applies it after the review accepts' },
+        claudeChange: { type: 'object', description: 'A ~/.claude change: {dir: your own clone of it in your scratch folder, base: the full SHA you cloned, paths: files relative to ~/.claude, [] to withdraw}. Leave it out on a card fenced to ~/.claude: Camp sends every change in your copy, or only paths when given. After the review Lime approves it and Camp applies it (files in claudeWritableDirs need only the review)' },
         commitMessage: { type: 'string', description: `Commit message: a title of at most ${COMMIT_TITLE_MAX_CHARS} characters, a blank line, then 5-7 one-line bullets (default: summary)` },
         uncovered: { type: 'array', description: 'Tests-only handoff: one entry per original step the tests do not cover ([] when every step has a test)', items: { type: 'object', properties: { step: { type: 'number' }, why: { type: 'string' } }, required: ['step', 'why'] } },
         testsHead: { type: 'string', description: 'Tests-only handoff, sent with uncovered: the commit that holds your failing tests, when the fix is already committed on top. The base check runs there. Default: the newest commit whose whole diff from the base touches only test/ paths, else your worktree head.' },
@@ -72,7 +82,7 @@ export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'patch_my_card',
-    description: 'Patch your own card: status doing, notesAppend, brief, briefAppend, result, escalate {reason}, stepDone {step, summary}, tokens (Token cost, before finish_card on a PokeCamp card), waitingOn (park the card, or null with a notesAppend to lift). Returns after the harness applied or refused it. Never sets done: finish_card does that.',
+    description: 'Patch your own card: status doing, notesAppend, brief, briefAppend, result, escalate {reason}, stepDone {step, summary}, tokens (Token cost, before your done on a PokeCamp card), waitingOn (park the card, or null with a notesAppend to lift). Returns after the harness applied or refused it. Never sets done: Camp closes the card after your done.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -84,6 +94,7 @@ export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
         result: { type: 'string', description: 'Outcome summary' },
         symptomCheck: { type: 'object', description: 'Fix card proof: {command, parentSha, branchSha, parentOutput, branchOutput (verbatim), branchExit, symptom + fixed, or metric {name, parent, branch, better}}' },
         cannotReproduce: { type: 'object', description: 'Fix card: the symptom does not show on the parent', properties: { reason: { type: 'string' } }, required: ['reason'] },
+        ruleCheck: { type: 'array', items: { type: 'string' } },
         escalate: { type: 'object', description: 'Your model cannot handle the card: the next fresh session starts one tier up', properties: { reason: { type: 'string' } }, required: ['reason'] },
         stepDone: { type: 'object', description: 'Finish a step that is neither the tests step nor the last', properties: { step: { type: 'number' }, summary: { type: 'string' } }, required: ['step', 'summary'] },
         tokens: { type: 'object', description: TOKENS_SHAPE, properties: { net: { type: 'string', enum: ['lower', 'same', 'higher'] }, adds: { type: 'string' }, removes: { type: 'string' }, payer: { type: 'string' }, reason: { type: 'string' } }, required: ['net', 'adds', 'removes', 'payer', 'reason'] },
@@ -134,7 +145,7 @@ export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
 
 /** Card 3989: the reviewer's own route to a merge-review verdict. The score script lives in the Camp repo, which a reviewer's
  *  jail and cwd do not reach, so this tool queues the same review-verdicts message the script does. Offered to reviewers only. */
-export const REVIEWER_MCP_TOOLS: McpToolDefinition[] = [
+export const REVIEWER_MCP_TOOLS: WorkerToolDefinition[] = [
   {
     name: 'review_verdict',
     description: 'Set the verdict of one merge-review finding: finding "<sha>#<n>", verdict real|false|fixed|unjudged. A real one needs missed:true, or card (its follow-up card id) with outOfScope (why the finding lies outside the card scope). Returns once the harness recorded it or refused it.',
@@ -153,7 +164,7 @@ export const REVIEWER_MCP_TOOLS: McpToolDefinition[] = [
 ];
 
 /** The vault keeper's verdict on a closed card the harness handed it (vaultPass.ts). Offered to the agent vault-inbox/KEEPER names. */
-export const KEEPER_MCP_TOOLS: McpToolDefinition[] = [
+export const KEEPER_MCP_TOOLS: WorkerToolDefinition[] = [
   {
     name: 'vault_pass',
     description: 'Record your verdict on a closed card the harness sent you for its vault pass. Returns once the harness recorded it or refused it; the next waiting card is sent after that.',
@@ -169,7 +180,7 @@ export const KEEPER_MCP_TOOLS: McpToolDefinition[] = [
 ];
 
 /** The visual reviewer's harness-owned verdict on a card's still (visualVerdict.ts). Offered to visual reviewers only. */
-export const VISUAL_REVIEWER_MCP_TOOLS: McpToolDefinition[] = [
+export const VISUAL_REVIEWER_MCP_TOOLS: WorkerToolDefinition[] = [
   {
     name: 'visual_verdict',
     description: 'Record your visual PASS or FAIL on a card at its current branch head against an exact still image. The harness hashes the image, checks it postdates the head commit, and stores the verdict on the card. For art that depicts a thing, the harness itself asks fresh blind viewers what blindImagePath shows (up to 40 s): too few naming it records a FAIL, and the same image is never asked again. Judge the whole picture afresh on every re-gate, not only the last fix list.',
@@ -241,7 +252,19 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim
 const asResponse = (ok: boolean, text: string): McpToolResponse => ({ ...(ok ? {} : { isError: true }), content: [{ type: 'text', text }] });
 const refuse = (reason: string): McpToolResponse => asResponse(false, reason);
 
-interface CardRow { brief?: unknown; notes?: unknown; result?: unknown; reviewOf?: { card?: string; head?: string }; owedVerdictsFor?: string[]; id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; kind?: string; steps?: unknown; tests?: unknown; testsReady?: { branch?: string; worktree?: string } }
+/** The calling worker's engine; an unreadable registry reads as Claude. */
+function engineOf(ctx: WorkerToolContext): CampToolEngine {
+  let provider: unknown;
+  try {
+    const reg = JSON.parse(fs.readFileSync(path.join(ctx.hiveRoot, 'registry.json'), 'utf8')) as { agents?: Record<string, { provider?: unknown }> };
+    provider = reg.agents?.[ctx.agentId]?.provider;
+  } catch { /* the default spelling */ }
+  return campToolEngine(typeof provider === 'string' ? provider : undefined);
+}
+
+const toolFor = (ctx: WorkerToolContext, name: CampToolName): string => campToolCall(name, engineOf(ctx));
+
+interface CardRow { hotFile?: { file?: string; start?: StartState }; brief?: unknown; notes?: unknown; result?: unknown; reviewOf?: { card?: string; head?: string }; owedVerdictsFor?: string[]; id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; kind?: string; steps?: unknown; tests?: unknown; testsReady?: { branch?: string; worktree?: string } }
 
 function readCard(hiveRoot: string, id: string): { card?: CardRow; error?: string } {
   try {
@@ -262,7 +285,7 @@ function ownCardError(ctx: WorkerToolContext, id: string, parkedToo = false): st
   if (!card) return error;
   if (parkedToo && ownParkedCard(card, ctx.agentId, Date.now())) return undefined;
   if (card.assignee !== ctx.agentId) {
-    const hint = heldPieceHint(heldDoneOn(ctx.hiveRoot, id), ctx.agentId, card.assignee);
+    const hint = heldPieceHint(heldDoneOn(ctx.hiveRoot, id), ctx.agentId, card.assignee, engineOf(ctx));
     return `card ${id} belongs to ${card.assignee || 'nobody'}, not you${hint ? `; ${hint}` : ''}`;
   }
   return undefined;
@@ -302,14 +325,13 @@ function checkOutCommands(ctx: WorkerToolContext, cardId: string, repo: string, 
 /** Why no worktree can be picked for a card that records no branch, and how the worker makes one. */
 function noCardWorktree(ctx: WorkerToolContext, cardId: string, repo: string, here: string): string {
   const own = ownScratch(ctx);
-  return `card ${cardId} names no branch, ${here}, and no worktree ${own ? `of yours under ${own}` : `of ${repo}`} is on a branch of the card. Check one out and call finish_card again: ${checkOutCommands(ctx, cardId, repo, '<branch>')}; <branch> holds your commits and has ${cardId} in its name, such as <your-name>/${cardId}`;
+  return `card ${cardId} names no branch, ${here}, and no worktree ${own ? `of yours under ${own}` : `of ${repo}`} is on a branch of the card. Check one out and call ${toolFor(ctx, 'finish_card')} again: ${checkOutCommands(ctx, cardId, repo, '<branch>')}; <branch> holds your commits and has ${cardId} in its name, such as <your-name>/${cardId}`;
 }
 
 /** The hive's agents as branch names are judged against; null when the registry cannot be read. */
-function branchRoster(ctx: WorkerToolContext): { id: string; name?: string }[] | null {
+function branchRoster(ctx: WorkerToolContext): RosterEntry[] | null {
   try {
-    const agents: Record<string, { name?: string }> = JSON.parse(fs.readFileSync(path.join(ctx.hiveRoot, 'registry.json'), 'utf8')).agents ?? {};
-    return Object.entries(agents).map(([id, a]) => ({ id, name: a?.name }));
+    return mergeRoster(JSON.parse(fs.readFileSync(path.join(ctx.hiveRoot, 'registry.json'), 'utf8')).agents);
   } catch { return null; }
 }
 
@@ -358,7 +380,7 @@ function agentDirs(ctx: WorkerToolContext): string[] {
  *  merges them. `worktree`: the ordinary path, which finds the card's worktree of its project repo or refuses. */
 type ScratchFinish = { how: 'none' } | { how: 'outside'; work: CardRepoWork[] } | { how: 'worktree' } | { how: 'refuse'; reason: string };
 
-function scratchFinish(ctx: WorkerToolContext, cardId: string): ScratchFinish {
+function scratchFinish(ctx: WorkerToolContext, cardId: string, sendsClaude: boolean): ScratchFinish {
   const card = readCard(ctx.hiveRoot, cardId).card;
   if (!card || declaresRepoWork(card) || git(ctx.cwd, ['rev-parse', '--git-dir']).ok) return { how: 'worktree' };
   const { repoPath, gap } = projectRepoOf(ctx.hiveRoot, str(card.project));
@@ -366,7 +388,8 @@ function scratchFinish(ctx: WorkerToolContext, cardId: string): ScratchFinish {
   // A code card of a project with a repo is a worker in the wrong directory; an unreadable project repo may hold work.
   if (gap || (!repoless && repoPath)) return { how: 'worktree' };
   const work = cardRepoWork(ctx.hiveRoot, cardId, agentDirs(ctx), git, dirtyPaths);
-  if (!work.length) return repoless ? { how: 'none' } : { how: 'worktree' };
+  // A ~/.claude change is the whole work of a card whose project has no repo, whatever its kind.
+  if (!work.length) return repoless || (sendsClaude && !repoPath) ? { how: 'none' } : { how: 'worktree' };
   const at = (w: CardRepoWork): string => `${w.branch} in ${w.worktree ?? w.repo}`;
   const where = work.map(at).join(', ');
   const projectGitDir = repoPath ? gitDirOf(repoPath, git) : undefined;
@@ -376,24 +399,65 @@ function scratchFinish(ctx: WorkerToolContext, cardId: string): ScratchFinish {
   }
   // Code in a repo projects.json names goes through that project's review, so it never becomes a hand merge.
   const listed = repoless ? undefined : work.find((w) => w.project);
-  if (listed) return { how: 'refuse', reason: `${cardId} is not a no-repo card and has work on ${at(listed)}, the repo of project ${listed.project}, which cannot be reached from ${ctx.cwd}. Ask the Boss to set the card's project to ${listed.project}, then run finish_card again` };
+  if (listed) return { how: 'refuse', reason: `${cardId} is not a no-repo card and has work on ${at(listed)}, the repo of project ${listed.project}, which cannot be reached from ${ctx.cwd}. Ask the Boss to set the card's project to ${listed.project}, then call ${toolFor(ctx, 'finish_card')} again` };
   const dirty = work.filter((w) => w.dirty.length);
-  if (dirty.length) return { how: 'refuse', reason: `uncommitted files on ${dirty.map((w) => `${w.branch} in ${w.worktree}: ${w.dirty.join(', ')}`).join('; ')}. Commit or clean them there, then run finish_card again` };
+  if (dirty.length) return { how: 'refuse', reason: `uncommitted files on ${dirty.map((w) => `${w.branch} in ${w.worktree}: ${w.dirty.join(', ')}`).join('; ')}. Commit or clean them there, then call ${toolFor(ctx, 'finish_card')} again` };
   return { how: 'outside', work };
+}
+
+function copyDir(ctx: WorkerToolContext, cardId: string): { dir: string } | { error: string } {
+  const own = ownScratch(ctx);
+  const dir = path.join(own ?? ctx.cwd, `claude-${cardId}`);
+  return own && fs.existsSync(path.join(dir, '.git')) ? { dir }
+    : { error: `this card's work is a copy of ~/.claude in ${dir}, which is missing. Make it again with git clone -b main ${claudeConfigDir()} ${dir}` };
+}
+
+/** Where a card fenced to ~/.claude commits its failing tests: its copy, on a branch of the card, so the copy's main stays
+ *  the base the tests are measured from. The branch never leaves the copy. */
+function copyTestsWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; branch: string; error?: undefined } | { error: string } {
+  const copy = copyDir(ctx, cardId);
+  if ('error' in copy) return copy;
+  const at = git(copy.dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (at.ok && branchCarries(at.out, cardId)) return { cwd: copy.dir, branch: at.out };
+  const branch = `${ctx.agentId}/${cardId}`;
+  const made = git(copy.dir, ['checkout', '-q', '-b', branch]);
+  return made.ok ? { cwd: copy.dir, branch } : { error: `the branch ${branch} could not be made in ${copy.dir}: ${made.out}` };
+}
+
+/** The change in the worker's copy of ~/.claude (claudeCopy.ts), committed or not, measured from the live commit the copy
+ *  is based on. `paths` narrows it; `left` is what that leaves out. A copy with no change withdraws the card's change. */
+function copyChange(ctx: WorkerToolContext, cardId: string, paths: string[] | undefined): { change: ClaudeChangeArg; left: string[] } | { error: string } {
+  const copy = copyDir(ctx, cardId);
+  if ('error' in copy) return { error: `${copy.error}, or pass claudeChange` };
+  const { dir } = copy;
+  const base = git(dir, ['merge-base', 'HEAD', 'refs/remotes/origin/main']);
+  if (!base.ok) return { error: `the commit ${dir} is based on cannot be found: git merge-base HEAD origin/main: ${base.out}` };
+  const files: string[] = [];
+  for (const args of [['diff', '--name-only', '--no-renames', '-z', base.out], ['ls-files', '--others', '--exclude-standard', '-z']]) {
+    const listed = git(dir, args);
+    if (!listed.ok) return { error: `git ${args[0]} failed in ${dir}: ${listed.out}` };
+    files.push(...listed.raw.split('\0').filter(Boolean));
+  }
+  const changed = [...new Set(files)].sort();
+  if (!paths?.length) return { change: { dir, base: base.out, paths: changed, byDefault: true }, left: [] };
+  const names = (f: string): boolean => paths.some((p) => p === f || (p.endsWith('/') && f.startsWith(p)));
+  const missing = paths.filter((p) => !changed.some((f) => f === p || (p.endsWith('/') && f.startsWith(p))));
+  if (missing.length) return { error: `${missing.join(', ')} is not changed in ${dir}. Changed there: ${changed.join(', ') || 'nothing'}` };
+  return { change: { dir, base: base.out, paths: changed.filter(names) }, left: changed.filter((f) => !names(f)) };
 }
 
 /** The worktree finish_card works in: where the card's own branch (testsReady, else card.branch) is checked out, found from the
  *  card's recorded worktree and project repo (projects.json), else the session cwd's repo. A named branch checked out nowhere,
  *  or a named project with no usable projects.json entry, is refused, never answered with the cwd's head.
  *  A card naming no branch is found by name: the worker's own worktree on a branch of the card (as a card start names
- *  one, or card.resolvedBranch); two are refused. With none, the session cwd serves if it is on a work branch. */
-function cardWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; branch?: string; error?: undefined } | { cwd: string; branch?: undefined; error: string } {
+ *  one, or card.resolvedBranch); two are refused. With none, the session cwd serves if it is on a branch of the card. */
+function cardWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; branch: string; error?: undefined } | { cwd: string; branch?: undefined; error: string } {
   const card = readCard(ctx.hiveRoot, cardId).card;
   const cardNamed = str(card?.testsReady?.branch) ?? str(card?.branch);
   const project = str(card?.project);
   // A named project whose repo cannot be found is refused: the session cwd may hold another repo, even a same-named branch.
   const { repoPath, base, gap: lookupGap } = projectRepoOf(ctx.hiveRoot, project);
-  if (lookupGap) return { cwd: ctx.cwd, error: `card ${cardId}: ${lookupGap}; fix its projects.json entry, then run finish_card again` };
+  if (lookupGap) return { cwd: ctx.cwd, error: `card ${cardId}: ${lookupGap}; fix its projects.json entry, then call ${toolFor(ctx, 'finish_card')} again` };
   // The card's own repos come first: a same-named branch in the session repo must not win.
   const recorded = str(card?.testsReady?.worktree);
   // The session repo is searched only when the card names neither a recorded worktree nor a project repo.
@@ -422,24 +486,27 @@ function cardWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; br
   }
   if (!want) {
     const hits = ownCardWorktrees();
-    if (hits.size > 1) return { cwd: ctx.cwd, error: `card ${cardId} names no branch and ${hits.size} worktrees are on a branch of it: ${[...hits].map(([dir, branch]) => `${dir} (on ${branch})`).join(', ')}. Run git -C <folder> checkout --detach in each one you are not finishing, then call finish_card again` };
+    if (hits.size > 1) return { cwd: ctx.cwd, error: `card ${cardId} names no branch and ${hits.size} worktrees are on a branch of it: ${[...hits].map(([dir, branch]) => `${dir} (on ${branch})`).join(', ')}. Run git -C <folder> checkout --detach in each one you are not finishing, then call ${toolFor(ctx, 'finish_card')} again` };
     const [hit] = hits;
     if (hit) return { cwd: hit[0], branch: hit[1] };
-    if (cardNamed) return { cwd: ctx.cwd, error: `card ${cardId} records branch ${cardNamed}, another worker's, and no worktree of yours is on a branch of the card. Check one out and call finish_card again: ${checkOutCommands(ctx, cardId, repoPath ?? ctx.cwd, '<branch>')}; <branch> holds your commits and has ${cardId} in its name, such as <your-name>/${cardId}` };
+    if (cardNamed) return { cwd: ctx.cwd, error: `card ${cardId} records branch ${cardNamed}, another worker's, and no worktree of yours is on a branch of the card. Check one out and call ${toolFor(ctx, 'finish_card')} again: ${checkOutCommands(ctx, cardId, repoPath ?? ctx.cwd, '<branch>')}; <branch> holds your commits and has ${cardId} in its name, such as <your-name>/${cardId}` };
     // Nothing to go by: the integration branch or a detached head is certainly not the card's work,
     // and a project card's session folder that is no repo holds none either.
     const here = git(ctx.cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
     const on = here.ok ? here.out : '';
     const off = !here.ok ? (repoPath ? 'is not a git worktree' : undefined) : on === 'HEAD' ? 'is on a detached head' : INTEGRATION_BRANCHES.includes(on) ? `is on ${on}` : undefined;
     if (off) return { cwd: ctx.cwd, error: noCardWorktree(ctx, cardId, repoPath ?? ctx.cwd, `${ctx.cwd} ${off}`) };
-    return { cwd: ctx.cwd };
+    if (!here.ok) return { cwd: ctx.cwd, error: `${ctx.cwd} is not a git worktree: ${here.out}` };
+    // The session folder may hold another card's work, so it is not switched.
+    if (!branchCarries(on, cardId) && on !== card?.resolvedBranch) return { cwd: ctx.cwd, error: noCardWorktree(ctx, cardId, repoPath ?? ctx.cwd, `${ctx.cwd} is on ${on}, which is not ${cardId}'s branch`) };
+    return { cwd: ctx.cwd, branch: on };
   }
   for (const anchor of anchors) {
     const found = branchWorktrees(anchor).find((w) => w.branch === want);
-    if (found) return { cwd: found.dir };
+    if (found) return { cwd: found.dir, branch: want };
   }
   const searched = [recorded && `the card's recorded worktree ${recorded}`, repoPath && `project ${project}'s repo ${repoPath}`, !named.length && `the session repo ${ctx.cwd}`].filter(Boolean).join(', ');
-  return { cwd: ctx.cwd, error: `card ${cardId} is on branch ${want}, which is not checked out in ${searched}; check it out and call finish_card again: ${checkOutCommands(ctx, cardId, repoPath ?? anchors[0] ?? ctx.cwd, want)}` };
+  return { cwd: ctx.cwd, error: `card ${cardId} is on branch ${want}, which is not checked out in ${searched}; check it out and call ${toolFor(ctx, 'finish_card')} again: ${checkOutCommands(ctx, cardId, repoPath ?? anchors[0] ?? ctx.cwd, want)}` };
 }
 
 /** git status over a tree with ~13k deleted files is several MB; Node's 1 MiB default made it fail. */
@@ -463,7 +530,7 @@ function ownScratch(ctx: WorkerToolContext): string | undefined {
  *  the index reads as a revert of everything the move brought in). Undefined when it is safe to commit. */
 function commitWorktreeError(ctx: WorkerToolContext, cwd: string): string | undefined {
   const own = ownScratch(ctx);
-  const todo = `Commit your work in your own worktree (the one you committed in${own ? `, under ${own}` : ''}) and call finish_card from there; its head is what the done binds.`;
+  const todo = `Commit your work in your own worktree (the one you committed in${own ? `, under ${own}` : ''}) and call ${toolFor(ctx, 'finish_card')} from there; its head is what the done binds.`;
   let real: string;
   try { real = fs.realpathSync(cwd); } catch { real = path.resolve(cwd); }
   if (own && real !== own && !real.startsWith(own + path.sep)) return `${cwd} is outside your own scratch folder ${own}. ${todo}`;
@@ -485,14 +552,14 @@ const TESTS_DIR_PREFIX = 'test/';
  */
 function testsPrefixHead(cwd: string, sha: string): string {
   const ref = TRUNK_REFS.find((r) => git(cwd, ['rev-parse', '--verify', '--quiet', r]).ok);
-  const mb = ref ? git(cwd, ['merge-base', sha, ref]) : undefined;
-  if (!mb?.ok || !mb.out) return sha;
-  const commits = git(cwd, ['rev-list', '--reverse', `${mb.out}..${sha}`]);
+  const base = ref ? cardBase(cwd, ref, sha, (dir, args) => { const r = git(dir, args); return { status: r.ok ? 0 : 1, stdout: r.out }; }) : null;
+  if (!base) return sha;
+  const commits = git(cwd, ['rev-list', '--reverse', `${base}..${sha}`]);
   if (!commits.ok) return sha;
   let last = sha;
   let found = false;
   for (const c of commits.out.split('\n').filter(Boolean)) {
-    const diff = git(cwd, ['diff', '--name-only', mb.out, c]);
+    const diff = git(cwd, ['diff', '--name-only', base, c]);
     const paths = diff.out.split('\n').filter(Boolean);
     if (!diff.ok || !paths.length || !paths.every((p) => p.startsWith(TESTS_DIR_PREFIX))) break;
     last = c;
@@ -529,20 +596,6 @@ function git(cwd: string, args: string[]): { ok: boolean; out: string; raw: stri
   const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
   const raw = `${r.stdout ?? ''}${r.stderr ?? ''}`;
   return { ok: r.status === 0, out: raw.trim(), raw };
-}
-
-/** Porcelain rows as repo-relative paths (a rename counts as its new path). */
-export function dirtyPaths(cwd: string): string[] | undefined {
-  const r = git(cwd, ['status', '--porcelain', '-z', '--untracked-files=all']);
-  if (!r.ok) return undefined;
-  const parts = r.raw.split('\0').filter(Boolean);
-  const files: string[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    const row = parts[i];
-    if (!(row.startsWith('?? ') && isMountLink(cwd, row.slice(3)))) files.push(row.slice(3));
-    if (row[0] === 'R' || row[0] === 'C') i++;
-  }
-  return files;
 }
 
 function stagedPaths(cwd: string): string[] {
@@ -594,6 +647,12 @@ function receiptId(): string {
   return `edit-w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
 }
 
+/** Every string value inside a parsed message. */
+function stringsIn(v: unknown): string[] {
+  if (typeof v === 'string') return [v];
+  return v && typeof v === 'object' ? Object.values(v).flatMap(stringsIn) : [];
+}
+
 /** File the inbox messages that name the card, plus the listed ids; action-required ones stay for hive-ack --action. */
 function ackInbox(inboxDir: string, cardId: string, extra: string[]): { filed: number; kept: string[] } {
   const done = path.join(inboxDir, '.done');
@@ -606,9 +665,11 @@ function ackInbox(inboxDir: string, cardId: string, extra: string[]): { filed: n
     if (f.includes('/') || f.startsWith('.')) continue;
     let text = '';
     try { text = fs.readFileSync(path.join(inboxDir, f), 'utf8'); } catch { continue; }
-    if (!wanted.has(f) && !text.includes(cardId)) continue;
-    let actionRequired = false;
-    try { actionRequired = (JSON.parse(text) as { action_required?: unknown }).action_required === true; } catch { /* file it anyway */ }
+    let msg: unknown = text;
+    try { msg = JSON.parse(text); } catch { /* match the raw text, file it anyway */ }
+    // Parsed values, not the file: there a newline before the id reads as the letter n, part of the id.
+    if (!wanted.has(f) && !stringsIn(msg).some((v) => mentionsCardId(v, cardId))) continue;
+    const actionRequired = (msg as { action_required?: unknown } | null)?.action_required === true;
     if (actionRequired) { kept.push(f.replace(/\.json$/, '')); continue; }
     try {
       fs.mkdirSync(done, { recursive: true });
@@ -690,7 +751,7 @@ function finishReviewCard(args: Record<string, unknown>, ctx: WorkerToolContext,
   let review: unknown = args.review;
   if (typeof review === 'string') { try { review = JSON.parse(review); } catch { review = undefined; } }
   if (!review || typeof review !== 'object' || Array.isArray(review)) {
-    return refuse(`${cardId} is a review card: finish_card needs the review parameter, your typed review object {card, head, verdict, fixes, escalate, coverage, tokens, leftovers, reviewVerdicts}. Nothing was committed or sent.`);
+    return refuse(`${cardId} is a review card: ${toolFor(ctx, 'finish_card')} needs the review parameter, your typed review object {card, head, verdict, fixes, escalate, coverage, tokens, leftovers, reviewVerdicts}. Nothing was committed or sent.`);
   }
   const steps = cardSteps(src as never);
   const bad = reviewReportError(review, { steps: steps.length, titles: steps.map((x) => x.title) });
@@ -704,13 +765,28 @@ function finishReviewCard(args: Record<string, unknown>, ctx: WorkerToolContext,
   return asResponse(true, `review sent on ${cardId}; the harness closes the review card and records the verdict, or mails you the refusal`);
 }
 
+/** Why a hot file card cannot close as read-only: its session changed something, or what it started with is unknown. */
+async function readOnlyRefusal(ctx: WorkerToolContext, cardId: string): Promise<string | undefined> {
+  const card = readCard(ctx.hiveRoot, cardId).card;
+  const start = card?.hotFile?.start;
+  if (!start) return 'this card is read-only, and no start state was recorded for its session, so what the review changed cannot be told from what was already there. Tell the Boss (inform) so the card gets a fresh session';
+  const project = str(card.project);
+  const entry = project ? projectEntry(ctx.hiveRoot, project) : undefined;
+  const kind = (Object.keys(MERGE_KIND_PROJECT) as MergeKind[]).find((k) => MERGE_KIND_PROJECT[k] === project);
+  const base = entry?.ok ? entry.entry.base ?? (kind ? targetBranch(kind) : '') : '';
+  const changed = !entry?.ok || !entry.entry.repo ? `project ${project ?? '(none)'} has no repo to check`
+    : !base ? `project ${project} has no base branch`
+      : await changedSinceStart(entry.entry.repo, base, ctx.cwd, cardId, start);
+  return changed ? `this card is read-only; move the change to a bug card (${changed})` : undefined;
+}
+
 export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
   const cardId = str(args.cardId);
   const brief = str(args.brief);
   const summary = str(args.summary);
-  if (!cardId) return refuse('finish_card needs cardId');
-  if (!brief) return refuse('finish_card needs a brief: what was done, where, and how it was checked. Nothing was committed or sent.');
-  if (!summary) return refuse('finish_card needs a summary line. Nothing was committed or sent.');
+  if (!cardId) return refuse(`${toolFor(ctx, 'finish_card')} needs cardId`);
+  if (!brief) return refuse(`${toolFor(ctx, 'finish_card')} needs a brief: what was done, where, and how it was checked. Nothing was committed or sent.`);
+  if (!summary) return refuse(`${toolFor(ctx, 'finish_card')} needs a summary line. Nothing was committed or sent.`);
   const owedQuestion = parseOwedQuestion(args.owedQuestion);
   if (args.owedQuestion !== undefined && !owedQuestion) return refuse(`${OWED_QUESTION_SHAPE}. Nothing was committed or sent.`);
   const owed = owedQuestion ? { owedQuestion } : {};
@@ -721,7 +797,7 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   const heldTests = own !== undefined && Array.isArray(args.uncovered) && mayPatchHeldPiece(heldDoneOn(ctx.hiveRoot, cardId), ctx.agentId, readCard(ctx.hiveRoot, cardId).card?.assignee, ['testsReady']);
   if (own && !heldTests) return refuse(`${own}. Nothing was committed or sent.`);
   if (heldTests && (args.tokens !== undefined || args.owedQuestion !== undefined || args.claudeChange !== undefined)) return refuse(`${own}: only the testsReady your held done waits for goes through, so leave out tokens, owedQuestion and claudeChange. Nothing was committed or sent.`);
-  if (readCard(ctx.hiveRoot, cardId).card?.owedVerdictsFor) return refuse(`${cardId} needs no finish_card: record a verdict for every finding it lists, and Camp closes it when the last one lands. Nothing was sent.`);
+  if (readCard(ctx.hiveRoot, cardId).card?.owedVerdictsFor) return refuse(`${cardId} needs no ${toolFor(ctx, 'finish_card')} call: record a verdict for every finding it lists, and Camp closes it when the last one lands. Nothing was sent.`);
   if (readCard(ctx.hiveRoot, cardId).card?.reviewOf && isReviewer(ctx.hiveRoot, ctx.agentId)) return finishReviewCard(args, ctx, cardId, summary, brief);
   if (args.tokens !== undefined) {
     const err = tokensError(args.tokens) ?? ((args.tokens as { limeApproval?: unknown }).limeApproval !== undefined ? 'tokens.limeApproval is the harness\'s to write; leave it out' : undefined);
@@ -734,41 +810,52 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
     const err = Array.isArray(args.uncovered) ? 'claudeChange goes with the finished card, not the tests-only handoff' : claudeChangeShapeError(args.claudeChange);
     if (err) return refuse(`${err}. Nothing was committed or sent.`);
   }
-  const claude = args.claudeChange !== undefined ? { claudeChange: args.claudeChange } : {};
+  const hotFile = !!readCard(ctx.hiveRoot, cardId).card?.hotFile;
+  if (hotFile) {
+    if (args.paths !== undefined || Array.isArray(args.uncovered) || args.claudeChange !== undefined) return refuse('this card is read-only; it takes no paths, uncovered or claudeChange. Nothing was committed or sent.');
+    const why = await readOnlyRefusal(ctx, cardId);
+    if (why) return refuse(`${why}. Nothing was committed or sent.`);
+  }
 
-  const scratch = scratchFinish(ctx, cardId);
+  // A card fenced to ~/.claude is decided by its fence, before any worktree is looked for: its copy is a repo too.
+  const fenced = isClaudeConfigFence((readCard(ctx.hiveRoot, cardId).card as { fence?: unknown } | undefined)?.fence);
+  const copied = fenced && args.claudeChange === undefined && !Array.isArray(args.uncovered) ? copyChange(ctx, cardId, args.paths as string[] | undefined) : undefined;
+  if (copied && 'error' in copied) return refuse(`${copied.error}. Nothing was committed or sent.`);
+  const claudeChange = copied?.change ?? args.claudeChange;
+  const claude = claudeChange !== undefined ? { claudeChange } : {};
+  const sentChange = copied ? ` ~/.claude change: ${copied.change.paths.join(', ') || 'none'}.${copied.left.length ? ` Left out, still in your copy: ${copied.left.join(', ')}.` : ''}` : '';
+
+  const copyTests = fenced && Array.isArray(args.uncovered);
+  const scratch = copyTests ? { how: 'worktree' as const } : fenced || hotFile ? { how: 'none' as const } : scratchFinish(ctx, cardId, !!(claudeChange as ClaudeChangeArg | undefined)?.paths?.length);
   if (scratch.how === 'refuse') return refuse(`${scratch.reason}. Nothing was committed or sent.`);
+  // A hot file review takes the no-repo path from any cwd once its project repo is shown unchanged.
   if (scratch.how === 'none' || scratch.how === 'outside') {
     if (Array.isArray(args.uncovered)) return refuse('uncovered sends tests-ready, which needs a git branch; this card has none. Nothing was committed or sent.');
-    if (Array.isArray(args.paths) && args.paths.length) return refuse(`paths names files to commit, but ${ctx.cwd} is not a git worktree. Commit them in their own repo on a branch named <agent>/${cardId}, or leave paths out when there is nothing to commit. Nothing was committed or sent.`);
+    if (!copied && Array.isArray(args.paths) && args.paths.length) return refuse(`paths names files to commit, but ${ctx.cwd} is not a git worktree. Commit them in their own repo on a branch named <agent>/${cardId}, or leave paths out when there is nothing to commit. Nothing was committed or sent.`);
     // Commits Camp cannot merge go to the Boss as a decision: that holds the card open and skips the review whose accept would close it unmerged.
     const commits = scratch.how === 'outside' ? scratch.work.map((w) => `${w.branch} @ ${w.head} in ${w.repo} (into ${w.base})`).join('; ') : '';
+    const liveClaude = commits ? gitDirOf(claudeConfigDir(), git) : undefined;
+    const onClaude = scratch.how === 'outside' && scratch.work.some((w) => w.gitDir === liveClaude);
     // That decision skips the review a claudeChange needs, so one done cannot carry both.
     if (commits && args.claudeChange !== undefined) return refuse(`claudeChange cannot go with unmerged commits (${commits}): move them into claudeChange and delete the branch, or message the Boss about the branch first. Nothing was committed or sent.`);
-    const doneFields = commits ? { needsBossDecision: { q: `Merge by hand, then close ${cardId}: ${commits}` } } : { noRepo: true };
-    const doneLine = commits ? `Unmerged commits outside the card's project repo, for the Boss to merge by hand: ${commits}.` : 'No repo work; closes with merge:false.';
+    const doneFields = commits ? { needsBossDecision: { q: `${onClaude ? 'No branch merges into ~/.claude: ask Lime with ask_lime claude-config for those commits and merge any others by hand' : 'Merge by hand'}, then close ${cardId}: ${commits}` } } : { noRepo: true };
+    const doneLine = commits ? `Unmerged commits outside the card's project repo, for the Boss to ${onClaude ? 'land' : 'merge by hand'}: ${commits}.` : 'No repo work; closes with merge:false.';
     const noRepoPatch = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: { id: cardId, brief, result: summary, keepPriorResult: true, ...(args.tokens !== undefined ? { tokens: args.tokens } : {}) } };
     const noRepoFile = queue(outboxDir, `patch-${cardId}`, noRepoPatch);
     const noRepoPatched = await awaited('patch_card', noRepoPatch, noRepoFile, opts);
     if (noRepoPatched.isError) return briefRefusal('', noRepoPatched);
     const noRepoTests = str(args.testsRun);
-    const noRepoDone = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, ...owed, ...claude, ...doneFields, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: [summary, doneLine, ...(noRepoTests ? [`Tests: ${noRepoTests}`] : []), 'Brief is on the card.'].join('\n') }, opts);
+    const noRepoDone = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, ...owed, ...claude, ...doneFields, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: [summary, hotFile ? 'Read-only review; closes with merge:false.' : doneLine, ...(noRepoTests ? [`Tests: ${noRepoTests}`] : []), 'Brief is on the card.'].join('\n') }, opts);
     if (noRepoDone.refused) return noRepoDone.refused;
     const noRepoAck = ackInbox(inboxDir, cardId, Array.isArray(args.ack) ? (args.ack as unknown[]).filter((a): a is string => typeof a === 'string') : []);
-    const sent = commits ? `brief written; ${doneSentLine(noRepoDone.held)}; the Boss merges by hand: ${commits}` : `no repo work; brief written; ${doneSentLine(noRepoDone.held)} (closes with no merge)`;
+    const sent = commits ? `brief written; ${doneSentLine(noRepoDone.held)}; the Boss ${onClaude ? 'lands them' : 'merges by hand'}: ${commits}` : copied ? `brief written; ${doneSentLine(noRepoDone.held)}.${sentChange} Camp applies it after the review and Lime's yes` : `no repo work; brief written; ${doneSentLine(noRepoDone.held)} (closes with no merge)`;
     return asResponse(true, `${sent}; ${noRepoAck.filed} inbox notice(s) filed${noRepoAck.kept.length ? `; action-required kept (hive-ack <id> --action): ${noRepoAck.kept.join(', ')}` : ''}.`);
   }
-  const bound = cardWorktree(ctx, cardId);
-  if (bound.error) return refuse(`${bound.error}. Nothing was committed or sent.`);
+  const bound = copyTests ? copyTestsWorktree(ctx, cardId) : cardWorktree(ctx, cardId);
+  if (bound.error !== undefined) return refuse(`${bound.error}. Nothing was committed or sent.`);
   const cwd = bound.cwd;
   const branch = git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (!branch.ok) return refuse(`${cwd} is not a git worktree: ${branch.out}`);
-  const typed = readCard(ctx.hiveRoot, cardId).card;
-  if (!branchCarries(branch.out, cardId) && branch.out !== bound.branch && branch.out !== typed?.branch && branch.out !== typed?.resolvedBranch && branch.out !== typed?.testsReady?.branch) {
-    // Only a card naming no branch gets here; the session folder may hold another card's work, so it is not switched.
-    const repo = (typed?.project ? projectEntry(ctx.hiveRoot, typed.project) : undefined);
-    return refuse(`${noCardWorktree(ctx, cardId, (repo?.ok && repo.entry.repo) || cwd, `${cwd} is on ${branch.out}, which is not ${cardId}'s branch`)}. Nothing was committed or sent.`);
-  }
   const dirty = dirtyPaths(cwd);
   if (!dirty) return refuse('git status failed in the worktree');
   const named = new Set([...((args.paths as string[] | undefined) ?? []), ...stagedPaths(cwd)]);
@@ -832,15 +919,20 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
 
 export async function patchMyCard(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
   const unknown = Object.keys(args).filter((k) => !(WORKER_PATCH_FIELDS as readonly string[]).includes(k));
-  if (unknown.length) return refuse(`patch_my_card has no field ${unknown.join(', ')}; fields: ${WORKER_PATCH_FIELDS.join(', ')}`);
+  if (unknown.length) return refuse(`${toolFor(ctx, 'patch_my_card')} has no field ${unknown.join(', ')}; fields: ${WORKER_PATCH_FIELDS.join(', ')}`);
   const id = str(args.id);
-  if (!id) return refuse('patch_my_card needs id');
+  if (!id) return refuse(`${toolFor(ctx, 'patch_my_card')} needs id`);
   const own = ownCardError(ctx, id, true);
   const sentFields = Object.keys(args).filter((k) => k !== 'id' && args[k] !== undefined);
-  if (own && !mayPatchHeldPiece(heldDoneOn(ctx.hiveRoot, id), ctx.agentId, readCard(ctx.hiveRoot, id).card?.assignee, sentFields)) return refuse(own);
+  if (own) {
+    const card = readCard(ctx.hiveRoot, id).card;
+    const mayPatch = mayPatchHeldPiece(heldDoneOn(ctx.hiveRoot, id), ctx.agentId, card?.assignee, sentFields)
+      || (!!card && confirmsReleasedHold(card as Record<string, unknown>, ctx.agentId, sentFields));
+    if (!mayPatch) return refuse(own);
+  }
   const body: Record<string, unknown> = { id };
   if (args.status !== undefined) {
-    if (typeof args.status !== 'string' || !WORKER_STATUSES.includes(args.status)) return refuse(`status must be one of ${WORKER_STATUSES.join(', ')}: Camp closes a card after review and merge (finish_card sends your done)`);
+    if (typeof args.status !== 'string' || !WORKER_STATUSES.includes(args.status)) return refuse(`status must be one of ${WORKER_STATUSES.join(', ')}: Camp closes a card after review and merge (${toolFor(ctx, 'finish_card')} sends your done)`);
     body.status = args.status;
   }
   for (const k of ['notesAppend', 'brief', 'briefAppend', 'result'] as const) {
@@ -873,8 +965,8 @@ export async function patchMyCard(args: Record<string, unknown>, ctx: WorkerTool
     }
     body.waitingOn = args.waitingOn;
   }
-  for (const f of ['symptomCheck', 'cannotReproduce'] as const) if (args[f] !== undefined) body[f] = args[f];
-  if (Object.keys(body).length === 1) return refuse('patch_my_card has nothing to change: give at least one field besides id');
+  for (const f of ['symptomCheck', 'cannotReproduce', 'ruleCheck'] as const) if (args[f] !== undefined) body[f] = args[f];
+  if (Object.keys(body).length === 1) return refuse(`${toolFor(ctx, 'patch_my_card')} has nothing to change: give at least one field besides id`);
   const payload = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body };
   const file = queue(ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox'), `patch-${id}`, payload);
   return awaited('patch_card', payload, file, opts);
@@ -882,16 +974,16 @@ export async function patchMyCard(args: Record<string, unknown>, ctx: WorkerTool
 
 export async function informTool(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
   const outboxDir = ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox');
-  if (str(args.act) && str(args.act) !== 'inform') return refuse('inform sends act inform only; work reaches an agent as a card');
+  if (str(args.act) && str(args.act) !== 'inform') return refuse(`${toolFor(ctx, 'inform')} sends act inform only; work reaches an agent as a card`);
   const sent = sendMsg({ to: str(args.to) ?? '', act: 'inform', subject: str(args.subject) ?? '', body: str(args.body) ?? '', hiveRoot: ctx.hiveRoot, agentId: ctx.agentId, outboxDir });
-  if (!sent.ok) return refuse(sent.error ?? 'inform refused');
+  if (!sent.ok) return refuse(sent.error ?? 'the message was refused');
   return asResponse(true, `queued inform to ${str(args.to)}`);
 }
 
 /** Card 3530: queue a friction report for the harness, which writes the ledger row. */
 export function reportFrictionTool(args: Record<string, unknown>, ctx: WorkerToolContext): McpToolResponse {
   const what = str(args.what);
-  if (!what) return refuse('report_friction needs what: one line on what got in the way; nothing was queued');
+  if (!what) return refuse(`${toolFor(ctx, 'report_friction')} needs what: one line on what got in the way; nothing was queued`);
   const card = str(args.card) ?? '';
   const expected = str(args.expected) ?? '';
   queue(ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox'), 'friction', { to: 'harness', act: FRICTION_ACT, subject: `friction ${card}`.trim(), body: { card, what, expected } });
@@ -899,10 +991,10 @@ export function reportFrictionTool(args: Record<string, unknown>, ctx: WorkerToo
 }
 
 export async function reviewVerdictTool(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
-  if (!isReviewer(ctx.hiveRoot, ctx.agentId)) return refuse('review_verdict is for the reviewer agent; other agents do not set merge-review verdicts');
+  if (!isReviewer(ctx.hiveRoot, ctx.agentId)) return refuse(`${toolFor(ctx, 'review_verdict')} is for the reviewer agent; other agents do not set merge-review verdicts`);
   const finding = str(args.finding);
   const verdict = str(args.verdict);
-  if (!finding || !verdict) return refuse('review_verdict needs finding and verdict');
+  if (!finding || !verdict) return refuse(`${toolFor(ctx, 'review_verdict')} needs finding and verdict`);
   const card = str(args.card);
   const outOfScope = str(args.outOfScope);
   const value = card || args.missed === true
@@ -916,7 +1008,7 @@ export async function reviewVerdictTool(args: Record<string, unknown>, ctx: Work
 }
 
 export async function vaultPassTool(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
-  if (keeperOf(ctx.hiveRoot) !== ctx.agentId) return refuse('vault_pass is for the vault keeper; other agents put what they learn on their card');
+  if (keeperOf(ctx.hiveRoot) !== ctx.agentId) return refuse(`${toolFor(ctx, 'vault_pass')} is for the vault keeper; other agents put what they learn on their card`);
   const check = vaultPassRequest({ id: args.id, verdict: args.verdict });
   if (!check.ok) return refuse(`${check.error}; nothing was queued`);
   const payload = { to: 'harness', act: VAULT_PASS_ACT, subject: `vault pass ${check.id}`, receiptId: receiptId(), body: { id: check.id, verdict: check.verdict } };
@@ -933,7 +1025,7 @@ function swapOwn(a: Record<string, unknown>, ctx: WorkerToolContext): McpToolRes
 }
 
 export async function visualVerdictTool(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
-  if (!isVisualReviewer(ctx.hiveRoot, ctx.agentId)) return refuse('visual_verdict is only for visual reviewer agents (e.g. Snivy)');
+  if (!isVisualReviewer(ctx.hiveRoot, ctx.agentId)) return refuse(`${toolFor(ctx, 'visual_verdict')} is only for visual reviewer agents (e.g. Snivy)`);
   const check = visualVerdictRequest(args);
   if (!check.ok) return refuse(`${check.error}; nothing was queued`);
   const payload = { to: 'harness', act: VISUAL_VERDICT_ACT, subject: `visual verdict ${check.id}`, receiptId: receiptId(), body: (({ ok: _ok, ...verdict }) => verdict)(check) };
@@ -945,7 +1037,7 @@ export async function handleWorkerToolCall(name: string, args: Record<string, un
   try {
     const gone = name === 'finish_card' || name === 'patch_my_card' ? sessionFolderGone(ctx.cwd) : undefined;
     if (gone) return refuse(gone);
-    switch (name) {
+    switch (name as CampToolName) {
       case 'finish_card': return await finishCard(args, ctx, opts);
       case 'patch_my_card': return await patchMyCard(args, ctx, opts);
       case 'inform': return await informTool(args, ctx, opts);

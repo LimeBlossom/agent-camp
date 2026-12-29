@@ -34,7 +34,7 @@ const { HiveManager } = loadTs('src/main/hive.ts');
 const { HookServer } = loadTs('src/main/hooks.ts');
 
 const BASE = { dependsOn: [], createdAt: '2026-12-21T00:00:00Z', project: 'PokeCamp' };
-const stopText = (id) => `card ${id} is still doing: send finish_card with your result, or tell boss what blocks it`;
+const stopText = (id) => `card ${id} is still doing: send mcp__camp__finish_card with your result, or tell boss what blocks it`;
 const doing = (id, extra = {}) => ({ id, title: 'Card ' + id, assignee: 'w1', status: 'doing', ...BASE, ...extra });
 
 async function floor(t, cards = [doing('A')]) {
@@ -154,6 +154,42 @@ test('a failed finish_card (done refused on a card the sender does not hold) lea
   const f = await floor(t, [doing('A'), doing('Z', { assignee: 'w2' })]);
   await f.send('w1', { to: 'god-1', act: 'done', cardId: 'Z', subject: 'Z done', body: 'Done.' });
   assert.deepEqual(f.entries(), []);
+  blocked(await f.stop(), 'A');
+});
+
+// --- A done Camp holds (precheck, size, typecheck, ff-merge) is finished work: it covers its own card ---
+
+const holdDone = (f, cardId, agent = 'w1') => {
+  const dir = path.join(f.hive.agentDir(agent), 'outbox');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `1798134088268-000003-done-${cardId}.json`);
+  fs.writeFileSync(file, JSON.stringify({ to: 'god-1', act: 'done', cardId, subject: cardId + ' done', body: 'Done.' }), 'utf8');
+  return file;
+};
+
+test('a doing card whose done waits in precheck does not block the Stop', async (t) => {
+  const f = await floor(t);
+  holdDone(f, 'A');
+  await passes(await f.stop(), f);
+});
+
+test('a pending done for card A does not cover doing card B', async (t) => {
+  const f = await floor(t, [doing('A'), doing('B')]);
+  holdDone(f, 'A');
+  blocked(await f.stop(), 'B');
+});
+
+test("another agent's pending done covers nothing", async (t) => {
+  const f = await floor(t);
+  await f.hive.ensureAgent({ id: 'w2', name: 'Other', provider: 'claude', cwd: f.home });
+  holdDone(f, 'A', 'w2');
+  blocked(await f.stop(), 'A');
+});
+
+test('a refused done (renamed away from .json) still blocks the Stop', async (t) => {
+  const f = await floor(t);
+  const file = holdDone(f, 'A');
+  fs.renameSync(file, file + '.refused');
   blocked(await f.stop(), 'A');
 });
 

@@ -92,7 +92,7 @@ export function capInfraHold(this: HiveManager, card: HiveTask, action: ApproveA
   this.appendLog({ kind: 'merge-infra-hold-dropped', id: card.id, why: 'cap', cause: h.cause, attempts: h.attempts });
   this.appendLog({ kind: 'approved-merge-exception', id: card.id, branch: action.branch, target: action.target, reason });
   this.patchTask(card.id, { ...notePatch(this, card.id, `Lime approved; harness did not merge: ${reason}`), approveAction: undefined } as Partial<Omit<HiveTask, 'id'>>);
-  this.routeReviewWait(card.id, { cause: 'infra-hold-cap', reason: `Lime approved, but the harness did not merge: ${reason}` });
+  this.routeReviewWait(card.id, { cause: 'infra-hold-cap', reason: `Lime approved, but the harness did not merge: ${reason}`, told: true });
   this.mailBossAnswer(card, action.q ?? '', answer, bossExceptionNote(action, reason), false, true);
   return { assignee: null, boss: true };
 }
@@ -221,7 +221,7 @@ export function resumeApprovedMerges(this: HiveManager): void {
       const tip = resolveBranchTip(action.worktree, action.branch);
       if (tip && !tip.startsWith(action.head.toLowerCase()) && t.reviewPassed?.head === tip && t.review?.by) continue;
       // The Boss dispatches a pick between options, and a head sent back since is the worker's.
-      if (bossAskedOptions(t, action.q ?? '', godId) || coversSentBack(this, t, action.head, action.worktree)) continue;
+      if (bossAskedOptions(t, action.q ?? '', answer, godId) || coversSentBack(this, t, action.head, action.worktree)) continue;
       const gated = this.infraRetryGate(t, action);
       if (!gated) continue;
       this.appendLog({ kind: 'approved-merge-resumed', id, branch: gated.action.branch, head: gated.action.head });

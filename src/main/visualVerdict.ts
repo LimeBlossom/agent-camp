@@ -9,11 +9,13 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { isArtCard } from '../shared/workKind';
+import { hasLookStep, isArtCard } from '../shared/workKind';
 import { approveAsked } from '../shared/approveAsked';
 import { isVisualAskText } from '../shared/visualAsk';
-import { approvalSourceOf } from './bossHoldRouting';
+import { videoMimeForPath } from '../shared/imageTypes';
+import { approvalReviewMedia, approvalSourceOf, askNeedsMedia } from './bossHoldRouting';
 import { GENERATED_PATHSPEC, git as approvedGit } from './approvedMerge';
+import { cardBase } from './cardRange';
 import { compareRebase } from './cleanRebase';
 
 export const VISUAL_VERDICT_ACT = 'visual-verdict';
@@ -114,13 +116,16 @@ const NAMED_FILES_MAX = 3;
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
 
+/** Output cap for one git call. A branch with thousands of commits lists more than spawnSync's 1 MiB default. */
+const GIT_OUTPUT_MAX_BUFFER = 64 * 1024 * 1024;
+
 function runGit(cwd: string, args: string[], gitCmd?: VisualGitRunner): { ok: boolean; out: string } {
   if (gitCmd) {
     const r = gitCmd(cwd, args);
     if ('ok' in r) return { ok: !!r.ok, out: String(r.out ?? '').trim() };
     return { ok: r.status === 0, out: String(r.stdout ?? '').trim() };
   }
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 15_000, maxBuffer: GIT_OUTPUT_MAX_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] });
   return { ok: !r.error && r.status === 0, out: String(r.stdout ?? '').trim() };
 }
 
@@ -241,6 +246,29 @@ export function commitTimestampMs(repo: string, sha: string, gitCmd?: VisualGitR
   return Number.isFinite(ms) ? ms : null;
 }
 
+/** Earliest committer time (epoch ms) among the branch's own commits whose tree equals `tip`'s tree, or null. The branch's own commits are `tip ^target` (its reflog rows that `target` does not hold included, for rebased or amended predecessors). A remade commit with the same files shows the same code, so an image of those files bounds from the first commit, not the remade one. Commits on `target` never bound, so a revert back to the base tree keeps the head's own time. Null when `branch`, `tip` or `target` is unset, when `target` does not resolve, or on any git error: the caller then uses the head's own time, which only refuses a picture that can be retaken. */
+export function sameTreeCommitMs(repo: string, branch: string, tip: string, gitCmd?: VisualGitRunner, target?: string): number | null {
+  if (!repo || !branch || !tip || !target) return null;
+  const fmt = '--format=%H %T %cI';
+  const parse = (out: string) => out.split('\n').map((line) => line.trim().split(' ')).filter((parts) => parts.length === 3);
+  if (!runGit(repo, ['rev-parse', '--verify', '--quiet', `${target}^{commit}`], gitCmd).ok) return null;
+  const ancestors = runGit(repo, ['log', fmt, tip, `^${target}`], gitCmd);
+  if (!ancestors.ok || !ancestors.out) return null;
+  const reflog = runGit(repo, ['log', '-g', fmt, `refs/heads/${branch}`], gitCmd);
+  let reflogRows = reflog.ok && reflog.out ? parse(reflog.out) : [];
+  if (reflogRows.length) {
+    const kept = runGit(repo, ['rev-list', '--no-walk', ...reflogRows.map((parts) => parts[0]), '--not', target], gitCmd);
+    if (!kept.ok) return null;
+    const keep = new Set(kept.out.split('\n'));
+    reflogRows = reflogRows.filter((parts) => keep.has(parts[0]));
+  }
+  const rows = [...parse(ancestors.out), ...reflogRows];
+  const headRow = rows.find((parts) => parts[0] === tip);
+  if (!headRow) return null;
+  const times = rows.filter((parts) => parts[1] === headRow[1]).map((parts) => Date.parse(parts[2])).filter((ms) => Number.isFinite(ms));
+  return times.length ? Math.min(...times) : null;
+}
+
 /** SHA-256 hex digest of a file on disk, or null when unreadable. */
 export function sha256File(filePath: string, readFile: (p: string) => Buffer = (p) => fs.readFileSync(p)): string | null {
   try {
@@ -288,17 +316,63 @@ export function cardHasMergeSource(card: Raw): boolean {
     || (isRaw(card.testsReady) && !!str(card.testsReady.branch));
 }
 
-/** True when `card` needs a valid Snivy visual PASS at its current head before a merge ask or done-with-merge.
- *  Fails closed (returns true) if git diff errors on a merge source. */
+/** True when `card` has a merge a visual PASS can be tied to: not dropped, and a branch or head is named. */
+function hasMergeToJudge(card: Raw, source: VisualMergeSource | undefined): boolean {
+  return card.merge !== false && !!(source?.branch || source?.head || str(card.branch));
+}
+
+/** True when git shows `source` already on its target. A merge git cannot judge is not landed. */
+function hasLanded(source: VisualMergeSource, gitCmd?: VisualGitRunner): boolean {
+  const repo = str(source.repo) || str(source.worktree);
+  const head = str(source.head) || str(source.branch);
+  const target = str(source.target);
+  return !!(repo && head && target) && runGit(repo, ['merge-base', '--is-ancestor', head, target], gitCmd).ok;
+}
+
+export interface MergeAskLook {
+  /** The ask waits for a Snivy PASS at the current head. */
+  needsPass: boolean;
+  /** The ask is refused when it would carry no picture or video. A video step with no merge to judge does not count. */
+  needsMedia: boolean;
+  /** The ask embeds the review media: owed, or named on a merge:false card, which owes none but still shows it. */
+  attach: boolean;
+  /** Videos the ask would embed that the phone view cannot play: the card goes back to its worker. */
+  unplayable: string[];
+  /** What an ask with no media says about it: there is nothing to look at, or a merge:false card's look step left no file. */
+  noMediaLine?: string;
+  /** The review media that exists, which the ask embeds. */
+  images: string[];
+  videos: string[];
+}
+
+/** What a merge ask with no media says, so a visual card that slipped through shows at once. */
+const NOTHING_TO_LOOK_AT = 'Nothing to look at: no sign of a visible change. The card has no art or video step, and its brief and result name no picture or video file that exists.';
+const NO_FILE_NAMED = 'No picture: the card has an art or video step, but its brief and result name no picture or video file that exists.';
+
+/** The one decision on what a merge ask to Lime must show: ask_lime's on_approve, the harness's approval hand-off and
+ *  its media embed all read it. Every rule of cardNeedsVisualVerdict applies, plus two signals that hold for asks only:
+ *  an art or video step, and review media named in the brief or result (a bug fix's proof clip counts too). Those two need
+ *  a PASS only while `source`, the merge the caller found, is still to land: with none, the hold is a document. */
+export function mergeAskLook(card: Raw, source: VisualMergeSource | undefined, hiveRoot: string, gitCmd?: VisualGitRunner): MergeAskLook {
+  const { images, videos } = approvalReviewMedia(card as Raw & { id: string }, hiveRoot, (p) => fs.existsSync(p));
+  const lookStep = hasLookStep(card);
+  const showsMedia = images.length + videos.length > 0;
+  const needsPass = ((lookStep || showsMedia) && !!source && hasMergeToJudge(card, source) && !hasLanded(source, gitCmd))
+    || cardNeedsVisualVerdict(card, source, gitCmd);
+  const needsMedia = needsPass || askNeedsMedia(card);
+  const attach = needsMedia || card.merge === false;
+  const unplayable = attach ? videos.filter((p) => !videoMimeForPath(p)) : [];
+  const noMediaLine = !lookStep && !showsMedia ? NOTHING_TO_LOOK_AT : card.merge === false && !showsMedia ? NO_FILE_NAMED : undefined;
+  return { needsPass, needsMedia, attach, unplayable, noMediaLine, images, videos };
+}
+
+/** True when `card` needs a valid Snivy visual PASS at its current head before done-with-merge or a merge lands.
+ *  An ask to Lime asks mergeAskLook instead. Fails closed (returns true) if git diff errors on a merge source. */
 export function cardNeedsVisualVerdict(card: Raw, source?: VisualMergeSource, gitCmd?: VisualGitRunner): boolean {
-  if (card.merge === false) return false;
   const effSource = source ?? approvalSourceOf(card);
-  const hasMergeSource = !!(effSource?.branch || effSource?.head || str(card.branch));
-  if (isArtCard(card)) {
-    // Review-only art card with no merge source goes to the Boss on close, not through the merge visual gate.
-    return hasMergeSource;
-  }
-  if (!hasMergeSource) return false;
+  // Review-only art card with no merge source goes to the Boss on close, not through the merge visual gate.
+  if (!hasMergeToJudge(card, effSource)) return false;
+  if (isArtCard(card)) return true;
   if (cardHasPriorImageAsk(card)) return true;
   const repo = str(effSource?.repo) || str(effSource?.worktree);
   const target = str(effSource?.target);
@@ -306,8 +380,13 @@ export function cardNeedsVisualVerdict(card: Raw, source?: VisualMergeSource, gi
   // A missing repo lands no merge: the merge path reports that failure itself (to the Boss), so the diff rule does not apply.
   if (repo && !fs.existsSync(repo)) return false;
   if (repo && target && ref) {
-    const diff = runGit(repo, ['diff', '--name-only', `${target}...${ref}`], gitCmd);
+    const base = cardBase(repo, target, ref, (cwd, args) => {
+      const r = runGit(cwd, args, gitCmd);
+      return { status: r.ok ? 0 : 1, stdout: r.out };
+    });
     // Infra-unknown: fail closed so an asset-touching code card cannot bypass the visual gate on git error.
+    if (!base) return true;
+    const diff = runGit(repo, ['diff', '--name-only', base, ref], gitCmd);
     if (!diff.ok) return true;
     return diff.out.split('\n').some((line) => PLAYER_VISIBLE_ASSET_RE.test(line.trim()));
   }
@@ -351,8 +430,8 @@ function carryRefusal(judged: string, tip: string, source: VisualMergeSource | u
     const r = approvedGit(repo, args);
     return r.status === 0 ? r.stdout : null;
   };
-  const oldBase = read(['merge-base', target, judged])?.trim();
-  const newBase = read(['merge-base', target, tip])?.trim();
+  const oldBase = cardBase(repo, target, judged, approvedGit);
+  const newBase = cardBase(repo, target, tip, approvedGit);
   if (!oldBase || !newBase) return { reason: `the base of the branch on ${target} cannot be read` };
   const changed = (from: string, to: string): string[] | null =>
     read(['diff', '--name-only', '-z', '--no-renames', from, to, ...UNDRAWN_PATHSPEC])?.split('\0').filter(Boolean) ?? null;

@@ -159,6 +159,12 @@ test('a saved focus survives a restart and the pool plans with it on its first p
 
 // ---- phone page ----
 
+test('phone page shows why the focused project cannot start', async () => {
+  const note = 'No pool worker takes WWR, so its cards will not start.';
+  const p = await page(state({ ...set('WWR'), note }));
+  assert.match(p.main.textContent, /No pool worker takes WWR/);
+});
+
 const state = (projectFocus) => ({ live: true, asks: [], board: [], agents: [], mergeProgress: [], projectFocus });
 const set = (focus) => ({ focus, projects: PROJECTS });
 const focusSelect = (p) => p.main.all((n) => n.tagName === 'SELECT' && n.dataset.key === 'project-focus')[0];

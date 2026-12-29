@@ -114,7 +114,6 @@ function parkable(s: WorkerStatus): boolean {
  *  these by hand, so "Wrap Up Ack" must count as well as the canonical
  *  WRAP-UP-ACK the brief asks for. The old CLOSING-TIME names still count: agent
  *  memory.md files from before the 2026-10-21 rename use them. */
-const ACK_RE = /(?:CLOSING[-_\s]*TIME|WRAP[-_\s]*UP)[-_\s]*ACK/i;
 const COMPLETE_RE = /(?:CLOSING[-_\s]*TIME|WRAP[-_\s]*UP)[-_\s]*COMPLETE/i;
 
 export const SHUTDOWN_ORDER_RE = /^\s*(?:CLOSING[-_\s]*TIME|WRAP[-_\s]*UP)\b/i;
@@ -152,7 +151,7 @@ export class ClosingTimeController {
   private resumable = new Set<string>();
   private timeoutTimer: NodeJS.Timeout | null = null;
   private teardownTimer: NodeJS.Timeout | null = null;
-  private godWatch: NodeJS.Timeout | null = null;
+  private processWatch: NodeJS.Timeout | null = null;
 
   constructor(
     private hive: HiveManager,
@@ -216,10 +215,11 @@ export class ClosingTimeController {
     try { raw = this.workerStatus?.(id); } catch { raw = undefined; }
     const known = raw && typeof raw === 'object' ? raw : undefined;
     const agent = this.hive.registry().agents[id];
-    if (agent?.archived) return { ...known, canAnswer: false, reason: 'archived' };
+    // Before the archived check: a process exit also archives its agent, and its cards must still be parked.
     if (!(live ?? new Set(this.getLiveAgentIds())).has(id)) {
       return { ...known, canAnswer: false, dead: true, reason: 'no live process' };
     }
+    if (agent?.archived) return { ...known, canAnswer: false, reason: 'archived' };
     if (known?.canAnswer === false && known.dead) return known;
     if (!known?.provider && agent?.cwdValid === false) return { ...known, canAnswer: false, dead: true, reason: 'invalid working directory (cwd)' };
     if (raw === true) return { canAnswer: false, reason: 'out of usage quota' };
@@ -263,12 +263,15 @@ export class ClosingTimeController {
     return [...this.workers].filter((id) => !this.acked.has(id) && !reg.agents[id]?.archived && this.statusOf(id, live).canAnswer);
   }
 
-  /** Excuse every un-ACKed worker that cannot answer; true when any was newly excused. */
-  private excuseUnanswerable(): boolean {
+  /** Excuse every un-ACKed worker that cannot answer; true when any was newly excused.
+   *  `only` narrows it to those ids, so a worker not named there (stalled, quota-held, idle)
+   *  keeps until the deadline to ACK. */
+  private excuseUnanswerable(only?: ReadonlySet<string>): boolean {
     const live = new Set(this.getLiveAgentIds());
     let any = false;
     for (const id of this.workers) {
       if (this.acked.has(id)) continue;
+      if (only && !only.has(id)) continue;
       const s = this.statusOf(id, live);
       if (s.canAnswer) continue;
       this.excuse(id, s, parkable(s));
@@ -443,12 +446,18 @@ export class ClosingTimeController {
     return true;
   }
 
+  /** A worker's inform goes to the dispatcher (Pichu); a request, query or propose goes to the god. Either lane counts. */
+  private bossReached(targets: string[]): boolean {
+    const dispatcher = this.hive.dispatcherId?.() ?? null;
+    return targets.includes(this.godId) || (dispatcher !== null && targets.includes(dispatcher));
+  }
+
   /** Router observer — called by the hive for every routed message. */
   onRouted(msg: HiveMessage, targets: string[]): void {
     if (!this.active || this.concluded) return;
     // A worker reporting in. Counted only for known workers, and only when the
     // ACK actually reached the god (not e.g. a stray broadcast echo).
-    if (ACK_RE.test(msg.subject) && this.workers.has(msg.from) && targets.includes(this.godId)) {
+    if (isWrapUpAck(msg.subject) && this.workers.has(msg.from) && this.bossReached(targets)) {
       if (!this.acked.has(msg.from)) {
         this.acked.add(msg.from);
         this.emitState('progress');
@@ -500,12 +509,23 @@ export class ClosingTimeController {
 
   private armTimeout(): void {
     if (this.timeoutTimer) clearTimeout(this.timeoutTimer);
-    // An orchestrator with no live process can never send COMPLETE: excuse it
-    // (like a worker with no process) and close instead of waiting out the deadline.
-    if (this.godWatch) clearInterval(this.godWatch);
-    this.godWatch = setInterval(() => {
+    // A process that ended mid-run can never answer. A worker is excused and its cards parked;
+    // an orchestrator can never send COMPLETE, so the floor closes instead of waiting out the deadline.
+    if (this.processWatch) clearInterval(this.processWatch);
+    // A terminal restart kills and respawns under the same id, so a worker counts as gone
+    // only when two ticks in a row find no process.
+    let missedLastTick = new Set<string>();
+    this.processWatch = setInterval(() => {
       if (!this.active || this.concluded) return;
-      if (new Set(this.getLiveAgentIds()).has(this.godId)) return;
+      const live = new Set(this.getLiveAgentIds());
+      const missing = new Set([...this.workers].filter((id) => !live.has(id)));
+      const gone = new Set([...missing].filter((id) => missedLastTick.has(id)));
+      missedLastTick = missing;
+      if (this.excuseUnanswerable(gone)) {
+        this.emitState('progress');
+        if (this.resumable.has(this.godId) && this.answerablePending().length === 0) { this.conclude(); return; }
+      }
+      if (live.has(this.godId)) return;
       try { this.hive.appendLog({ kind: 'closing-time-orchestrator-gone', godId: this.godId }); } catch { /* best-effort */ }
       this.conclude();
     }, 2_000);
@@ -522,7 +542,7 @@ export class ClosingTimeController {
   private cleanup(): void {
     if (this.timeoutTimer) { clearTimeout(this.timeoutTimer); this.timeoutTimer = null; }
     if (this.teardownTimer) { clearTimeout(this.teardownTimer); this.teardownTimer = null; }
-    if (this.godWatch) { clearInterval(this.godWatch); this.godWatch = null; }
+    if (this.processWatch) { clearInterval(this.processWatch); this.processWatch = null; }
     this.active = false;
   }
 

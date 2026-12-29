@@ -75,6 +75,7 @@ export interface CampHoldSources {
   queuedBranchCards?: ReadonlyMap<string, { cardId: string }>;
   openReviewCardsOf?: (cardId: string) => readonly unknown[];
   doneHeld?: (agentId: string, cardId: string) => boolean;
+  heldOffId?: (cardId: string) => boolean;
 }
 
 /** Card ids whose next move belongs to Camp (not the worker): the stall ladder neither nudges nor mails the Boss for them. */
@@ -85,7 +86,7 @@ export function campHeldCardIds(agentId: string, tasks: readonly WakeTask[], hiv
   for (const t of tasks) {
     const id = String(t.id);
     if (t.assignee !== agentId || held.has(id)) continue;
-    if (checkpointRestartPending || queued.has(id) || (hive.openReviewCardsOf?.(id).length ?? 0) > 0 || hive.doneHeld?.(agentId, id)) held.add(id);
+    if (checkpointRestartPending || queued.has(id) || (hive.openReviewCardsOf?.(id).length ?? 0) > 0 || hive.doneHeld?.(agentId, id) || hive.heldOffId?.(id)) held.add(id);
   }
   return held;
 }

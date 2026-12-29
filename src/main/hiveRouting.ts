@@ -49,7 +49,7 @@ import { noteOutboxSkip, pruneOutboxSkips, supersededDones } from './outboxSkip'
 import { mergeTaskLedger, retireSupersededAsks } from '../shared/taskLedger';
 import { renderBossDecisionView, renderTaskView } from './taskViews';
 import { reviewerMailError } from './reviewerMail';
-import { reworkEscalateError } from '../shared/reworkEscalate';
+import { reworkEscalateError, reworkNoCodeChangeError } from '../shared/reworkEscalate';
 import { selectBroadcastTargets } from '../shared/broadcast';
 import { taskRepoRoots } from './gitDirs';
 import { withClaudeConfigDifficulty } from './claudeConfigFence';
@@ -61,12 +61,15 @@ import { suiteLandingOutcome } from './hiveSuiteLanding';
 import { isDeepStrictEqual } from 'node:util';
 import { computeWaitingOn } from '../shared/waitingOn';
 import { settleHandoff, sharedClaimIds } from '../shared/settleHandoff';
+import { nameBranchHolder } from './stalePassedReview';
 import { branchesFollowHolder } from './branchTakeover';
 import { endStaleMergeWait } from './mergeWait';
 import type { ReviewPassed } from './reviewPassedMerge';
+import { holdBeforeReview, holdDoneOnRules } from './ruleHold';
 import { refuseDoneWithoutSymptomCheck } from './symptomHold';
 import { noRepoCard } from './noRepoCard';
-import { claudeUnreviewed } from './hiveClaudeChange';
+import { claudeLedgerRules, claudeOpen } from './claudeCardState';
+import { configMainHolds } from './claudeConfigApply';
 
 
 
@@ -131,7 +134,10 @@ export function appendHelperLedger(this: HiveManager, agentId: string, usage: He
 
 /** The pending ids no earlier nudge (or the start message) named this session; recorded as named now. */
 export function claimNudgeIds(this: HiveManager, agentId: string, ids: readonly string[], closing: boolean): string[] {
-  return this.nudges.claim(agentId, ids, closing);
+  // Mail about a card of a project that is off stays unnamed, so no nudge starts a turn on it.
+  const waking = new Set(this.wakingInbox(agentId).map((m) => m.id));
+  const held = new Set(this.inbox(agentId).map((m) => m.id).filter((id) => !waking.has(id)));
+  return this.nudges.claim(agentId, ids.filter((id) => !held.has(id)), closing);
 }
 
 /** Undo a claimNudgeIds whose nudge was never delivered, so the mail is named again. */
@@ -237,6 +243,7 @@ export function normalize(this: HiveManager, partial: Partial<HiveMessage>, from
     ...(partial.action_required === true ? { action_required: true } : {}),
     ...(typeof partial.rework === 'string' && partial.rework.trim() ? { rework: partial.rework.trim() } : {}),
     ...(partial.escalate !== undefined ? { escalate: partial.escalate } : {}),
+    ...(partial.noCodeChange === true ? { noCodeChange: true } : {}),
     ...(partial.wake === true && from === 'harness' ? { wake: true } : {}),
     ...(partial.digest === true && !Object.prototype.hasOwnProperty.call(this.registry().agents ?? {}, from) ? { digest: true } : {}),
     ...(partial.progress === true && act === 'inform' ? { progress: true } : {}),
@@ -451,6 +458,8 @@ export function routeMessage(this: HiveManager, msg: HiveMessage, meta?: { doneA
 function doneTakenOverByHarness(this: HiveManager, msg: HiveMessage): boolean {
   if (msg.act !== 'done' || !msg.cardId) return false;
   // A merge held on Lime's approval is a Boss decision: the done still reaches god.
+  // The approval mail already carried this done: it wakes nobody a second time.
+  if (msg.inApprovalMail) return true;
   if (this.lastApprovalHeld) return false;
   try {
     const tasks = (this.readLedger() ?? []) as HiveTask[];
@@ -885,8 +894,8 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
           settle();
           continue;
         }
-        const escalateError = reworkEscalateError(partial.rework, partial.escalate);
-        if (escalateError) throw new Error(escalateError);
+        const reworkError = reworkEscalateError(partial.rework, partial.escalate) ?? reworkNoCodeChangeError(partial.rework, partial.noCodeChange);
+        if (reworkError) throw new Error(reworkError);
         const msg = this.normalize(partial, id);
         msg.from = id; // sender is authoritative — the owning directory
         // Card 3045: a send-back records the card's work head; that git read runs as a child while the message waits.
@@ -950,49 +959,56 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     }
   }
   // Fold in queued card edits, including the Boss's asks, before evaluating worker handoffs.
+  // Card 551: every gate that stops a done goes through here.
+  const refused = (msg: HiveMessage): void => { routed++; this.renewRebaseWaitOnRefusal(msg); };
   for (const { msg, partial, writtenAtMs, full, archived } of doneMsgs) {
     // Card 2441: the reviewer's typed report on a review card is acted on here and never reaches the Boss.
     if (this.handleReviewerDone(msg, partial as Record<string, unknown>, full, archived)) { routed++; continue; }
-    if (this.refuseDoneOnRequeuedCard(msg, partial, full, archived)) { routed++; continue; }
+    // A worker's done for a card whose project is off waits in the outbox, so no gate, suite or review starts.
+    // One whose suite or review already passed goes on: the merge needs no agent.
+    const offCard = (msg as { cardId?: unknown }).cardId;
+    if (msg.act === 'done' && !this.isGod(msg.from) && typeof offCard === 'string' && this.heldOffId(offCard) &&
+        !this.campSuiteOutbox.get(full) && !this.reviewerPassedAtTip(offCard)) { noteOutboxSkip(this, full, msg.from, 'project-off'); continue; }
+    if (this.refuseDoneOnRequeuedCard(msg, partial, full, archived)) { refused(msg); continue; }
     this.stampDoneCard(msg, writtenAtMs);
-    if (this.refuseDoneWithoutCard(msg, partial, writtenAtMs, full, archived)) { routed++; continue; }
-    if (this.refuseDoneWithReworkUnread(msg, partial, full, archived)) { routed++; continue; }
+    if (this.refuseDoneWithoutCard(msg, partial, writtenAtMs, full, archived)) { refused(msg); continue; }
+    if (this.refuseDoneWithReworkUnread(msg, partial, full, archived)) { refused(msg); continue; }
     this.markLandedDone(msg, writtenAtMs);
-    if (this.refuseDoneDuringBaseCheck(msg, partial, full, archived)) { routed++; continue; }
-    if (this.refuseDoneWithoutTestsReady(msg, partial, writtenAtMs, full, archived)) { routed++; continue; }
+    if (this.refuseDoneDuringBaseCheck(msg, partial, full, archived)) { refused(msg); continue; }
+    if (this.refuseDoneWithoutTestsReady(msg, partial, writtenAtMs, full, archived)) { refused(msg); continue; }
     // Card 930: a fix card's done is held until its symptom check proves the fix at the branch head.
-    if (refuseDoneWithoutSymptomCheck.call(this, msg, partial, writtenAtMs, full, archived)) { routed++; continue; }
+    if (refuseDoneWithoutSymptomCheck.call(this, msg, partial, writtenAtMs, full, archived)) { refused(msg); continue; }
     let testsStep = false as boolean | 'held';
     if (this.gitPends(writtenAtMs, () => { testsStep = this.refuseDoneAtTestsStep(msg, partial, writtenAtMs, full, archived); })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
     // Held: the tests checkpoint has not settled; the done stays in the outbox and its settle re-routes it.
     if (testsStep === 'held') { noteOutboxSkip(this, full, msg.from, 'tests-step-held'); continue; }
-    if (testsStep) { routed++; continue; }
+    if (testsStep) { refused(msg); continue; }
     // The done stays in the outbox while its typecheck runs in the background; a later pass routes it.
     // Card 3045: the worktree head these checks read comes from a git child started after the done was written.
     let typeRefused = false as ReturnType<HiveManager['refuseDoneOnTypeError']>;
     if (this.gitPends(writtenAtMs, () => { typeRefused = this.refuseDoneOnTypeError(msg, partial, writtenAtMs, full, archived); })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
     if (typeRefused === 'pending') { noteOutboxSkip(this, full, msg.from, 'typecheck-pending'); continue; }
-    if (typeRefused) { routed++; continue; }
+    if (typeRefused) { refused(msg); continue; }
     // A done with a ~/.claude change asks this below, once its files are known: they may be what is new.
     const bringsClaude = (partial as { claudeChange?: unknown }).claudeChange !== undefined;
     let sentBack = false as boolean;
     const sentBackPends = (): boolean => this.gitPends(writtenAtMs, () => { sentBack = this.refuseDoneAtSentBackWorkHead(msg, partial, writtenAtMs, full, archived); });
     if (!bringsClaude && sentBackPends()) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
-    if (sentBack) { routed++; continue; }
+    if (sentBack) { refused(msg); continue; }
     const tokensRefused = this.refuseDoneWithoutTokens(msg, partial, writtenAtMs, full, archived);
     if (tokensRefused === 'pending') { noteOutboxSkip(this, full, msg.from, 'tokens-pending'); continue; }
-    if (tokensRefused) { routed++; continue; }
+    if (tokensRefused) { refused(msg); continue; }
     // Rebase onto the target and run the changed tests before the done parks or queues; the cheap refusals above go first.
     let precheckRefused = false as ReturnType<HiveManager['refuseDoneOnPrecheck']>;
     if (this.gitPends(writtenAtMs, () => { precheckRefused = this.refuseDoneOnPrecheck(msg, partial, writtenAtMs, full, archived); })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
     if (precheckRefused === 'pending') { noteOutboxSkip(this, full, msg.from, 'precheck-pending'); continue; }
-    if (precheckRefused) { routed++; continue; }
+    if (precheckRefused) { refused(msg); continue; }
     // Card 729: the ~/.claude change becomes a commit before the review card that names it opens.
     const claudeStep = this.claudeChangeStep(msg, partial as Record<string, unknown>, writtenAtMs, full, archived);
     if (claudeStep === 'pending') { noteOutboxSkip(this, full, msg.from, 'claude-change-pending'); continue; }
-    if (claudeStep === 'refused') { routed++; continue; }
+    if (claudeStep === 'refused') { refused(msg); continue; }
     if (bringsClaude && sentBackPends()) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
-    if (sentBack) { routed++; continue; }
+    if (sentBack) { refused(msg); continue; }
     const evidence = this.campSuiteOutbox.get(full) ?? undefined;
     recordDoneQuestion.call(this, msg);
     // Card 2441: a worker's done goes to the reviewer, not the Boss.
@@ -1001,7 +1017,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     // Card 1485: a small diff, measured now, takes the small-lane path with no review card.
     if (evidence) this.revokeOrphanSizeSkip(full, reviewCandidate?.id, msg, writtenAtMs);
     // Card 435: a visual-judgment gate with no merge-worthy diff closes on its verdict, with no review card.
-    const mustReview = claudeUnreviewed(reviewCandidate);
+    const mustReview = claudeOpen(reviewCandidate);
     let verdictCard: string | undefined;
     if (reviewCandidate && !evidence && !mustReview) {
       const verdict = this.verdictOnlyStep(reviewCandidate, msg, writtenAtMs);
@@ -1018,6 +1034,11 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         routedCard = undefined;
         verdictCard = reviewCandidate.id;
       }
+    }
+    // Only the worker's own finish_card done says a hot file review happened; a Boss close leaves no stamp.
+    if (msg.act === 'done' && (partial as { noRepo?: unknown }).noRepo === true) {
+      const reviewed = this.reviewLedger().find((t) => t.id === (msg as { cardId?: unknown }).cardId);
+      if (reviewed?.hotFile && reviewed.assignee === msg.from) this.patchTask(reviewed.id, { hotFile: { ...reviewed.hotFile, reportedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
     }
     // A no-repo done (finish_card marks it, from a non-git scratch dir) on a card with no repo work closes with merge:false; a code card's done still goes to review.
     if (reviewCandidate && routedCard && !mustReview && (partial as { noRepo?: unknown }).noRepo === true && noRepoCard(reviewCandidate)) {
@@ -1042,9 +1063,23 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     if (routedCard && this.gitPends(writtenAtMs, () => {
       const info = this.reviewMergeInfo(routedCard as HiveTask, msg);
       if (!evidence) reviewSentBack = this.refuseDoneAtSentBackHead(routedCard as HiveTask);
-      if (!evidence && (routedCard as HiveTask).reviewPassed) staleReviewPassed = !this.reviewPassedCoversTip((routedCard as HiveTask).reviewPassed as ReviewPassed, info, gateResolutionsOf(routedCard));
+      const passed = (routedCard as HiveTask).reviewPassed as ReviewPassed | undefined;
+      const sent = (routedCard as HiveTask).sentBackHead;
+      // An accept at the sent-back head clears sentBackHead, so one still beside it (there, or at that work before a rebase) is older than the send-back.
+      const voided = sent?.noCodeChange === true && (passed?.head === sent.head || info.head === sent.head);
+      if (!evidence && passed) staleReviewPassed = voided || !this.reviewPassedCoversTip(passed, info, gateResolutionsOf(routedCard));
     })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
-    // A passed review that does not cover this head's commits is stale: drop it so the merge paths skip it and the head is reviewed.
+    // Card 4946: a rule edit makes a new head, so the rules hold a done before its review card opens, not at the merge after it.
+    const early = routedCard && !evidence && !reviewSentBack ? this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard as HiveTask, msg)) : undefined;
+    const preReview = routedCard && early && (noReviewer || staleReviewPassed || (!routedCard.reviewPassed
+      && (branchOnlyRecorded(routedCard, msg, early.branch) || routedCard.sentBackHead || needsLimeApproval(routedCard as unknown as Record<string, unknown>)))) ? early : undefined;
+    if (routedCard && preReview?.branch) {
+      const rules = holdBeforeReview.call(this, msg, full, archived, { id: routedCard.id, head: preReview.head });
+      if (rules === 'pending') { noteOutboxSkip(this, full, msg.from, 'ff-merge-pending'); continue; }
+      if (rules === 'held') { routed++; continue; }
+    }
+    // A passed review that does not cover this head's commits is stale: drop it so the merge paths skip it and the head is
+    // reviewed. Only once the rules clear: a pending or held done is judged again, and must still read as stale then.
     if (routedCard && staleReviewPassed && !reviewSentBack && !noReviewer) {
       this.patchTask(routedCard.id, { reviewPassed: undefined });
       (routedCard as { reviewPassed?: unknown }).reviewPassed = undefined;
@@ -1052,7 +1087,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     if (routedCard && !evidence && (reviewSentBack || noReviewer)) {
       if (noReviewer) this.openReviewCard(routedCard.id, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard as HiveTask, msg)), done: this.storedDone(msg) });
       try { this.store.rename(full, archived); } catch { /* already archived */ }
-      routed++;
+      if (reviewSentBack) refused(msg); else routed++;
       continue;
     }
     if (routedCard && !evidence && !routedCard.reviewPassed) {
@@ -1065,11 +1100,6 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         routed++;
         continue;
       }
-    }
-    if (routedCard && !evidence && !routedCard.reviewPassed) {
-      const reviewer = this.reviewerId(routedCard.project) as string;
-      const review = mergeReviewStamp(routedCard.review, reviewer, this.storedDone(msg), writtenAtMs, new Date().toISOString());
-      if (review) this.patchTask(routedCard.id, { review });
     }
     let pending = false;
     // Card 931: how this suite result's routing answered, for the landing wait that holds the suite lane.
@@ -1097,6 +1127,14 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       this.wakeCardsForDone(msg.from, msg, writtenAtMs);
       // Card 3045: the merge evaluation's git runs in the merge child; the done waits here until it answers.
       if (this.ffMergeGate(full, msg, evidence) === 'pending') { pending = true; noteOutboxSkip(this, full, msg.from, 'ff-merge-pending'); continue; }
+      // Card 4946: before the card is parked or reviewed, since a rule edit makes a new head.
+      // The hold filed the done itself, so the finally below must not finish it.
+      if (holdDoneOnRules.call(this, msg, full, archived, evidence)) { pending = true; routed++; continue; }
+      // Stamped only past the hold: a held done's stamp would be replayed at the next start.
+      if (routedCard && !evidence && !routedCard.reviewPassed) {
+        const review = mergeReviewStamp(routedCard.review, this.reviewerId(routedCard.project) as string, this.storedDone(msg), writtenAtMs, new Date().toISOString());
+        if (review) this.patchTask(routedCard.id, { review });
+      }
       if (verdictCard && closeOnVerdict.call(this, verdictCard, msg)) msg.body = `${msg.body ?? ''}\n\nCamp closed ${verdictCard} on this verdict.`;
       else if (!evidence && !routedCard) this.autoBlockOnDone(msg.from, msg);
       this.lastAwaitsReview = null;
@@ -1104,10 +1142,14 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       this.lastPendingCard = null;
       this.lastRequeueReason = null;
       this.lastMergeFlowStarted = false;
+      this.routingDone = msg.act === 'done' ? msg : null;
       this.freshDoneAsked = null;
       let instruction: ReturnType<HiveManager['autoFfMergeOnDone']>;
       ffAnswer = this.presetFfResult;
-      try { instruction = this.autoFfMergeOnDone(msg.from, msg, undefined, false, evidence); } finally { this.presetFfResult = null; }
+      // An approval hold found by this evaluation opens a review below; a card that skipped its review gets one then too.
+      const toReview = routedCard ?? (reviewCandidate && this.skippedDones.get(reviewCandidate.id)?.full === full ? reviewCandidate : undefined);
+      this.reviewOpening = toReview && !toReview.reviewPassed ? toReview.id : null;
+      try { instruction = this.autoFfMergeOnDone(msg.from, msg, undefined, false, evidence); } finally { this.presetFfResult = null; this.reviewOpening = null; }
       const pendingCard = this.lastPendingCard;
       this.lastPendingCard = null;
       const requeueReason = this.lastRequeueReason;
@@ -1118,11 +1160,14 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         this.revokeSizeSkip(reviewCandidate.id, this.lastApprovalHeld ? 'approval-held' : 'awaits-review');
         routedCard = reviewCandidate;
       }
+      if (!routedCard && this.lastAwaitsReview && !evidence) routedCard = this.finishedTestsHeadCard(this.lastAwaitsReview, msg, writtenAtMs);
       if (routedCard && this.lastAwaitsReview) {
         this.openReviewCard(this.lastAwaitsReview, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard as HiveTask, msg)), done: this.storedDone(msg) });
       } else if (routedCard && this.lastApprovalHeld && !routedCard.reviewPassed) {
         // An approval hold (token net higher, measured prompt growth) is Lime's gate; the code review is a separate gate and still opens at this head.
         this.openReviewCard(routedCard.id, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard as HiveTask, msg)), done: this.storedDone(msg) });
+        // The Boss hears of the hold once the review is over, in one mail with this done. With no review open it goes now.
+        if (this.rerunHandoff(routedCard.id) === 'deferred' && this.openReviewCardsOf(routedCard.id).length) msg.inApprovalMail = true;
       } else if (routedCard && instruction === undefined && !this.lastMergeFlowStarted && this.freshDoneAsked !== routedCard.id && !this.reviewerPassedAtTip(routedCard.id) && this.reviewLedger().find((t) => t.id === routedCard?.id)?.status !== 'done') {
         // Card 5582: a merge result that already closed the card (an accept on an integrated branch) leaves nothing to review.
         // Nothing to merge (no branch): the reviewer still reviews the done; an accept closes the card.
@@ -1135,7 +1180,9 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         // Card 858: the held done waits on the reviewer actually assigned; the sweep follows that review if it moves or closes.
         if (held && held.status !== 'done' && !this.validReviewWait(held)) this.routeReviewWait(held.id, { cause: 'done-deferred' });
       }
+      if (this.lastAwaitsReview) this.reportUnreviewedHold(this.lastAwaitsReview, msg.from);
       this.lastAwaitsReview = null;
+      this.routingDone = null;
       if (typeof instruction === 'string') msg.body = `${msg.body ?? ''}\n\n${instruction}`;
       if (instruction && typeof instruction !== 'string') {
         const retries = evidence ? (this.campSuiteRetries.get(full) ?? 0) + 1 : 0;
@@ -1568,7 +1615,8 @@ export function writeTasks(this: HiveManager, tasks: HiveTask[]): boolean {
     return false;
   }
   const now = new Date().toISOString();
-  const settled = settleHandoffs.call(this, current, applyDependsOnHolds(stampSendBacks(current, this.withPinnedRestored(mergeTaskLedger(current, tasks) as HiveTask[])).map((t) => withClaudeConfigDifficulty(withPriorityLevel(retireSupersededAsks(t, now).card) as HiveTask))) as HiveTask[], now);
+  const ruled = claudeLedgerRules(stampSendBacks(current, this.withPinnedRestored(mergeTaskLedger(current, tasks) as HiveTask[])).map((t) => withClaudeConfigDifficulty(withPriorityLevel(retireSupersededAsks(t, now).card) as HiveTask)), now, configMainHolds);
+  const settled = settleHandoffs.call(this, current, applyDependsOnHolds(ruled) as HiveTask[], now);
   const { cards: merged, starts } = this.returnAnsweredParks(current, settled, now);
   const { cards, notices } = noteRelatedChanges(current, merged);
   this.claudeOnClose(current as HiveTask[], cards as HiveTask[]);
@@ -1598,7 +1646,7 @@ function settleHandoffs(this: HiveManager, current: unknown[], merged: HiveTask[
   const byId = new Map<string, unknown>();
   for (const c of current) if (c && typeof c === 'object' && typeof (c as { id?: unknown }).id === 'string') byId.set((c as { id: string }).id, c);
   const shared = sharedClaimIds(merged);
-  return merged.map((card) => {
+  const settledCards = merged.map((card) => {
     if (!card || typeof card !== 'object') return card;
     const before = byId.get(card.id) as HiveTask | undefined;
     if (before && isDeepStrictEqual(before, card)) return card;
@@ -1609,6 +1657,11 @@ function settleHandoffs(this: HiveManager, current: unknown[], merged: HiveTask[
     if (flipped || released) this.appendLog({ kind: 'handed-off-leaves-doing', taskId: card.id, ...(flipped ? { waits: computeWaitingOn(settled, merged).map((w) => w.kind) } : {}), ...(released ? { claimReleased: true } : {}) });
     return endStaleMergeWait(settled);
   });
+  // Every card, not only the changed ones: another card reopening can block an untouched one.
+  return settledCards.map((card) => card && typeof card === 'object' ? nameBranchHolder(card, settledCards, () => {
+    const agents = this.registry().agents;
+    return new Set([...this.knownPoolWorkers()].filter((id) => !agents[id].archived));
+  }) : card);
 }
 
 

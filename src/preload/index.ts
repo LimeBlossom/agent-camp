@@ -1,3 +1,5 @@
+import type { HotFileReviewSettings } from '../shared/hotFileSettings';
+import type { ProjectSwitchChange, ProjectSwitchState } from '../shared/projectSwitches';
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import { createTasksFeed, type TasksReply } from '../shared/tasksFeed';
 import type { CardModelRun } from '../shared/cardModels';
@@ -11,6 +13,7 @@ import type { TaskPriority } from '../shared/taskPriority';
 import type { OpportunityChange, OpportunityTaskRequest, OpportunityView } from '../shared/opportunities';
 import type { AgentModelEntry } from '../shared/modelBalance';
 import type { ModelTiers, Tier } from '../shared/modelTiers';
+import type { PoolRoleSetting } from '../shared/poolRoles';
 import type { AgentMcp } from '../shared/agentMcp';
 import type { LimitWaits } from '../shared/limitHold';
 import type { PoolIdleReport } from '../shared/poolIdle';
@@ -273,6 +276,8 @@ export interface HarnessConfig {
   autoOpenHive?: boolean;
   registeredRepos: string[];
   autoMode: boolean;
+  /** Roles that join the worker pool at spawn (mirrors src/main/config.ts; read-only here). */
+  poolAssignment?: { roles?: Record<string, PoolRoleSetting> };
   defaultCommand: string;
   defaultModel?: string;
   /** Which provider+model powers the GOD orchestrator ("Michael"). Default
@@ -301,6 +306,8 @@ export interface HarnessConfig {
   strongKeepalive?: boolean;
   /** Auto-update from GitHub releases (default ON; Settings → General). */
   autoUpdate?: boolean;
+  /** Weekly hot file check (Settings → Autonomy). Bad or missing values take their defaults. */
+  hotFileReview?: Partial<HotFileReviewSettings>;
   /** Anonymous product analytics (default ON, opt-out; see TELEMETRY.md).
    *  Mirrors main + renderer HarnessConfig. */
   telemetryEnabled?: boolean;
@@ -1760,8 +1767,11 @@ const api = {
   },
   engineLedger: (): Promise<{ week: EngineLedgerRow[]; all: EngineLedgerRow[] }> => ipcRenderer.invoke('engineLedger:summary'),
   /** The project focus (pool picks its cards first) and the project names it can take. */
-  projectFocus: (): Promise<{ focus: string | null; projects: string[] } | null> => ipcRenderer.invoke('projectFocus:get'),
+  projectFocus: (): Promise<{ focus: string | null; projects: string[]; note?: string } | null> => ipcRenderer.invoke('projectFocus:get'),
   setProjectFocus: (project: string | null): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('projectFocus:set', project),
+  /** The on/off switch per project; Camp starts no card of a project that is off. */
+  projectSwitches: (): Promise<ProjectSwitchState | null> => ipcRenderer.invoke('projectSwitches:get'),
+  setProjectSwitch: (change: ProjectSwitchChange): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('projectSwitches:set', change),
   /** Last agy /quota reading (a hidden throwaway agy, every 5 min), or null. */
   agyQuota: (): Promise<AgyQuota | null> => ipcRenderer.invoke('agyQuota:get'),
   /** Re-reads agy's quota now, at most once a minute; resolves with the latest reading. */

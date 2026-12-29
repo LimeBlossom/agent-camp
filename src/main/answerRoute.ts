@@ -22,6 +22,13 @@ export function assigneeAnswerBody(task: { id: string; title?: string }, q: stri
   ].join('\n');
 }
 
+/** The answer a `heldAnswer` marker stands for: the latest answered, undismissed entry. A claude-config ask is left
+ *  out: it has its own result mail, is never held, and its question carries the diff. */
+export function heldAnswerEntry(card: { humanQA?: unknown }): { q?: string; a?: string } | undefined {
+  const qa = Array.isArray(card.humanQA) ? card.humanQA as Array<{ q?: string; a?: string; dismissedAt?: unknown; configChange?: unknown } | null> : [];
+  return [...qa].reverse().find((e) => !!e?.a && !e.dismissedAt && !e.configChange) ?? undefined;
+}
+
 /** The Boss's note when the harness already routed an answer that looks like it moves scope or model. */
 export function bossAnswerNote(task: { id: string; assignee?: string }, unblocked: boolean): string {
   return `The harness already ${unblocked ? 'moved the card to todo and ' : ''}mailed ${task.assignee} this answer. It reads like a scope or model change, so check the card's brief, assignee and model.`;

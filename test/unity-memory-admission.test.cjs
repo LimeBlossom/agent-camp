@@ -322,8 +322,8 @@ test('without systemd nothing waits on expected memory, and one warning says so'
 
 test('the memory settings and the real cgroup reader reach the broker from the live config', () => {
   const { unityBrokerConfigDeps } = loadTs('src/main/unityBrokerConfig.ts');
-  const deps = unityBrokerConfigDeps(() => ({ unitySliceMemoryHighGb: 8, unitySliceMemoryMaxGb: 9, unitySliceSwapMaxGb: 1, unitySliceWeight: 30, unityExpectedGbDefault: 3, unityExpectedGbHeavy: 7, unityMemoryHistoryRuns: 4, unityMemoryMaxPasses: 1 }));
-  assert.deepEqual(deps.memorySettings(), { sliceHighGb: 8, sliceMaxGb: 9, sliceSwapGb: 1, sliceWeight: 30, expectedGb: 3, expectedHeavyGb: 7, historyRuns: 4, maxPasses: 1 });
+  const deps = unityBrokerConfigDeps(() => ({ unitySliceMemoryHighGb: 8, unitySliceMemoryMaxGb: 9, unitySliceSwapMaxGb: 1, unitySliceWeight: 30, unityExpectedGbDefault: 3, unityExpectedGbHeavy: 7, unityMemoryHistoryRuns: 4, unityMemoryMaxPasses: 1, unityGateWaitMinutes: 9 }));
+  assert.deepEqual(deps.memorySettings(), { sliceHighGb: 8, sliceMaxGb: 9, sliceSwapGb: 1, sliceWeight: 30, expectedGb: 3, expectedHeavyGb: 7, historyRuns: 4, maxPasses: 1, gateWaitMinutes: 9 });
   assert.equal(typeof deps.unityCgroup.read, 'function');
 });
 
@@ -456,4 +456,480 @@ test('an OOM kill remembers what the run held or was admitted with, never memory
     await h.exit(run, 137);
     assert.deepEqual(h.saved()[kind(name)], [want]);
   }
+});
+
+// Card task-20261228055159-528: a merge gate held past unityGateWaitMinutes stops the live agent run that frees its
+// memory. GateRig: G1 holds 10.6 GB (grookey's opening-397-stills, 12-26) and the gate expects 6.6 GB, over 14.
+const MIN = 60_000;
+const RIG_START_MS = Date.parse('2026-12-21T05:00:00Z');
+const STOPPED = /stopped for the merge gate, retry queued/;
+
+function gateRig(t, deps = {}, { history = {}, shared = null } = {}) {
+  const clock = { now: RIG_START_MS };
+  const h = harness(t, { now: () => clock.now, agentCooldownSec: () => 0, maxConcurrent: () => 6, ...deps }, shared);
+  h.history({ [kind('Gate', 'ReleaseCompileCheck.Run')]: [6.6], [kind('G1')]: [10.6], ...history });
+  const gate = () => h.gateRequest(h.project('Gate'));
+  /** The gate is refused for memory, then asked again after minutes more. */
+  const holdGate = async (f, minutes) => {
+    assert.match((await h.refuseGate(f)).reason, /unity memory/);
+    clock.now += minutes * MIN;
+    return h.refuseGate(f);
+  };
+  const killed = (run) => h.fio.kills.some((k) => Math.abs(k.pid) === run.child.pid);
+  const die = async (run, code = null, signal = 'SIGKILL') => {
+    assert.equal(killed(run), true, 'the gate stopped this run');
+    run.child.emit('exit', code, signal);
+    return run.outcome;
+  };
+  /** Starts a queued request through the given call; resolves once its Unity is spawned. */
+  const spawned = async (submit) => {
+    const at = h.fio.children.length;
+    const outcome = submit();
+    await h.waitRan(at + 1);
+    return { outcome, child: h.fio.children[at] };
+  };
+  const runGate = (f) => spawned(() => h.broker.handlePreflight(f));
+  const dir = (agent, ...rest) => path.join(h.hive, 'agents', agent, 'unity-requests', ...rest);
+  const listed = (p) => { try { return h.disk.readdirSync(p).filter((f) => f.endsWith('.json')); } catch { return []; } };
+  const queued = (agent) => listed(dir(agent));
+  const preempts = () => h.logs.filter((e) => e.kind === 'unity-gate-preempt');
+  const resultsDirOf = (run) => path.dirname(run.child.args[run.child.args.indexOf('-logFile') + 1]);
+  return { ...h, clock, gate, holdGate, killed, die, spawned, runGate, dir, listed, queued, preempts, resultsDirOf };
+}
+
+test('a merge gate that has waited under the setting stops no run', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const run = await h.start('a1', h.project('G1'));
+  await h.holdGate(h.gate(), 4);
+  assert.equal(h.killed(run), false);
+  assert.equal(h.preempts().length, 0);
+  await h.exit(run);
+});
+
+test('a merge gate held past the setting stops the live agent run and starts', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const run = await h.start('a1', h.project('G1'));
+  const gate = h.gate();
+  await h.holdGate(gate, 6);
+  assert.equal(h.killed(run), true);
+  assert.equal(h.preempts().length, 1);
+  assert.match(JSON.stringify(h.preempts()[0]), /pf-\d+/);
+  assert.match(JSON.stringify(h.preempts()[0]), /a1\/r\d+|"r\d+"/);
+  assert.equal(h.preempts()[0].waitedMin, 6);
+  const out = await h.die(run);
+  assert.equal(out.status, 'deferred');
+  assert.match(out.reason, STOPPED);
+  const ran = await h.runGate(gate);
+  ran.child.emit('exit', 0, null);
+  await ran.outcome;
+});
+
+test('a gate keeps its wait start across a wait for something else', linuxOnly, async (t) => {
+  let max = 6;
+  const h = gateRig(t, { maxConcurrent: () => max });
+  const run = await h.start('a1', h.project('G1'));
+  const gate = h.gate();
+  await h.refuseGate(gate);
+  h.clock.now += 3 * MIN;
+  max = 1;
+  assert.doesNotMatch((await h.refuseGate(gate)).reason, /unity memory/);
+  h.clock.now += 3 * MIN;
+  max = 6;
+  await h.refuseGate(gate);
+  assert.equal(h.killed(run), true);
+  await h.die(run);
+});
+
+test('a gate past the setting stops nothing while it waits for something other than memory', linuxOnly, async (t) => {
+  let max = 6;
+  const h = gateRig(t, { maxConcurrent: () => max });
+  const run = await h.start('a1', h.project('G1'));
+  const gate = h.gate();
+  await h.refuseGate(gate);
+  h.clock.now += 6 * MIN;
+  max = 1;
+  assert.doesNotMatch((await h.refuseGate(gate)).reason, /unity memory/);
+  assert.equal(h.killed(run), false);
+  max = 6;
+  await h.refuseGate(gate);
+  assert.equal(h.killed(run), true, 'the same wait stops it once memory is the reason again');
+  await h.die(run);
+});
+
+test('a gate request that left the queue leaves no wait start behind', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const first = await h.start('a1', h.project('G1'));
+  const gate = h.gate();
+  await h.refuseGate(gate);
+  const body = h.disk.readFileSync(gate, 'utf8');
+  h.disk.writeFileSync(gate, JSON.stringify({ project: '/fake/nowhere', args: ['-quit'] }));
+  assert.equal((await h.refuseGate(gate)).status, 'done', 'rejected');
+  h.clock.now += 6 * MIN;
+  h.disk.writeFileSync(gate, body);
+  await h.refuseGate(gate);
+  assert.equal(h.killed(first), false, 'a new request starts its own wait');
+  h.clock.now += 6 * MIN;
+  await h.refuseGate(gate);
+  assert.equal(h.killed(first), true);
+  await h.die(first);
+});
+
+test('a gate wait setting out of bounds means five minutes', linuxOnly, async (t) => {
+  const { unityBrokerConfigDeps } = loadTs('src/main/unityBrokerConfig.ts');
+  assert.equal(unityBrokerConfigDeps(() => ({ unityGateWaitMinutes: 9 })).memorySettings().gateWaitMinutes, 9);
+  for (const [set, under, over] of [[0, 4, 2], [41, 4, 2], ['9', 4, 2], [-1, 4, 2], [10, 9, 2], [1, 0.5, 1]]) {
+    await t.test(`${JSON.stringify(set)}`, async (s) => {
+      const h = gateRig(s, { memorySettings: () => ({ gateWaitMinutes: set }) });
+      const run = await h.start('a1', h.project('G1'));
+      const gate = h.gate();
+      await h.holdGate(gate, under);
+      assert.equal(h.killed(run), false, `no stop at ${under} min`);
+      h.clock.now += over * MIN;
+      await h.refuseGate(gate);
+      assert.equal(h.killed(run), true, `stopped at ${under + over} min`);
+      await h.die(run);
+    });
+  }
+});
+
+test('a second tick while a stopped run dies stops nothing else', linuxOnly, async (t) => {
+  const h = gateRig(t, {}, { history: { [kind('A')]: [4], [kind('B')]: [8] } });
+  const older = await h.start('a1', h.project('A'));
+  h.clock.now += MIN;
+  const newer = await h.start('a2', h.project('B'));
+  const gate = h.gate();
+  await h.holdGate(gate, 6);
+  await h.refuseGate(gate);
+  await h.refuseGate(gate);
+  assert.equal(h.killed(newer), true);
+  assert.equal(h.killed(older), false);
+  assert.equal(h.preempts().length, 1);
+  await h.die(newer);
+  await h.exit(older);
+});
+
+test('a marked run that finishes first reports its success', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const run = await h.start('a1', h.project('G1'));
+  await h.holdGate(h.gate(), 6);
+  assert.equal(h.killed(run), true);
+  const out = await h.die(run, 0, null);
+  assert.equal(out.status, 'done');
+  assert.equal(out.result.ok, true);
+  assert.deepEqual(h.queued('a1'), []);
+  assert.equal(h.listed(h.dir('a1', '.done')).length, 1);
+});
+
+test('a marked run that fails by itself is not requeued', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const run = await h.start('a1', h.project('G1'));
+  await h.holdGate(h.gate(), 6);
+  assert.equal(h.killed(run), true);
+  const out = await h.die(run, 1, null);
+  assert.equal(out.status, 'done');
+  assert.equal(out.result.ok, false);
+  assert.doesNotMatch(out.result.reason, /merge gate/);
+  assert.deepEqual(h.queued('a1'), []);
+  assert.equal(h.listed(h.dir('a1', '.failed')).length, 1);
+});
+
+test('a stopped run whose card or request is gone is not requeued', linuxOnly, async (t) => {
+  for (const [name, change] of [
+    ['card closed', (card) => { card.status = 'done'; }],
+    ['card reassigned', (card) => { card.assignee = 'a2'; }],
+    ['request withdrawn', (card, h) => { for (const f of h.listed(h.dir('a1', '.running'))) h.disk.unlinkSync(h.dir('a1', '.running', f)); }]
+  ]) {
+    await t.test(name, async (s) => {
+      const card = { id: 'task-1', status: 'blocked', openBrokerRequest: true, assignee: 'a1' };
+      const h = gateRig(s, { card: () => card });
+      const run = await h.start('a1', h.project('G1'), { cardId: card.id });
+      await h.holdGate(h.gate(), 6);
+      assert.equal(h.killed(run), true);
+      change(card, h);
+      const out = await h.die(run);
+      assert.equal(out.status, 'done');
+      assert.equal(out.result.ok, false);
+      assert.match(out.result.reason, /stopped for the merge gate, not requeued/);
+      assert.deepEqual(h.queued('a1'), []);
+    });
+  }
+});
+
+test('a stopped run gets no result and its request returns to the queue', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const run = await h.start('a1', h.project('G1'));
+  const results = h.resultsDirOf(run);
+  await h.holdGate(h.gate(), 6);
+  await h.die(run);
+  assert.equal(h.queued('a1').length, 1);
+  assert.deepEqual(h.listed(h.dir('a1', '.running')), []);
+  assert.deepEqual(h.listed(h.dir('a1', '.done')), []);
+  assert.deepEqual(h.listed(h.dir('a1', '.failed')), []);
+  assert.equal(h.disk.existsSync(path.join(results, 'result.json')), false);
+  assert.equal(h.logs.filter((e) => e.kind === 'unity-run').length, 0);
+});
+
+test('a stopped run keeps its card waiting and delivers the rerun result', linuxOnly, async (t) => {
+  const card = { id: 'task-1', status: 'blocked', openBrokerRequest: true, assignee: 'a1' };
+  const jobs = [];
+  const sent = [];
+  const h = gateRig(t, {
+    card: () => card,
+    jobStarted: () => true,
+    jobResult: (agentId, cardId, entry, move) => { jobs.push({ agentId, cardId, ok: entry.ok, move }); return 'moved'; },
+    notify: (id, subject, body, opts) => sent.push({ id, text: `${subject}\n${body}`, opts })
+  });
+  const run = await h.start('a1', h.project('G1'), { cardId: card.id });
+  const gate = h.gate();
+  await h.holdGate(gate, 6);
+  await h.die(run);
+  assert.equal(jobs.length, 0);
+  const told = sent.filter((n) => STOPPED.test(n.text));
+  assert.equal(told.length, 1);
+  assert.equal(told[0].id, 'a1');
+  assert.equal(told[0].opts?.progress, true);
+  const ran = await h.runGate(gate);
+  ran.child.emit('exit', 0, null);
+  await ran.outcome;
+  const again = await h.spawned(() => h.broker.tick());
+  again.child.emit('exit', 0, null);
+  while (!jobs.length) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(jobs, [{ agentId: 'a1', cardId: card.id, ok: true, move: true }]);
+});
+
+test('a Camp restart during a stop reports the run and after requeue runs it', linuxOnly, async (t) => {
+  await t.test('before the run ends', async (s) => {
+    const h = gateRig(s);
+    const run = await h.start('a1', h.project('G1'));
+    await h.holdGate(h.gate(), 6);
+    assert.equal(h.killed(run), true);
+    const next = gateRig(s, {}, { shared: h });
+    next.broker.recovered = false;
+    await next.broker.tick();
+    assert.equal(next.listed(next.dir('a1', '.failed')).length, 1);
+    assert.deepEqual(next.listed(next.dir('a1', '.running')), []);
+  });
+  await t.test('after the requeue', async (s) => {
+    const h = gateRig(s);
+    const run = await h.start('a1', h.project('G1'));
+    await h.holdGate(h.gate(), 6);
+    await h.die(run);
+    for (const f of h.listed(path.join(h.hive, 'unity-preflight', 'requests'))) h.disk.unlinkSync(path.join(h.hive, 'unity-preflight', 'requests', f));
+    const next = gateRig(s, {}, { shared: h });
+    next.broker.recovered = false;
+    const again = await next.spawned(() => next.broker.tick());
+    again.child.emit('exit', 0, null);
+    while (!next.listed(next.dir('a1', '.done')).length) await new Promise((r) => setImmediate(r));
+  });
+});
+
+test('a stopped run is requeued ahead of older agent requests', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const older = h.request('a2', h.project('G2'));
+  h.clock.now += MIN;
+  const run = await h.start('a1', h.project('G1'));
+  const gate = h.gate();
+  await h.holdGate(gate, 6);
+  await h.die(run);
+  const ran = await h.runGate(gate);
+  ran.child.emit('exit', 0, null);
+  await ran.outcome;
+  const next = await h.spawned(() => h.broker.tick());
+  assert.match(h.resultsDirOf(next), /agents[\\/]a1[\\/]/);
+  assert.equal(h.disk.existsSync(older), true);
+  next.child.emit('exit', 0, null);
+});
+
+/** Stops a1's run for one gate, lets that gate through, and returns the run once it has started again. */
+async function stoppedAndRerunning(h, run) {
+  const gate = h.gate();
+  await h.holdGate(gate, 6);
+  await h.die(run);
+  const ran = await h.runGate(gate);
+  ran.child.emit('exit', 0, null);
+  await ran.outcome;
+  return h.spawned(() => h.broker.tick());
+}
+
+test('a requeued run is not held behind an older request its first start and the gate passed over', linuxOnly, async (t) => {
+  const h = gateRig(t, {}, { history: { [kind('Older')]: [13.5], [kind('Tiny')]: [1] } });
+  const tiny = await h.start('a2', h.project('Tiny')); // stays live: with nothing live nobody is held
+  const older = h.request('a3', h.project('Older'));
+  assert.match((await h.refuse('a3', older)).reason, /unity memory/);
+  const again = await stoppedAndRerunning(h, await h.start('a1', h.project('G1')));
+  assert.ok(again.child.args.join(' ').includes('G1'), 'the stopped run started again, not the older request');
+  assert.equal(h.queued('a3').length, 1);
+  again.child.emit('exit', 0, null);
+  await again.outcome;
+  await h.exit(tiny);
+});
+
+test('a run is stopped for the gate at most once', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const again = await stoppedAndRerunning(h, await h.start('a1', h.project('G1')));
+  await h.holdGate(h.gate(), 30);
+  assert.equal(h.killed(again), false);
+  assert.equal(h.preempts().length, 1);
+  again.child.emit('exit', 0, null);
+});
+
+test('a later request with a stopped runs name is queued and stoppable as any other', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const again = await stoppedAndRerunning(h, await h.start('a1', h.project('G1')));
+  again.child.emit('exit', 0, null);
+  while (!h.listed(h.dir('a1', '.done')).length) await new Promise((r) => setImmediate(r));
+  const [name] = h.listed(h.dir('a1', '.done'));
+  const f = h.dir('a1', name);
+  h.disk.writeFileSync(f, JSON.stringify({ project: h.project('G1'), args: ['-quit'], executeMethod: 'Tools.Run' }));
+  const later = await h.spawned(() => h.broker.handle('a1', f));
+  await h.holdGate(h.gate(), 6);
+  assert.equal(h.killed(later), true);
+  await h.die(later);
+});
+
+test('a run stopped while seeding starts no Unity and runs later', linuxOnly, async (t) => {
+  let release = null;
+  let displays = 0;
+  const display = { display: 42, socket: '/nonexistent/X42', stop: async () => {} };
+  const h = gateRig(t, {
+    startDisplay: () => (displays++ ? Promise.resolve(display) : new Promise((r) => { release = () => r(display); }))
+  });
+  const outcome = h.broker.handle('a1', h.request('a1', h.project('G1')));
+  while (!release) await new Promise((r) => setImmediate(r));
+  const gate = h.gate();
+  await h.holdGate(gate, 6);
+  assert.equal(h.preempts().length, 1);
+  release();
+  const out = await outcome;
+  assert.match(out.reason, STOPPED);
+  assert.equal(h.fio.children.length, 0);
+  assert.equal(h.queued('a1').length, 1);
+  const ran = await h.runGate(gate);
+  ran.child.emit('exit', 0, null);
+  await ran.outcome;
+  const again = await h.spawned(() => h.broker.tick());
+  again.child.emit('exit', 0, null);
+});
+
+test('a stopped run is not held by its agent cooldown', linuxOnly, async (t) => {
+  const h = gateRig(t, { agentCooldownSec: () => 3600 });
+  const again = await stoppedAndRerunning(h, await h.start('a1', h.project('G1')));
+  again.child.emit('exit', 0, null);
+});
+
+test('a stopped capture run uses no capture look', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const finished = [];
+  const real = h.broker.captures.finished.bind(h.broker.captures);
+  h.broker.captures.finished = (dir, ok, outputs) => { finished.push({ dir, ok, outputs }); real(dir, ok, outputs); };
+  const run = await h.start('a1', h.project('G1'));
+  const results = h.resultsDirOf(run);
+  await h.holdGate(h.gate(), 6);
+  h.disk.writeFileSync(path.join(results, 'half.png'), 'png');
+  await h.die(run);
+  assert.deepEqual(finished.filter((f) => f.dir === results), [{ dir: results, ok: false, outputs: [] }]);
+});
+
+test('a rerun after a stop writes to a new results folder', linuxOnly, async (t) => {
+  const h = gateRig(t);
+  const run = await h.start('a1', h.project('G1'));
+  const results = h.resultsDirOf(run);
+  const again = await stoppedAndRerunning(h, run);
+  assert.notEqual(h.resultsDirOf(again), results);
+  again.child.emit('exit', 0, null);
+});
+
+test('adopted and gate runs are never stopped', linuxOnly, async (t) => {
+  await t.test('a gate run', async (s) => {
+    const h = gateRig(s, {}, { history: { [kind('G1', 'ReleaseCompileCheck.Run')]: [10.6] } });
+    const live = await h.startGate(h.project('G1'));
+    await h.holdGate(h.gate(), 30);
+    assert.equal(h.killed(live), false);
+    assert.equal(h.preempts().length, 0);
+    await h.exit(live);
+  });
+  await t.test('an adopted run is not counted on to free memory', async (s) => {
+    const h = gateRig(s, {}, { history: { [kind('A')]: [3] } });
+    h.broker.memory.restore('a2/adopted', { memory: { kind: null, expectedGb: 8 } });
+    const run = await h.start('a1', h.project('A'));
+    await h.holdGate(h.gate(), 30);
+    assert.equal(h.killed(run), false, 'stopping it alone frees too little');
+    assert.equal(h.preempts().length, 0);
+    await h.exit(run);
+  });
+});
+
+test('the gate stops the fewest newest runs that free enough, or none', linuxOnly, async (t) => {
+  // Two live runs at most: the machine holds three Unity instances and the gate is one.
+  const stoppedOf = async (s, sizes, gateGb = 6.6) => {
+    const history = Object.fromEntries(sizes.map((gb, i) => [kind(`R${i}`), [gb]]));
+    const h = gateRig(s, {}, { history: { ...history, [kind('Gate', 'ReleaseCompileCheck.Run')]: [gateGb] } });
+    const runs = [];
+    for (const i of sizes.keys()) {
+      runs.push(await h.start(`a${i + 1}`, h.project(`R${i}`)));
+      h.clock.now += MIN;
+    }
+    await h.holdGate(h.gate(), 6);
+    const stopped = runs.map(h.killed);
+    for (const [i, run] of runs.entries()) await (stopped[i] ? h.die(run) : h.exit(run));
+    return stopped;
+  };
+  await t.test('one older run that frees enough, not the newer small one', async (s) => {
+    assert.deepEqual(await stoppedOf(s, [8, 3]), [true, false]);
+  });
+  await t.test('newest until enough', async (s) => {
+    assert.deepEqual(await stoppedOf(s, [4, 4], 11), [true, true]);
+  });
+  await t.test('none when stopping all is not enough', async (s) => {
+    let free = 64;
+    const h = gateRig(s, { readMeminfo: () => meminfo(free)() });
+    const run = await h.start('a1', h.project('G1'));
+    free = 9;
+    await h.holdGate(h.gate(), 30);
+    assert.equal(h.killed(run), false);
+    await h.exit(run);
+  });
+});
+
+/** r1 stopped for the gate and rerun (its folder is r1-2), then a new Camp over the same hive. */
+async function restartedOnRerun(t) {
+  const h = gateRig(t);
+  const run = await h.start('a1', h.project('G1'));
+  const gate = h.gate();
+  await h.holdGate(gate, 6);
+  await h.die(run);
+  const ran = await h.runGate(gate);
+  ran.child.emit('exit', 0, null);
+  await ran.outcome;
+  const [queued] = h.queued('a1');
+  const rerun = await h.spawned(() => h.broker.handle('a1', h.dir('a1', queued)));
+  const resultsDir = h.resultsDirOf(rerun);
+  assert.equal(path.basename(resultsDir), 'r1-2');
+  const next = gateRig(t, {}, { shared: { disk: h.disk, cg: h.cg } });
+  next.broker.recovered = false;
+  return { next, resultsDir, request: h.dir('a1', '.running', queued) };
+}
+
+test('a rerun of a stopped run is adopted after a Camp restart', linuxOnly, async (t) => {
+  const { next, resultsDir, request } = await restartedOnRerun(t);
+  next.disk.mkdirSync('/proc/4242', { recursive: true });
+  next.disk.writeFileSync('/proc/4242/cmdline', ['unity', '-logFile', path.join(resultsDir, 'unity.log'), ''].join('\0'));
+  next.disk.writeFileSync('/proc/4242/stat', '4242 (unity) S 1 4242 4242 0');
+  setBrokerOs({ fs: next.disk, kill: () => {} });
+  await next.broker.tick();
+  assert.deepEqual(next.logs.filter((e) => e.kind === 'unity-orphan-reaped'), []);
+  assert.deepEqual(next.logs.filter((e) => e.kind === 'unity-run-adopted').map((e) => e.reqId), ['r1']);
+  assert.equal(next.disk.existsSync(request), true);
+});
+
+test('a rerun that ended while Camp was down is reported from its own folder', linuxOnly, async (t) => {
+  const { next, resultsDir, request } = await restartedOnRerun(t);
+  next.disk.writeFileSync(path.join(resultsDir, 'unity.log'), 'Application will exit with return code 0\n');
+  let open = ''; // the fake disk reads nothing by descriptor, and the exit code is read from the log's tail
+  next.disk.openSync = (p) => { open = p; return 99; };
+  next.disk.readSync = (_fd, buf, at, len, pos) => Buffer.from(next.disk.readFileSync(open)).copy(buf, at, pos, pos + len);
+  await next.broker.tick();
+  const result = JSON.parse(next.disk.readFileSync(path.join(resultsDir, 'result.json'), 'utf8'));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(next.disk.existsSync(request), false);
 });

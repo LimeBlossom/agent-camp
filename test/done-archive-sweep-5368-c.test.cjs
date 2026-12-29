@@ -391,8 +391,8 @@ test('fleetInputs: open cards and recent done work are equal before and after a 
 });
 
 test('contextPack essentials stay as they were: hive-card finds archived cards by itself, so no prompt text is added (Boss, send-back 3)', () => {
-  const { CORE_PROTOCOL_ESSENTIALS } = loadTs('src/main/contextPack.ts');
-  assert.doesNotMatch(CORE_PROTOCOL_ESSENTIALS, /tasks-archive\.jsonl/);
+  const { coreProtocolEssentials } = loadTs('src/main/contextPack.ts');
+  assert.doesNotMatch(coreProtocolEssentials('claude-repl'),/tasks-archive\.jsonl/);
 });
 
 test('AskMeTab answer on an archived id (stale view) restores the card with the answer', async (t) => {

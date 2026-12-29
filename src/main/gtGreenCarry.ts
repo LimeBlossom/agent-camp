@@ -1,8 +1,10 @@
 // A green WWR gate run answers for the same change on a target that has moved since, when the tested change merges
-// onto the moved target cleanly and gives exactly the commit about to land. The target's own commits land untested
-// with it: the next gate run reports a break they caused as a red target (redBaselineCard.ts).
+// onto the moved target cleanly and gives exactly the commit about to land. When either side touched Core source, the
+// Core tests project compiles on that commit first (gtCarryCheck.ts). What only Unity reads of the target's commits lands untested:
+// the next gate run reports a break there as a red target (redBaselineCard.ts).
 import type { HiveManager } from './hive';
 import type { CampSuitePlan } from './campMergeSuite';
+import { checkCarriedCore, touchesCoreSource } from './gtCarryCheck';
 import { defaultGit } from './harnessFfMerge';
 import { GT_RED_BASELINE_NOTE, type GitCmd, gtTreeOf } from './gtMergeSuite';
 import { GT_GREEN_LOG_PATHS, gtSuiteReadPaths, keptGtGreen } from './gtSuiteKey';
@@ -39,8 +41,14 @@ function filesBetween(git: GitCmd, repo: string, from: string, to: string): stri
 
 type MovedPlan = { branch: string; target: string; candidate: string };
 
+/** The branch and target tips as one string, or undefined when git cannot name both. */
+function tipsOf(git: GitCmd, repo: string, plan: MovedPlan): string | undefined {
+  const read = [plan.branch, plan.target].map((ref) => git(repo, ['rev-parse', '--verify', ref]));
+  return read.every((r) => r.status === 0) ? read.map((r) => r.stdout.trim()).join(' ') : undefined;
+}
+
 /** The branch's newest green gate run, carried to this base and candidate, or undefined with the reason logged. */
-function carriedGtGreen(hive: HiveManager, plan: MovedPlan, fresh: CampSuitePlan, cardId?: string): { line: string; ranOn: GreenRun } | undefined {
+async function carriedGtGreen(hive: HiveManager, plan: MovedPlan, fresh: CampSuitePlan, cardId?: string): Promise<{ line: string; ranOn: GreenRun } | undefined> {
   const git = hive.ffMergeDeps?.git ?? defaultGit;
   const rows = hive.loadSavedGreenSuites() as Record<string, unknown>;
   const newest = Object.entries(rows).reverse().find(([key, v]) => isHeadRow(v) && v.branch === plan.branch && key.startsWith(`${fresh.repo}\0`) && (!cardId || !v.cardId || v.cardId === cardId));
@@ -72,22 +80,42 @@ function carriedGtGreen(hive: HiveManager, plan: MovedPlan, fresh: CampSuitePlan
   if (both.length) return refuse('same-file', { ...shown, both: both.slice(0, GT_GREEN_LOG_PATHS) });
   hive.loadBatchVerdicts();
   // A batch judged this tree at the moved target: that verdict answers, not the older run.
-  if (hive.gtBatchVerdicts.has(`${fresh.repo}\0${freshTree}`)) return undefined;
-  if ([plan.candidate, fresh.rebasedFrom, fresh.candidate].some((tip) => tip && hive.batchDeclinedTips.has(`${fresh.repo}\0${tip}`))) return refuse('batch-declined', shown);
-  hive.appendLog({ kind: 'gt-green-carried', ...named, candidate: fresh.candidate, ...shown });
+  const judged = () => hive.gtBatchVerdicts.has(`${fresh.repo}\0${freshTree}`);
+  const declined = () => [plan.candidate, fresh.rebasedFrom, fresh.candidate].some((tip) => tip && hive.batchDeclinedTips.has(`${fresh.repo}\0${tip}`));
+  if (judged()) return undefined;
+  if (declined()) return refuse('batch-declined', shown);
+  const tipsBefore = tipsOf(git, fresh.repo, plan);
+  // Last, so no refusal above ever costs a Core run.
+  const check = touchesCoreSource([...read, ...gtSuiteReadPaths(hive, tested)])
+    ? await checkCarriedCore(hive, { repo: fresh.repo, branch: plan.branch, target: plan.target, candidate: fresh.candidate })
+    : undefined;
+  if (check && !check.ok) return refuse(check.reason, { ...shown, ...check.row });
+  // The build takes minutes: what the green rested on is asked again, and an answer it cannot get counts as a change.
+  const stale = () => {
+    try {
+      // Drops the head rows of closed and reassigned cards.
+      hive.sweepSuiteQueueState();
+      return !tipsBefore || tipsOf(git, fresh.repo, plan) !== tipsBefore || !(newest[0] in hive.loadSavedGreenSuites()) || judged() || declined();
+    } catch (error) {
+      console.error('[green carry re-check]', error);
+      return true;
+    }
+  };
+  if (check && stale()) return refuse('stale-after-check', { ...shown, ...check.row });
+  hive.appendLog({ kind: 'gt-green-carried', ...named, candidate: fresh.candidate, ...shown, ...check?.row });
   return { line: `${ran.line} (green on ${ran.base.slice(0, SHORT_SHA)}, carried over ${read.length} changed file${read.length === 1 ? '' : 's'})`, ranOn: ran };
 }
 
 /** The green line a WWR done keeps when its target moved under a finished green run: the same files read (gtSuiteKey.ts),
- *  else a clean merge of the tested change. Saved for the moved target, so a later replay merges on it. Undefined
- *  means the gate runs. */
-export function movedTargetGtGreen(hive: HiveManager, plan: MovedPlan, fresh: CampSuitePlan, cardId?: string): string | undefined {
+ *  else a clean merge of the tested change that passes the Core check where it needs one. Saved for the moved target, so
+ *  a later replay merges on it. Undefined means the gate runs. */
+export async function movedTargetGtGreen(hive: HiveManager, plan: MovedPlan, fresh: CampSuitePlan, cardId?: string): Promise<string | undefined> {
   const kept = keptGtGreen(hive, plan, fresh, cardId);
   if (kept !== undefined) {
     hive.saveGreenSuite(fresh, kept, { branch: plan.branch, cardId, gt: true });
     return kept;
   }
-  const carried = carriedGtGreen(hive, plan, fresh, cardId);
+  const carried = await carriedGtGreen(hive, plan, fresh, cardId);
   if (carried) hive.saveGreenSuite(fresh, carried.line, { branch: plan.branch, cardId, ranOn: carried.ranOn });
   return carried?.line;
 }

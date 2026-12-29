@@ -66,7 +66,7 @@ test('the broker sends its queued notice as progress and its result as a normal 
 test('both live wake paths skip progress-only mail', () => {
   const index = indexSource();
   const beat = index.slice(index.indexOf('function runWorkerWakeBeat('));
-  assert.match(beat.slice(0, beat.indexOf('workerWake.decide(')), /inboxIds: liveWakeIds\(hive\.inbox\(agentId\)\)/);
+  assert.match(beat.slice(0, beat.indexOf('workerWake.decide(')), /inboxIds: liveWakeIds\(hive\.wakingInbox\(agentId\)\)/);
   const hook = src('src/renderer/src/hooks/useHive.ts');
   const fresh = hook.slice(hook.indexOf('const fresh = batch'));
   assert.match(fresh.slice(0, fresh.indexOf(';')), /isProgressOnly/, 'the renderer poll skips progress-only mail');

@@ -16,7 +16,8 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { START_PACKET_PART_CAP, START_PACKET_BRIEF_CAP, startPacketText } = loadTs('src/shared/startPacket.ts');
 const { startPromptText } = loadTs('src/shared/dormantWake.ts');
-const { CORE_PROTOCOL_ESSENTIALS, buildCore } = loadTs('src/main/contextPack.ts');
+const { coreProtocolEssentials, buildCore } = loadTs('src/main/contextPack.ts');
+const CORE_PROTOCOL_ESSENTIALS = coreProtocolEssentials('claude-repl');
 const { countOrientingCalls, orientingReport } = loadTs('src/main/orientCalls.ts');
 
 const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim();

@@ -16,8 +16,8 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const { TESTS_READY_EVIDENCE_MAX_CHARS } = loadTs('src/shared/closeFields.ts');
 const { finishCard, patchMyCard, informTool, handleWorkerToolCall, WORKER_MCP_TOOLS } = loadTs('src/main/workerTools.ts');
 const { taskPatchHowTo } = loadTs('src/main/taskPatch.ts');
-const { todoNudgeText, WAITING_CARD_LINE } = loadTs('src/main/todoNudge.ts');
-const { CORE_PROTOCOL_ESSENTIALS } = loadTs('src/main/contextPack.ts');
+const { todoNudgeText, waitingCardLine } = loadTs('src/main/todoNudge.ts');
+const { coreProtocolEssentials } = loadTs('src/main/contextPack.ts');
 
 const CARD = 'task-20261209000000-9001';
 const AGENT = 'tepig-test';
@@ -309,7 +309,7 @@ test('a worker whose done is held on an unassigned card is told why and what to 
   fs.writeFileSync(path.join(r.root, 'held-dones.json'), JSON.stringify({ [CARD]: { from: AGENT, piece: 'symptomCheck', reason: 'parentSha is stale', full: '/x', archived: '/y' } }));
   const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
   assert.equal(res.isError, true);
-  assert.match(res.content[0].text, /held \(parentSha is stale\).*send no done again.*symptomCheck or cannotReproduce with patch_my_card/);
+  assert.match(res.content[0].text, /held \(parentSha is stale\).*send no done again.*symptomCheck or cannotReproduce with mcp__camp__patch_my_card/);
   assert.deepEqual(r.files(), []);
 });
 
@@ -395,7 +395,7 @@ test('the worker tool list is finish_card, patch_my_card, inform, report_frictio
 });
 
 test('the pack names finish_card and carries no outbox JSON recipe', () => {
-  const texts = [taskPatchHowTo(), WAITING_CARD_LINE, CORE_PROTOCOL_ESSENTIALS, todoNudgeText([{ id: 'c', status: 'todo', title: 't' }], '/o', {})];
+  const texts = [taskPatchHowTo('claude-repl'), waitingCardLine('claude-repl'), coreProtocolEssentials('claude-repl'), todoNudgeText([{ id: 'c', status: 'todo', title: 't' }], '/o', { engine: 'claude-repl' })];
   const all = texts.join('\n');
   assert.match(all, /finish_card/);
   assert.match(all, /patch_my_card/);

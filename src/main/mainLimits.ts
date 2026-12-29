@@ -26,7 +26,7 @@ import { gatherHandoff, logGapReason } from './handoffGather';
 import { resolveLiveLimitStep } from './limitWaitTable';
 import { canResumeLimitWait, restoredNoticeDue, limitResumeText, type LimitWaits } from '../shared/limitHold';
 import { readConfig } from './config';
-import { redactSecrets } from './hiveTypes';
+import { redactSecrets } from '../shared/redactSecrets';
 import { isCreditsOnly } from './creditsOnly';
 import { WORKER_WAKE_IDLE_MS } from './workerWake';
 import { StallSkipLog } from './stallWork';
@@ -213,6 +213,9 @@ export async function limitBeat(): Promise<void> {
   let beatTasks: ReturnType<typeof tasksOf> | null = null;
   const hasWork = (id: string): boolean => hive.ownWorkReason(id, beatTasks ??= tasksOf(hive.tasks()), hive.inbox(id)) !== null;
 
+  // A refused turn on a held card is not resumed either.
+  const resumable = (id: string, refused: boolean): boolean => (refused && !hive.heldOffCards(id).length) || hasWork(id);
+
   const ALL_ENGINES: EngineId[] = ['codex', 'claude', 'agy', 'agy-claude'];
   const windows = engineWindows();
   const codexLimits = readCodexLimits();
@@ -258,7 +261,7 @@ export async function limitBeat(): Promise<void> {
         if (!closingTime.isActive() && canResumeLimitWait(w, { capacityRestored: true, nowMs: now, resumeAtMs: w.resumeAtMs })) {
           wokenAgents.push(id);
           limitWaits.delete(id);
-          if (ptyForAgent(id) && (w.refused || hasWork(id)) && restoredNoticeDue(w, currentForNotice(id, now))) {
+          if (ptyForAgent(id) && resumable(id, w.refused) && restoredNoticeDue(w, currentForNotice(id, now))) {
             hive.appendLog({ kind: 'limit-resume', agentId: id, provider: w.provider });
             try { liveWebContents()?.send('hive:limitResume', { agentId: id, text: limitResumeText(w.provider, 'capacity-restored') }); } catch { /* window torn down */ }
           }
@@ -277,7 +280,7 @@ export async function limitBeat(): Promise<void> {
   const { live, dormant } = limitRosterAgents();
   const seen = new Set<string>();
   const thresholds = getEngineThresholds(readConfig());
-  /** The agent's walk for its card, as entries and the tier group of each ('reserved' for a reserved one). */
+  /** The agent's walk for its card, as entries and the tier group of each (walkGroupOf). */
   const walkOf = (a: LimitAgentView, w = a.pinned ? null : agentWalk(a, now)): { list: AgentModelEntry[]; groups: string[] } => {
     if (w?.difficulty === 'hard') {
       const eligible = w.walk.filter((x) => hardStepEntry(w, x.entry));
@@ -447,7 +450,7 @@ export async function limitBeat(): Promise<void> {
     // A resume restarts the agent's work; the wait stays until closing time ends or is cancelled.
     if (closingTime.isActive()) continue;
     limitWaits.delete(id);
-    if (ptyForAgent(id) && (w.refused || hasWork(id)) && restoredNoticeDue(w, currentForNotice(id, now))) {
+    if (ptyForAgent(id) && resumable(id, w.refused) && restoredNoticeDue(w, currentForNotice(id, now))) {
       hive.appendLog({ kind: 'limit-resume', agentId: id, provider: w.provider });
       try { liveWebContents()?.send('hive:limitResume', { agentId: id, text: limitResumeText(w.provider, w.capacityRestored ? 'capacity-restored' : undefined) }); } catch { /* window torn down */ }
     }

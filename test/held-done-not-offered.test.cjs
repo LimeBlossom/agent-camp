@@ -21,6 +21,7 @@ const { openCards } = loadTs('src/shared/openCards.ts');
 const { campHeldCardIds } = loadTs('src/main/quotaWatch.ts');
 const { tasksOf, rosterIdsOf, mailWakesAgent, startPromptText, startTaskOf, ownedStartCards } = loadTs('src/shared/dormantWake.ts');
 const { cardStartRefusal } = loadTs('src/main/todoNudge.ts');
+const { campToolEngine } = loadTs('src/shared/campToolCall.ts');
 const { mergeOnlyHoldsWake } = loadTs('src/shared/mergeOnly.ts');
 const { AgentSdkScheduler } = loadTs('src/main/agentSdkScheduler.ts');
 const { queuedPoolCard } = loadTs('src/shared/poolCard.ts');
@@ -244,7 +245,7 @@ test('the outbox check reads the file name finish_card writes for an id with oth
 // held cards too.
 const RAW = {
   'hiveContext.ts': 1, // at-rest check of a live session's own card
-  'mainPool.ts': 3, // the card gate's worked-set (2), the shutdown hold, which ignores cards
+  'mainPool.ts': 4, // the card gate's worked-set (2), the shutdown hold, which ignores cards
   'mainSpawn.ts': 1, // spawn admission: whether a restart holds this start
   'mainNudges.ts': 1, // ignored-nudge count key
   'mainEngine.ts': 1, // stall ladder: campHeld carries the held cards
@@ -320,7 +321,7 @@ function wakeRig(hive, { mergeOnly = false, live = false } = {}) {
   const scope = {
     hive, openCards, tasksOf, isOpenAsk, rosterIdsOf, poolWakeRefusal, mailWakesAgent, mergeOnlyHoldsWake,
     ...loadTs('src/main/poolAssignment.ts'), ...loadTs('src/main/poolWakeRetry.ts'),
-    queuedPoolCard, workerNeeds, batchConfig,
+    queuedPoolCard, workerNeeds, batchConfig, ...loadTs('src/shared/poolProjects.ts'), projectNames: () => undefined,
     wakeModeTasks: () => hive.tasks().tasks,
     closingTime: { wakeMode: () => 'normal', isActive: off }, restartPending: { state: () => null }, newTurnHeld: off,
     holdsDormantWake: off, mergeOnlyOn: () => mergeOnly, limitHeld: off, ptyForAgent: () => undefined,
@@ -450,8 +451,8 @@ function patchGate(hive) {
   assert.ok(start >= 0, 'main gates card patches');
   let gate;
   run(source.slice(start, source.indexOf('\n});', start) + 4), {
-    hive: { setCardPatchGate: (fn) => { gate = fn; }, appendLog: () => {}, offerCards: hive.offerCards.bind(hive) },
-    openCards, tasksOf, cardStartRefusal, mergeOnlyOn: off, restartPendingRefusal: () => null, restartPending: { state: () => null },
+    hive: { setCardPatchGate: (fn) => { gate = fn; }, appendLog: () => {}, offerCards: hive.offerCards.bind(hive), heldOff: hive.heldOff.bind(hive), agentProvider: hive.agentProvider.bind(hive) },
+    openCards, tasksOf, cardStartRefusal, campToolEngine, mergeOnlyOn: off, restartPendingRefusal: () => null, restartPending: { state: () => null },
     todoNudgeFacts: () => ({ eligible: true, canClose: true }), todoNudger: { mayWork: off }
   });
   return (sender, cardId) => gate(sender, cardId, { status: 'doing' }, hive.tasks());
@@ -574,7 +575,7 @@ function sdkPrompt(hive) {
   const start = source.indexOf('prompt: (id, pick, { tasks, messages, retry }) =>');
   assert.ok(start >= 0, 'main gives the SDK scheduler a prompt');
   return run(`var option = { ${source.slice(start, source.indexOf('wake: (req) =>', start))} };`, {
-    hive, join: path.join, tasksOf, startPromptText, startTaskOf, ownedStartCards
+    hive, join: path.join, campToolEngine, tasksOf, startPromptText, startTaskOf, ownedStartCards
   }).option.prompt;
 }
 

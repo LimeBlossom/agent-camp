@@ -227,8 +227,9 @@ test('a card still on a former worker\'s branch: finish_card takes the caller\'s
 });
 
 test('a card on a former worker\'s branch with no branch of the caller\'s: finish_card says whose it is', async (t) => {
-  const f = await floor(t, { assignee: 'ada', branch: FORMER }, [FORMER, `squirtle/${ID}`]);
-  for (const [id, name] of [[RETIRED, 'Bulbasaur'], ['squirtle-abc123', 'Squirtle']]) {
+  // The card's field names a branch that is gone, so nothing picks between the two that exist.
+  const f = await floor(t, { assignee: 'ada', branch: FORMER }, [`charmander/${ID}`, `squirtle/${ID}`]);
+  for (const [id, name] of [[RETIRED, 'Bulbasaur'], ['charmander-abc123', 'Charmander'], ['squirtle-abc123', 'Squirtle']]) {
     await f.hive.ensureAgent({ id, name, provider: 'claude', cwd: path.dirname(f.root) });
   }
   const { res } = await finishFrom(t, f, 'main');

@@ -955,24 +955,133 @@ test('own detached worktree: untracked files alone go along to the card branch',
   assert.match(sh(cwd, 'status', '--porcelain'), /\?\? evidence\.txt/, 'still untracked');
 });
 
-test('own detached worktree: an untracked file the card branch also has is refused; a keep that cannot carry it says so; discard saves it', async (t) => {
+/** Untracked files in the way of the switch, each of them tracked on the card branch: saved, cleared, started. */
+for (const [name, content] of [['identical to', 'red tests'], ['different from', 'mine']]) {
+  test(`own detached worktree: an untracked copy ${name} the card branch's file is saved and the worker starts`, async (t) => {
+    const f = floor(t);
+    const sent = spyMail(f);
+    const cwd = await detachedAtParent(f);
+    fs.writeFileSync(path.join(cwd, 'Red.cs'), content);
+    fs.writeFileSync(path.join(cwd, 'unrelated.txt'), 'evidence');
+    const inj = await startCard(f);
+    assert.equal(inj.cwd, cwd);
+    assert.equal(headName(cwd), 'bulb/wwr-x');
+    assert.equal(read(cwd, 'Red.cs'), 'red tests');
+    assert.equal(read(cwd, 'unrelated.txt'), 'evidence');
+    const refs = discardRefs(f);
+    assert.equal(refs.length, 1);
+    assert.equal(sh(f.repo, 'show', `${refs[0]}:Red.cs`), content);
+    assert.throws(() => sh(f.repo, 'cat-file', '-e', `${refs[0]}:unrelated.txt`), 'only the blockers are saved');
+    const notes = String(ledgerCard(f).notes);
+    assert.equal(notes.split(refs[0]).length, 2, notes);
+    assert.match(notes, /Red\.cs/);
+    assert.equal(bossMail(sent).length, 0);
+  });
+}
+
+/** A clean/smudge pair for Red.cs, set after the branch commits, as git-lfs filters a tracked file. */
+function filterRed(f, clean, smudge) {
+  sh(f.repo, 'config', 'filter.red.clean', clean);
+  sh(f.repo, 'config', 'filter.red.smudge', smudge);
+  fs.writeFileSync(path.join(f.repo, '.git', 'info', 'attributes'), 'Red.cs filter=red\n');
+}
+
+test('own detached worktree: a switch that fails after clearing a blocker names the saved copy', async (t) => {
+  const f = floor(t);
+  const cwd = await detachedAtParent(f);
+  fs.writeFileSync(path.join(f.repo, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(cwd, 'Red.cs'), 'mine');
+  let refusal = '';
+  await assert.rejects(startCard(f), (e) => { refusal = e.message; return true; });
+  const [ref] = discardRefs(f);
+  assert.ok(refusal.includes(ref) && refusal.includes('Red.cs'), refusal);
+  const notes = String(ledgerCard(f).notes);
+  assert.ok(notes.includes(`git cat-file --filters ${ref}:<file>`) && notes.includes('Red.cs'), notes);
+});
+
+test('own detached worktree: the command in the blocker note gives back a filtered file\'s own bytes', async (t) => {
+  const f = floor(t);
+  const cwd = await detachedAtParent(f);
+  filterRed(f, 'sed s/^/ptr:/', 'sed s/^ptr://');
+  fs.writeFileSync(path.join(cwd, 'Red.cs'), 'mine');
+  await startCard(f);
+  const [, args, ref] = String(ledgerCard(f).notes).match(/git (cat-file --filters|show) (\S+):<file>/);
+  assert.equal(sh(f.repo, ...args.split(' '), `${ref}:Red.cs`), 'mine');
+});
+
+test('own detached worktree: a copy that does not give back the same bytes is refused, nothing removed', async (t) => {
+  const f = floor(t);
+  const cwd = await detachedAtParent(f);
+  filterRed(f, 'sed s/mine/other/', 'cat');
+  fs.writeFileSync(path.join(cwd, 'Red.cs'), 'mine');
+  await assert.rejects(startCard(f), /uncommitted files/);
+  assert.equal(read(cwd, 'Red.cs'), 'mine');
+  assert.equal(headName(cwd), 'HEAD');
+});
+
+test('own detached worktree: a blocker beside an edited tracked file is refused, nothing removed', async (t) => {
+  const f = floor(t);
+  const cwd = await ownWithRedCommit(f);
+  commitOn(cwd, '.gitignore', 'Library/\nTemp/\n');
+  sh(cwd, 'switch', '-q', '--detach', 'bulb/wwr-x~2');
+  fs.writeFileSync(path.join(cwd, 'Red.cs'), 'mine');
+  fs.writeFileSync(path.join(cwd, '.gitignore'), 'edited');
+  await assert.rejects(startCard(f), /uncommitted files/);
+  assert.equal(read(cwd, 'Red.cs'), 'mine');
+  assert.equal(read(cwd, '.gitignore'), 'edited');
+  assert.equal(discardRefs(f).length, 0);
+});
+
+test('own detached worktree: a blocker whose copy cannot be saved is left and the start refused', async (t) => {
   const f = floor(t);
   const cwd = await detachedAtParent(f);
   fs.writeFileSync(path.join(cwd, 'Red.cs'), 'mine');
+  // A ref of this name leaves no room for any ref below it.
+  sh(f.repo, 'update-ref', 'refs/camp-discard', 'master');
+  await assert.rejects(startCard(f), /will not carry/);
+  assert.equal(headName(cwd), 'HEAD');
+  assert.equal(read(cwd, 'Red.cs'), 'mine');
+  assert.equal(sh(cwd, 'status', '--porcelain'), '?? Red.cs');
+});
+
+test('own detached worktree: a symlink where the branch has a file is refused', async (t) => {
+  const f = floor(t);
+  const cwd = await detachedAtParent(f);
+  fs.symlinkSync('nowhere', path.join(cwd, 'Red.cs'));
   const sent = spyMail(f);
   await assert.rejects(startCard(f), /will not carry[\s\S]*dirtyWorktreeResolution discard/);
-  assert.equal(read(cwd, 'Red.cs'), 'mine');
   assert.equal(headName(cwd), 'HEAD');
   assert.equal(bossMail(sent).length, 1);
   assert.match(bossMail(sent)[0].body, /patch_card id=wwr-x dirtyWorktreeResolution="discard"/, 'the mail names the route that works');
   assert.doesNotMatch(bossMail(sent)[0].body, /dirtyWorktreeResolution="keep"/, 'and not the one that cannot');
   assert.match(bossMail(sent)[0].body, /Red\.cs/);
+  assert.equal(fs.readlinkSync(path.join(cwd, 'Red.cs')), 'nowhere');
+  assert.equal(discardRefs(f).length, 0);
+});
 
+test('own detached worktree: a blocker beside a folder in place of a file is put back and the start refused', async (t) => {
+  const f = floor(t);
+  const cwd = await ownWithRedCommit(f);
+  commitOn(cwd, 'Extra', 'a file');
+  sh(cwd, 'switch', '-q', '--detach', 'bulb/wwr-x~2');
+  fs.writeFileSync(path.join(cwd, 'Red.cs'), 'mine');
+  fs.mkdirSync(path.join(cwd, 'Extra'));
+  fs.writeFileSync(path.join(cwd, 'Extra', 'in.txt'), 'kept');
+  await assert.rejects(startCard(f), /will not carry/);
+  assert.equal(headName(cwd), 'HEAD');
+  assert.equal(read(cwd, 'Red.cs'), 'mine');
+  assert.equal(read(cwd, 'Extra', 'in.txt'), 'kept');
+});
+
+test('own detached worktree: a recorded keep on a blocker is not overridden; a recorded discard then clears it', async (t) => {
+  const f = floor(t);
+  const cwd = await detachedAtParent(f);
+  fs.writeFileSync(path.join(cwd, 'Red.cs'), 'mine');
   record(f, 'keep');
-  await assert.rejects(startCard(f), /recorded keep was not applied[\s\S]*dirtyWorktreeResolution discard/);
+  await assert.rejects(startCard(f), /recorded keep was not applied/);
   assert.equal(read(cwd, 'Red.cs'), 'mine');
   assert.equal(headName(cwd), 'HEAD');
-  assert.equal(bossMail(sent).length, 2, 'the Boss hears that the keep failed');
+  assert.equal(discardRefs(f).length, 0);
 
   record(f, 'discard');
   await startCard(f);
@@ -1030,13 +1139,14 @@ test('own detached worktree: a switch that fails on a stale index.lock offers no
   const cwd = await detachedAtParent(f);
   fs.writeFileSync(path.join(cwd, 'evidence.txt'), 'parent run');
   const lock = sh(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index.lock');
-  fs.writeFileSync(lock, '');
+  // A folder in the lock's place fails the switch and is not a lock a dead git left, so the start does not clear it.
+  fs.mkdirSync(lock);
   const sent = spyMail(f);
   await assert.rejects(startCard(f), (e) => /could not switch[\s\S]*index\.lock/.test(e.message) && !/discard/.test(e.message));
   assert.equal(ledgerCard(f).dirtyWorktreeWait, undefined);
   assert.equal(bossMail(sent).length, 1);
   assert.doesNotMatch(bossMail(sent)[0].body, /discard/);
-  fs.rmSync(lock);
+  fs.rmdirSync(lock);
   await startCard(f);
   assert.equal(headName(cwd), 'bulb/wwr-x');
   assert.equal(read(cwd, 'evidence.txt'), 'parent run');

@@ -3,10 +3,13 @@ import { ipcMain } from './electronBridge';
 import { isDesktopSender } from './desktop';
 import { holdsDormantWake } from './restartPending';
 import { createPromptSubmitWatch } from '../shared/promptSubmit';
-import { mergeRepos } from './workspacePaths';
+import { MERGE_KIND_PROJECT, mergeProjects, mergeRepos } from './workspacePaths';
+import { runHotFileReview } from './hotFileReview';
+import { asyncGit } from './gateConflict';
+import { targetBranch } from './harnessFfMerge';
 import { jailAllowsWorktreeGit } from './agentJail';
 import { runPublicSync, createPublicSyncDeps } from './publicSync';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseModelTiers, TIERS } from '../shared/modelTiers';
 import { isResidentAgent } from './localEngine';
@@ -16,6 +19,7 @@ import { liveModelAllowed, sessionModel } from '../shared/liveModel';
 import { readConfig } from './config';
 import type { WorkerWakeFacts } from './workerWake';
 import { type NudgeCard, openCards, type TodoNudgeFacts, todoNudgeEligible, deliverResidentTodoNudge, todoNudgeText, ignoredTodoNudgeBody, withHeld } from './todoNudge';
+import { campToolEngine } from '../shared/campToolCall';
 import { liveWakeIds } from '../shared/hiveNudge';
 import { tasksOf, mailWakesAgent } from '../shared/dormantWake';
 import { type CodexContextReading, codexContextState } from './codexUsage';
@@ -56,7 +60,7 @@ export function runWorkerWakeBeat(): void {
       isGod: agentId === reg.godId,
       ptyId,
       lastOutputAt: ptyManager.lastOutputAt(ptyId) ?? 0,
-      inboxIds: liveWakeIds(hive.inbox(agentId)),
+      inboxIds: liveWakeIds(hive.wakingInbox(agentId)),
       autoDeliveryPaused: snap.autoDeliveryPaused,
       paused: snap.paused,
       halted: snap.halted,
@@ -70,7 +74,7 @@ export function runWorkerWakeBeat(): void {
     // Re-read at delivery time, not from the facts snapshot: the agent may have
     // drained the mail during the beat, and a nudge naming ids it already filed
     // is the exact staleness #187 exists to stop.
-    const live = liveWakeIds(hive.inbox(agentId));
+    const live = liveWakeIds(hive.wakingInbox(agentId));
     if (!live.length) { console.log(`[worker-wake] ${agentId} drained before delivery, skipping`); continue; }
     const mode = wakeModeFor(agentId);
     if (mode === 'skip') { console.log(`[worker-wake] ${agentId} acked closing time or is closing for a new card, not waking`); continue; }
@@ -170,7 +174,7 @@ export function todoNudgeFacts(agentId: string): TodoNudgeFacts {
   const resident = isResidentAgent(readConfig(), agentId);
   return {
     eligible,
-    hasMail: hive.inbox(agentId).some(mailWakesAgent),
+    hasMail: hive.wakingInbox(agentId).some(mailWakesAgent),
     ...hive.offerCards(agentId, openCards(agentId, ledger).filter((c) => !mergeOnlyHolds(mergeOnlyOn(), c))),
     ...lostSendFact(agentId, ledger),
     finishedCards: ledger.filter((c) => cardOwner(c) === agentId && (c.status === 'blocked' || c.status === 'done')),
@@ -283,7 +287,7 @@ export function installNudges(): void {
     const f = todoNudgeFacts(agentId);
     const ptyId = ptyForAgent(agentId);
     if (!f.eligible || !f.canClose || !ptyId) return { closed: false, live };
-    if (withHeld(f).some((c) => c.status === 'doing')) return { closed: false, live };
+    if (f.awaitingCheck || withHeld(f).some((c) => c.status === 'doing')) return { closed: false, live };
     lastModelClose.set(agentId, now);
     ptyManager.kill(ptyId, { caller: 'nudges', reason: 'a nudge flow ended the session' });
     teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:model-close-park', reason: 'session closed after its model finished its cards' });
@@ -462,6 +466,10 @@ export function sendBossCompactResume(agentId: string): void {
 export function sendTodoNudge(agentId: string, cards: NudgeCard[], opts: { manual?: boolean; ladder?: boolean } = {}): boolean | Promise<boolean> {
   // A pending restart or shutdown holds every automatic nudge (the ladder's too); Lime's tile nudge still goes.
   if (!opts.manual && turnsHeld()) return false;
+  // A card of a project that is off is never typed into a session, by hand either.
+  const on = cards.filter((c) => !hive.heldOff(c));
+  if (cards.length && !on.length) return false;
+  cards = on;
   // Keyed on every open card, not the passed subset, so TodoNudger (all open) and the ladder (pending only) count one set.
   const open = openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[]);
   // True, so TodoNudger latches the held set instead of retrying it every minute; the ladder gets false, nothing was typed.
@@ -471,11 +479,13 @@ export function sendTodoNudge(agentId: string, cards: NudgeCard[], opts: { manua
   if (!wc || !root) return false;
   const outboxDir = join(root, 'agents', agentId, 'outbox');
   const lostSend = hookServer.lostSends.lostFor(agentId, cards);
+  const engine = campToolEngine(hive.agentProvider(agentId));
   if (isResidentAgent(readConfig(), agentId)) {
     return deliverResidentTodoNudge({
       agentId,
       cards,
       outboxDir,
+      engine,
       lostSend,
       prepareCard: () => hive.prepareResidentCard(agentId),
       isAliveAndIdle: () => !!ptyForAgent(agentId) && todoNudger.isIdle(agentId),
@@ -504,7 +514,7 @@ export function sendTodoNudge(agentId: string, cards: NudgeCard[], opts: { manua
       }
     });
   }
-  try { wc.send('hive:todoNudge', { agentId, text: todoNudgeText(cards, outboxDir, { lostSend }) }); } catch { return false; }
+  try { wc.send('hive:todoNudge', { agentId, text: todoNudgeText(cards, outboxDir, { engine, lostSend }) }); } catch { return false; }
   hive.appendLog({ kind: 'todo-nudge', agentId, cards: cards.map((c) => String(c.id)) });
   stuckEscalator.nudged(agentId, open);
   return true;
@@ -542,6 +552,37 @@ export function refuseCardClose(agentId: string, reason: string): { ok: false; e
 /** Public sync (card 2230): a cheap rev-parse each hour; the day gate inside runPublicSync limits it to one attempt a day. */
 export const PUBLIC_SYNC_BEAT_MS = 60 * 60_000;
 let publicSyncRunning = false;
+let hotFileRunning = false;
+/** Weekly hot file check: hourly, but git runs only once a week's slot is due and not yet recorded in the state file. */
+export async function runHotFileReviewBeat(): Promise<void> {
+  const root = hive.root();
+  if (hotFileRunning || !hive.enabled() || !root) return;
+  hotFileRunning = true;
+  try {
+    const { repos, bases } = mergeProjects(root);
+    await runHotFileReview({
+      now: Date.now,
+      settings: readConfig().hotFileReview,
+      repos: (['GT', 'Camp'] as const).flatMap((kind) => repos[kind]
+        ? [{ project: MERGE_KIND_PROJECT[kind], path: repos[kind], ref: `refs/heads/${targetBranch(kind, bases)}` }]
+        : []),
+      git: asyncGit,
+      statePath: join(root, 'hot-file-review.json'),
+      fs: {
+        read: (p) => readFileSync(p, 'utf8'),
+        write: (p, data) => { writeFileSync(`${p}.tmp`, data); renameSync(`${p}.tmp`, p); },
+        rename: renameSync
+      },
+      hive: {
+        tasks: () => hive.tasks(),
+        addTask: (card, refused) => hive.addTask(card, refused),
+        archivedCard: (id) => hive.archivedCard(id)
+      },
+      informBoss: (subject, body) => { hive.send({ to: 'boss', act: 'inform', subject, body }, 'harness'); },
+      log: (row) => hive.appendLog(row as never)
+    });
+  } catch (e) { console.error('[hot-file-review]', e); } finally { hotFileRunning = false; }
+}
 export async function runPublicSyncBeat(): Promise<void> {
   const root = hive.root();
   const repo = mergeRepos(root).Camp;

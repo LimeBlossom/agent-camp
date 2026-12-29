@@ -32,7 +32,7 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
-const { ID, floor } = require('../test-support/merge-every-project-1240-review-fixture.cjs');
+const { ID, floor, commit } = require('../test-support/merge-every-project-1240-review-fixture.cjs');
 
 const { jailPlan, jailArgv, JAIL_BWRAP } = loadTs('src/main/agentJail.ts');
 const { claudeWritable, proposeClaudeChange, landClaudeChange } = loadTs('src/main/claudeProposal.ts');
@@ -70,7 +70,7 @@ function repos(t, scratchRoot) {
   execFileSync('git', ['clone', '-q', live, copy]);
   const r = { base, home, live, scratch, remote, copy, sha: git(live, 'rev-parse', 'HEAD') };
   r.change = (paths, over = {}) => ({ dir: copy, base: r.sha, paths, ...over });
-  r.propose = (paths, over = {}) => proposeClaudeChange({ configDir: live, dirs: claudeWritable(live).dirs, scratch, change: r.change(paths, over), cardId: ID, title: 'change' });
+  r.propose = (paths, over = {}) => proposeClaudeChange({ configDir: live, dirs: claudeWritable(live).dirs, scratch, change: r.change(paths, over), cardId: ID, title: 'change', check: () => {} });
   r.land = (change) => landClaudeChange({ configDir: live, dirs: claudeWritable(live).dirs, change });
   r.untouched = () => {
     assert.equal(git(live, 'rev-parse', 'HEAD'), r.sha);
@@ -142,7 +142,8 @@ test('each bad setting value is refused', (t) => {
   fs.symlinkSync(outside, path.join(r.live, 'out'));
   fs.symlinkSync(path.join(r.live, 'hooks'), path.join(r.live, 'bin', 'sneaky'));
   fs.symlinkSync(r.live, path.join(r.live, 'self'));
-  const bad = ['', '.', '..', 'bin/..', '../x', '/etc', '~/x', 'out', 'bin/sneaky', 'self', 'hooks', 'settings.json', 'rules', 'skills/s', '.credentials.json', '.git', 'plugins', 7];
+  fs.mkdirSync(path.join(r.live, 'memory'));
+  const bad = ['', '.', '..', 'bin/..', '../x', '/etc', '~/x', 'out', 'bin/sneaky', 'self', 'hooks', 'settings.json', 'rules', 'skills/s', '.credentials.json', '.git', 'plugins', 'memory', 7];
   for (const entry of bad) {
     const s = claudeWritable(r.live, [entry]);
     assert.deepEqual(s.dirs, [], String(entry));
@@ -164,7 +165,7 @@ test('a bad proposal is refused, and the live repo is untouched', async (t) => {
   put(r.copy, 'settings.json', 'v2\n');
   for (const [p, why] of [
     [`${REVIEW}/link`, /symlink/], [`${REVIEW}/dirlink/secret`, /leads outside/], [`${REVIEW}/sub`, /not a file/], [`${REVIEW}/pipe`, /not a file/],
-    ['settings.json', /not in a/], [`${REVIEW}/../../settings.json`, /not in a/], [secret, /not in a/], [`${REVIEW}/.git/config`, /not in a/],
+    ['../settings.json', /not a file in/], [`${REVIEW}/../../../settings.json`, /not a file in/], [secret, /not a file in/], [`${REVIEW}/.git/config`, /not a file in/],
     [DIGEST, /unchanged/], [`${REVIEW}/typo.py`, /does not exist/]
   ]) await assert.rejects(r.propose([p]), why, p);
   // A folder in the base commit, gone from the copy: named next to a changed file, git would delete nothing and say so nowhere.
@@ -410,6 +411,7 @@ for (const commits of [0, 1]) {
     assert.equal(rc.reviewOf.claudeHead, f.card().claudeChange.head);
     assert.match(rc.description, new RegExp(`show ${rc.reviewOf.claudeHead}`));
     assert.equal(rc.reviewOf.round, 2);
+    assert.match(f.card().claudeChange.mark, /^1:/);
     r.untouched();
     f.report(f.accept());
     await settled();
@@ -420,6 +422,14 @@ for (const commits of [0, 1]) {
     assert.equal(await refusedSentBack(f), 0);
   });
 }
+
+test('the same patch re-sent beside a new commit after a send-back is stamped with that send-back', async (t) => {
+  const { f, propose } = await sentBackFloor(t);
+  commit(f.wts[BRANCH], 'src/after-sendback.txt', 'v2\n');
+  propose('v2\n');
+  await f.until(() => !!f.openReview(), 'the review card');
+  assert.match(f.card().claudeChange.mark, /^1:/);
+});
 
 test('files already sent back at this git head stay refused: resent, on a newer base, or from an earlier round', async (t) => {
   const { f, r, propose, reviewed, sendBack } = await sentBackFloor(t);
@@ -535,9 +545,10 @@ test('a restart between the close and the landing still lands it', async (t) => 
 
 test('a refused proposal refuses the done; an empty paths list withdraws an earlier one', async (t) => {
   const { f, r, reviewed } = await claudeFloor(t);
-  f.writeOut(AGENT, { to: 'boss', act: 'done', subject: `${ID}: x`, cardId: ID, body: f.doneBody(), claudeChange: r.change(['settings.json']) });
+  put(r.copy, '.credentials.json', 'v2\n');
+  f.writeOut(AGENT, { to: 'boss', act: 'done', subject: `${ID}: x`, cardId: ID, body: f.doneBody(), claudeChange: r.change(['.credentials.json']) });
   await f.until(() => /Done refused/.test(f.workerText()), 'the refusal');
-  assert.match(f.workerText(), /not in a ~\/\.claude folder open to workers/);
+  assert.match(f.workerText(), /\.credentials\.json/);
   assert.equal(f.reviewCards().length, 0);
   await reviewed('v2\n');
   f.writeOut(AGENT, { to: 'boss', act: 'done', subject: `${ID}: x`, cardId: ID, body: f.doneBody(), claudeChange: { paths: [] } });

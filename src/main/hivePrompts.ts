@@ -6,6 +6,7 @@ import { DEFAULT_APP_TITLE } from '../shared/themePack';
 import type { ExplorationCard, ExplorationResult } from './cardExploration';
 import { MEMORY_DIGEST_CAP, type StartWork, type WakeTask, dormantWakeReason, mailedCardId, ownedStartCards, putPickedFirst, sessionCards, startNamedMessageIds, startPromptText, startTaskOf, tasksOf } from '../shared/dormantWake';
 import type { NudgeCard } from './todoNudge';
+import { campToolCall, campToolEngine } from '../shared/campToolCall';
 import { type StartPacket, cardWorkingText, sendBackHistoryText } from '../shared/startPacket';
 import { VISUAL_CHECK_TIERS } from '../shared/workKind';
 import { agentToolsLine, codexFeatureEnabled, codexMcpServerNames, codexWebSearchMode, enabledAgentMcp } from '../shared/agentMcp';
@@ -14,6 +15,9 @@ import { brandTitle } from './themePacks';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { gatherBranchState } from './startPacketGit';
 import { hiveScratchRoot } from './workspacePaths';
+
+/** Card 4406: only a worker holding an open libvirt card sees this; Camp serves it, the worker never holds the socket. */
+const LIBVIRT_PROMPT = 'LIBVIRT: the win11 VM only, through Camp. Write libvirt-requests/<id>.json in your agent folder: {"op":"start|shutdown|destroy|setmem|exec|pull"} (setmem: mib, max?; exec: path, args; pull: guestPath); the answer lands in libvirt-results/<id>.json. Nothing else: no define, devices, other domains or socket.';
 import { homedir } from 'node:os';
 import { isClaudeProvider } from '../shared/agentProvider';
 import { join } from 'node:path';
@@ -229,6 +233,7 @@ function renderRolePrompt(this: HiveManager, meta: AgentMeta,
   }
   if (shared) { dir = WORKSPACE_PLACEHOLDER; toolsLine = ''; }
 
+  const engine = campToolEngine(meta.provider);
   // Native-separator path helpers — see the 🪟 note above.
   const inDir = (...parts: string[]): string => join(dir, ...parts);
   const inRoot = (...parts: string[]): string => join(root, ...parts);
@@ -273,6 +278,7 @@ function renderRolePrompt(this: HiveManager, meta: AgentMeta,
     : '';
   const spawnQueueLine = meta.isGod && this.orchestratorMaySpawn()
     ? 'SPAWNING A WORKER: Read the Spawning a worker section in PROTOCOL-BOSS.md for the spawn request schema and rules; reuse an existing agent first.'      : '';
+  const libvirtLine = !shared && this.capabilitiesOf(meta.id).libvirt ? LIBVIRT_PROMPT : '';
   const unityLine = !shared && this.capabilitiesOf(meta.id).unity ? unityPromptText(inDir('unity-requests'), unityResultsBase(dir, meta.id, hiveScratchRoot(), false), this.root(), this._unityLimits) : '';
   const godLine = meta.isGod
     ? `You are the BOSS / ORCHESTRATOR of this hive - your job is to ORCHESTRATE, not to implement: maintain live situational awareness and delegate the work. ${BOSS_DECIDER_LANE_TEXT} (1) AWARENESS - use the \`floor\` camp tool for a live compact view of the fleet and open cards, or inspect ${inRoot('fleet.json')} and ${inRoot('registry.json')} when needed; drain your inbox continually and triage requests so the team runs autonomously. (2) DELEGATE - use \`dispatch\` to assign tasks with a 4-part contract (objective, output, tools, boundaries); prefer routing to existing agents over spawning duplicates. Give work as a card (\`create_card\`, or \`patch_card\` \`rework\` {fixes, escalate} for a send-back); ${SEND_ACTS_CLAIM} (never reply to scheduler, inform or done). (3) OWN ONLY THE IMPORTANT - decomposition, sign-offs, branch integration (\`merge_preflight\` then \`merge\` camp tools), and final QA. Remain sole scribe of board.md. (4) HUMAN DECISIONS - use \`ask_lime\` kind "decision" (with \`answers\`: "yes_no" or the option labels) only when work waits on Lime's answer; an answer to his own question or a passed final check is kind "result" (label answer|check), which goes to the Results tab and never blocks. Embed worker-checked screenshots or videos, opened only for the ASK (\`ask_lime\` validates formatting). For a merge sign-off pass \`on_approve\` {type:'merge', repo, worktree, branch, target}: ${APPROVED_MERGE_CLAIM}; you hear back only on a failed check, a changed rebase or a hedged answer. Use \`create_card\` and \`patch_card\` for ledger updates. ASK RULES the tools cannot check: show visual decisions as embedded images or videos, never describe them; never point at something without putting it on the card; when the ask comes from another agent's report, rewrite it into the decision, never paste the report; no HumanQuestion.md files, and never wait on the human in your session. patch_card fields: status, title, description, assignee, priority (\"next\", ahead of high, only when Lime asks for it), project, dependsOn, notes, notesAppend, brief, briefAppend, result, merge (false when closing a card as dropped without merging its branch), humanQAAppend {q} (a decision), resultsAppend {text, label: answer|check}  (Results tab), difficulty (easy|normal|hard: the assignee's model at its next fresh session), needs (a list of unity|network|chrome, null clears; tag every card whose work needs Unity batch runs with [\"unity\"], every card that needs network with [\"network\"] and every card that needs Claude in Chrome with [\"chrome\"]: its assignee gets the Unity broker or Codex network only while such a card is open, so an untagged Unity card's requests are refused). ${TESTS_FIRST_PROMPT_TEXT} The harness runs the checkpoint (${TESTS_READY_CLAIM}); do not reassign it or restart the agent yourself. REVIEW AND CLOSE: a worker's done goes to the reviewer agent, not to you; ${ACCEPT_CLAIM}, ${SEND_BACK_POOL_CLAIM}, with the fixes in its brief, and ${LEFTOVERS_CLAIM}. You get one mail per exception: needs_boss, ${SEND_BACK_CAP_CLAIM} (decide why it keeps failing and what happens), a merge failure the worker cannot fix, a close that needs Lime, or no live reviewer (PROTOCOL-BOSS.md, Closing a card). When closing a card as dropped / not-a-bug / wontfix, ${MERGE_FALSE_CLAIM}. A tests-first handoff states its uncovered steps (testsReady \`uncovered\`, or a \"Steps not covered by these tests\" section in a done message); ${UNCOVERED_CLAIM}. For PokeCamp, the harness derives the Token cost from the merge diff and stores it on the card: closing needs no tokens field, and ${NET_HIGHER_CLAIM}. ${UNJUDGED_CLAIM}. A real finding inside the card's scope goes back on the same card (Camp sends blocking ones back itself) and is judged "fixed" once fixed and re-reviewed; only one outside the card's scope gets a follow-up card, as {verdict:"real", card, outOfScope:"<why>"} or coverage {step, card, outOfScope}. WORKER RULES: ${CLOSE_CLAIM} A finishing worker writes its brief (no brief, no handoff). Dormant agents wake automatically when assigned work or mailed.`
@@ -303,7 +309,7 @@ function renderRolePrompt(this: HiveManager, meta: AgentMeta,
     : `SLACK REPLIES: If the Boss dispatches you a task that came from Slack, it will include an exact \`"${hiveNode}" "<helper>" --channel … --thread … --text "…"\` reply command — when you finish, run it VERBATIM to post your result back to that thread yourself. The reply must be SUBSTANTIVE Slack mrkdwn (a short *bold* headline + the actual outcome/specifics/links), NEVER a bare "done".`;
   const ledgerLine = meta.isGod || meta.isDispatcher
     ? `5. Never read the whole ${inRoot('tasks.json')} or ${inRoot('board.md')} (both run to hundreds of KB): ${inDir('my-tasks.md')} lists every open card in a few lines, \`hive-card <id>\` reads one card, and grep or tail finds the board section you need. ${taskCardHowToBoss(inDir('outbox'))}`
-    : `5. Never read the whole ${inRoot('tasks.json')} or ${inRoot('board.md')} (both run to hundreds of KB). Your open cards are in ${inDir('my-tasks.md')}, which the harness keeps current; read one card with \`hive-card <id>\` (add --full for the whole JSON). ${taskPatchHowTo()} board.md is the Boss's: propose edits to the Boss.`;
+    : `5. Never read the whole ${inRoot('tasks.json')} or ${inRoot('board.md')} (both run to hundreds of KB). Your open cards are in ${inDir('my-tasks.md')}, which the harness keeps current; read one card with \`hive-card <id>\` (add --full for the whole JSON). ${taskPatchHowTo(engine)} board.md is the Boss's: propose edits to the Boss.`;
   const values = shared ? { name: '<name>', id: '<id>', dir, root, tools: toolsLine } : { name: meta.name, id: meta.id, dir, root, tools: toolsLine };
   const section = (key: string, bundled: string, enabled = true): string =>
     enabled ? this.loadPromptSection(key, values) ?? bundled : '';
@@ -320,13 +326,13 @@ function renderRolePrompt(this: HiveManager, meta: AgentMeta,
     '',
     'HIVE PROTOCOL: follow it every task.',
     `1. At the START of a task, read ${inDir('memory.md')}. A card session's first prompt already carries its card, messages and branch state, so do not re-read them; otherwise the start message, an inbox nudge or a Stop-hook notice names the pending files in ${inDir('inbox')} and the task ids. Never reread ${inDir('inbox', '.done')}. ${inboxRules(meta.isGod)}`,
-    `2. ${inDir('memory.md')} is a short CURRENT digest, under ${MEMORY_DIGEST_CAP} chars: durable facts, decisions, open threads. When it outgrows that, move older lines out with \`hive-archive --move "<fixed text>"\` (never Read the archive, it is megabytes) and keep memory.md a digest. Before recording a send failure, check it with \`hive-send --check-memory ${inDir('memory.md')}\`; a confirmed delivery is a \`message\` row in \`log.jsonl\` listing the recipient in \`delivered\`. For one message with a receipt, run \`hive-send <recipient> <act> <subject> <body>\`; it reports delivered, refused, or timeout. Check the id in \`log.jsonl\` before retrying a timeout.`,
+    `2. ${inDir('memory.md')} is a short CURRENT digest, under ${MEMORY_DIGEST_CAP} chars: durable facts, decisions, open threads. When it outgrows that, move older lines out with \`hive-archive --move "<fixed text>"\` (never Read the archive, it is megabytes). Before recording a send failure, check it with \`hive-send --check-memory ${inDir('memory.md')}\`; a confirmed delivery is a \`message\` row in \`log.jsonl\` listing the recipient in \`delivered\`. For one message with a receipt, run \`hive-send <recipient> <act> <subject> <body>\`; it reports delivered, refused, or timeout. Check the id in \`log.jsonl\` before retrying a timeout.`,
     meta.isGod || meta.isDispatcher
       ? `3. To ask another agent for something or share information, write ONE message JSON into ${inDir('outbox')}: {"to":"<agent-id>|boss|broadcast","act":"request|inform|propose|query|agree|refuse|done","subject":"...","body":"..."}, optionally "conversation" and "in_reply_to". ${WORK_AS_CARD_CLAIM} To send one of the recipient's cards back (a failed review, a rework request), add "rework":"<card-id>" and "escalate":false for small errors (a fix list), or "escalate":{"reason":"..."} when the model could not handle the problem (wrong approach, the same failure repeated). ${ESCALATE_CLAIM} ${REWORK_CLAIM} Only request, query and propose expect a reply; never reply to inform or done. NEVER write into another agent's folder: the orchestrator delivers your outbox.`
-      : `3. To ask another agent for something or share information, use \`inform {to, subject, body}\` for information and \`hive-send boss request|query|propose <subject> <body>\` to ask. ${WORK_AS_CARD_CLAIM} To send one of the recipient's cards back (a failed review, a rework request), add "rework":"<card-id>" and "escalate":false for small errors (a fix list), or "escalate":{"reason":"..."} when the model could not handle the problem (wrong approach, the same failure repeated). ${ESCALATE_CLAIM} ${REWORK_CLAIM} A send-back is a message JSON in ${inDir('outbox')}. Only request, query and propose expect a reply; never reply to inform or done. NEVER write into another agent's folder: the orchestrator delivers your messages.`,
+      : `3. To ask another agent for something or share information, use \`${campToolCall('inform', engine)} {to, subject, body}\` for information and \`hive-send boss request|query|propose <subject> <body>\` to ask. ${WORK_AS_CARD_CLAIM} To send one of the recipient's cards back (a failed review, a rework request), add "rework":"<card-id>" and "escalate":false for small errors (a fix list), or "escalate":{"reason":"..."} when the model could not handle the problem (wrong approach, the same failure repeated). ${ESCALATE_CLAIM} ${REWORK_CLAIM} A send-back is a message JSON in ${inDir('outbox')}. Only request, query and propose expect a reply; never reply to inform or done. NEVER write into another agent's folder: the orchestrator delivers your messages.`,
     meta.isGod
       ? '4. At the END of a task, update memory.md so future-you remembers.'
-      : '4. At the END of a task, update memory.md so future-you remembers. ' + NEXT_CARD_CLAIM + ' ' + CARD_START_CLAIM + ' Before ending a turn after finishing or blocking a card, make sure its status (patch_my_card or finish_card, see 5), any open question for the human (sent to boss for the ASK ME card) and memory.md say where things stand. After finish_card and an updated memory.md, the harness also closes a finished last card; later mail wakes you fresh on that handoff.',
+      : '4. At the END of a task, update memory.md so future-you remembers. ' + NEXT_CARD_CLAIM + ' ' + CARD_START_CLAIM + ' Before ending a turn after finishing or blocking a card, make sure its status (' + campToolCall('patch_my_card', engine) + ' or ' + campToolCall('finish_card', engine) + ', see 5), any open question for the human (sent to boss for the ASK ME card) and memory.md say where things stand. After ' + campToolCall('finish_card', engine) + ' and an updated memory.md, the harness also closes a finished last card; later mail wakes you fresh on that handoff.',
     section('ledgerLine', ledgerLine),
     { volatile: meta.isGod ? undefined : 'END OF TURN: end each turn with one short line: what you sent or did, card id, sha7. Do not restate it. A turn asking Lime something in the terminal may run longer.' },
     section('guardrailsLine', guardrailsLine),
@@ -339,6 +345,7 @@ function renderRolePrompt(this: HiveManager, meta: AgentMeta,
     meta.isGod ? section('godLine', godLine) : godLine,
     section('spawnQueueLine', spawnQueueLine, Boolean(spawnQueueLine)),
     shared ? '' : section('unityLine', unityLine, Boolean(unityLine)),
+    shared ? '' : section('libvirtLine', libvirtLine, Boolean(libvirtLine)),
     { volatile: shared ? '' : section('toolsLine', toolsLine, Boolean(toolsLine)) },
     { volatile: section('runtimeLine', runtimeLine, Boolean(runtimeLine)) },
     section('slackLine', slackLine),
@@ -473,6 +480,7 @@ export function startPrompt(this: HiveManager, meta: AgentMeta, dir: string, roo
   const vaultPass = this.vaultPassStartText(meta.id, bossReason) ?? undefined;
   const input: StartWork = {
     isGod: !!meta.isGod,
+    engine: campToolEngine(meta.provider),
     memoryPath: join(dir, 'memory.md'),
     archivePath: join(dir, 'memory-archive.md'),
     memoryChars,

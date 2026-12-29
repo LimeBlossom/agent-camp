@@ -10,6 +10,11 @@ import {
   dirtyCount, dirtyFiles, dirtyHash, discardFiles, gitRun, headOf, holderBusy, holderExemption, holderTrees, isKept, midOperation, parkFiles,
   type CloneRefusal, type CloneRequest, type DiscardedFiles, type HolderTree, type KeptWorktree, type LiveHolder
 } from './cardClone';
+import { clearOrphanLocks } from './worktreeLocks';
+
+/** A discard or a park writes the worktree's index, which a dead git's lock would refuse. */
+const clearLocks = (o: HolderRequest, dir: string): Promise<void> =>
+  clearOrphanLocks(dir, async (cwd, args) => (await gitRun(cwd, args)).out, { onLock: o.onLock });
 
 /** A clone request before the card's branch is picked. */
 export type HolderRequest = Omit<CloneRequest, 'branch'>;
@@ -47,6 +52,7 @@ export async function applyAnswer(o: HolderRequest, asked: DirtyQuestion | undef
   });
   if (head !== asked.head || !asked.hash || await dirtyHash(path) !== asked.hash) return again(`discard was not applied: ${path} changed after the question (or the question did not record its files), so nothing was removed; record keep or discard again`);
   // Only the uncommitted files go, and a copy of them is saved first: the folder and its ignored files stay.
+  await clearLocks(o, path);
   const cleared = await discardFiles(path, o.cardId);
   if ('failed' in cleared) return again(`discard was not applied: ${cleared.failed}`);
   return { clear: true, discarded: { holder, path, ...cleared } };
@@ -63,6 +69,7 @@ export async function parkHolders(o: HolderRequest): Promise<{ parked: Parked[];
   for (const t of await holderTrees({ ...o, branch: '' })) {
     if (await isKept(o.kept, t.path) || !await dirtyCount(t.path)) continue;
     if (holderBusy(stateOf(o, t.holder, t.path), t.checkedOut, o.cardId)) continue;
+    await clearLocks(o, t.path);
     // A pinned detached HEAD moves onto its rescue branch first: the same commit, so no file or index changes.
     if (t.checkedOut === 'HEAD') {
       const op = await midOperation(t.path);

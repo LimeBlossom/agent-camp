@@ -51,6 +51,7 @@ function mount({ saved, projects = ['PokeCamp', 'WWR'], hiveProjects } = {}) {
       '@/markdown/mdLinks': { siblingRoots: () => [] },
       '@/i18n/useDirection': { useRtl: () => false },
       './cardFiles': { useCardFiles: () => ({}) },
+      './AskCode': { AskCode: 'AskCode' },
       './OpenAskAnswer': { OpenAskAnswer: 'OpenAskAnswer' },
       './UnsentReplies': { UnsentReplies: 'UnsentReplies' },
       './CardRelations': { CardRelations: 'CardRelations' }

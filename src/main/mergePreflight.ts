@@ -8,13 +8,14 @@ import path from 'node:path';
 import { inBuildPriority } from './agentScope';
 import { campTempDir } from './campTempDir';
 import { removeTreeSync } from './removeTree';
+import { cardBase, cardRevs } from './cardRange';
 import { openSuiteTmp, leakDetail, realLeakNote } from './suiteTmp';
 import { cleanGitEnv, gitTextEnv, STRIPPED_GIT_ENV_VARS, suiteNode } from './suiteNode';
 import { acquireWorktreeDepsSync, type DepUnlink } from './worktreeDeps';
 import { execGit } from './asyncGitReads';
 import { MOUNT_LIMIT_PREFIX } from './unityAssetMounts';
 import { ASSET_OVERLAY_PREFIX } from './unityPrivateAssets';
-import { runThroughWorktreeRace } from './gitWorktreeRace';
+import { fetchTip } from './gitFetchTip';
 import { suiteIncompleteReason, TODO_DIRECTIVE } from './suiteCompletion';
 import { liveTimings } from './timings';
 import { classifyTypecheck, noVerdict, type TypecheckOutcome } from './typecheckOutcome';
@@ -66,6 +67,8 @@ export interface PreflightResult {
   verdict: 'pass' | 'fail' | 'no-verdict';
   checks: PreflightCheck[];
   error?: string;
+  /** The fetched sha of the branch; absent when the fetch failed. */
+  tip?: string;
 }
 
 /** The result of a set of checks: any failure fails it, else any check with no verdict leaves it with none. */
@@ -112,9 +115,10 @@ export function aiTrailerCommits(repo: string, range: string, run: GitRun): Arra
 }
 
 /** As aiTrailerCommits, but a failed listing names git's exit code and stderr. */
-export function listAiTrailerCommits(repo: string, range: string, run: GitRun): { hits: Array<{ sha: string; trailers: string[] }> } | { error: string } {
-  const log = run(repo, ['log', '--format=%H%x1f%B%x1e', range]);
-  if (log.status !== 0) return { error: `git log ${range} exit ${log.status}: ${(log.stderr || log.stdout).trim() || 'no output'}` };
+export function listAiTrailerCommits(repo: string, range: string | readonly string[], run: GitRun): { hits: Array<{ sha: string; trailers: string[] }> } | { error: string } {
+  const revs = [range].flat();
+  const log = run(repo, ['log', '--format=%H%x1f%B%x1e', ...revs]);
+  if (log.status !== 0) return { error: `git log ${revs.join(' ')} exit ${log.status}: ${(log.stderr || log.stdout).trim() || 'no output'}` };
   const hits: Array<{ sha: string; trailers: string[] }> = [];
   for (const rec of log.stdout.split('\x1e')) {
     const sep = rec.indexOf('\x1f');
@@ -655,7 +659,7 @@ export function resolveTargetRef(target: string): { ref: string; branch: string 
 
 /** Read-only checks before a `merge`: both trees clean (target repo and worker worktree checked separately), the target fast-forwards to the
  *  branch, the tests pass in the worktree, and the branch adds no stray files. Only
- *  `git fetch` writes (FETCH_HEAD), as `merge` itself does. */
+ *  `git fetch` writes (a ref of its own, deleted once read). */
 /** True when the given worktree has moved on to another named branch while `branch` still exists in the repo: the pinned
  *  tip is then merged from a snapshot of the repo, as with no worktree, rather than refused. A detached or older HEAD stays refused. */
 function worktreeMovedToOtherBranch(o: PreflightOptions): boolean {
@@ -688,20 +692,21 @@ export function mergePreflight(o: PreflightOptions): PreflightResult {
 
   // A worker worktree shares the repo's refs, so a worktree git cannot open still has its branch here.
   const { repo, worktree, branch } = o;
-  let fetch = runThroughWorktreeRace(() => git(repo, ['fetch', worktree, branch]));
-  if (fetch.status !== 0 && git(o.repo, ['rev-parse', '--verify', '-q', `refs/heads/${o.branch}`]).status === 0) fetch = runThroughWorktreeRace(() => git(o.repo, ['fetch', '.', `refs/heads/${o.branch}`]));
+  let fetch = fetchTip(git, repo, worktree, branch);
+  if (fetch.status !== 0 && git(o.repo, ['rev-parse', '--verify', '-q', `refs/heads/${o.branch}`]).status === 0) fetch = fetchTip(git, o.repo, '.', `refs/heads/${o.branch}`);
   let added: string[] = [];
   const { ref: targetRef } = resolveTargetRef(o.target);
   if (fetch.status !== 0) {
     checks.push({ name: 'fast-forward', status: 'fail', detail: `git fetch failed: ${(fetch.stderr || fetch.stdout).trim()}` });
   } else {
-    const ff = git(o.repo, ['merge-base', '--is-ancestor', targetRef, 'FETCH_HEAD']);
-    const ahead = git(o.repo, ['rev-list', '--count', `${targetRef}..FETCH_HEAD`]).stdout.trim();
+    const ff = git(o.repo, ['merge-base', '--is-ancestor', targetRef, fetch.sha]);
+    const ahead = git(o.repo, ['rev-list', '--count', `${targetRef}..${fetch.sha}`]).stdout.trim();
     checks.push(ff.status === 0
       ? { name: 'fast-forward', status: 'pass', detail: `${o.target} fast-forwards by ${ahead} commit(s)` }
       : { name: 'fast-forward', status: 'fail', detail: `${o.target} has moved past the branch base; rebase ${o.branch} onto ${o.target} (merge would cherry-pick ${ahead} commit(s))` });
-    added = lines(git(o.repo, ['diff', '--name-only', '--diff-filter=A', `${targetRef}...FETCH_HEAD`]).stdout);
-    const listed = listAiTrailerCommits(o.repo, `${targetRef}..FETCH_HEAD`, git);
+    const own = cardBase(o.repo, targetRef, fetch.sha, git);
+    added = lines(git(o.repo, ['diff', '--name-only', '--diff-filter=A', own ? `${own}..${fetch.sha}` : `${targetRef}...${fetch.sha}`]).stdout);
+    const listed = listAiTrailerCommits(o.repo, cardRevs(o.repo, targetRef, fetch.sha, git) ?? `${targetRef}..${fetch.sha}`, git);
     const hits = 'hits' in listed ? listed.hits : [];
     checks.push('error' in listed
       ? { name: 'trailers', status: 'fail', detail: `could not list ${o.branch} commits for co-author trailers (${listed.error})` }
@@ -715,7 +720,7 @@ export function mergePreflight(o: PreflightOptions): PreflightResult {
   const runsTests = Boolean(o.testCommand) || suite;
   const hasTypecheck = typecheckScript(o.worktree) !== null;
   const hasReleaseCompile = releaseCompileScript(o.worktree) !== null;
-  const pinned = runsTests || hasTypecheck || hasReleaseCompile ? tipCheck(o.worktree, o.branch, fetch.status === 0 ? git(o.repo, ['rev-parse', '--verify', '-q', 'FETCH_HEAD^{commit}']).stdout.trim() : '') : null;
+  const pinned = runsTests || hasTypecheck || hasReleaseCompile ? tipCheck(o.worktree, o.branch, fetch.sha) : null;
   if (pinned) checks.push(pinned);
 
   if (hasTypecheck) {
@@ -740,7 +745,7 @@ export function mergePreflight(o: PreflightOptions): PreflightResult {
     ? { name: 'no-stray-files', status: 'fail', detail: strayAdded.slice(0, 20).map((p) => `added: ${p}`).join('; ') }
     : { name: 'no-stray-files', status: 'pass', detail: `${added.length} added file(s), none stray` });
 
-  return resultOf(checks);
+  return { ...resultOf(checks), ...(fetch.sha ? { tip: fetch.sha } : {}) };
 }
 
 function releaseCompileErrorLines(logPath: string | null | undefined): string {
@@ -976,7 +981,7 @@ export async function mergePreflightInPlace(o: PreflightOptions): Promise<Prefli
   const check = tip?.status === 'fail'
     ? { name: 'release-compile' as const, status: 'fail' as const, detail: 'not run: the worktree is not at the branch tip (see worktree-tip)' }
     : await runReleaseCompileCheck(o);
-  return resultOf([...base.checks, check]);
+  return { ...base, ...resultOf([...base.checks, check]) };
 }
 
 /** Card 3045: preflights get their own child, so a suite of up to NODE_SUITE_MAX_TIMEOUT_SEC never holds the router's

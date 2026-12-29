@@ -5,6 +5,7 @@ export { workspaceOf, capabilitiesOf, brokerAgent, setWorkspace, renameAgent } f
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { AGENT_MCP_IDS, type AgentMcp, type AgentMcpId, claudeMcpConfig, cleanAgentMcp, enabledAgentMcp, setCodexMcpServers } from '../shared/agentMcp';
 import { effortFor, settingEffort } from './effortSetting'; import type { EffortLevel } from '../shared/effort';
+import { campToolEngine } from '../shared/campToolCall';
 import { CARD_NEEDS, type CardNeed, cardNeedsOf, chromeLaunch } from '../shared/cardNeeds';
 import { CLAUDE_HOOK_ADAPTER } from './claudeHookAdapter';
 import { CODEX_SUBAGENT_CATALOG, codexNoSubagentArgs, disableCodexSubagents } from '../shared/codexSubagents';
@@ -28,6 +29,7 @@ import { type McpStdioSpec, catalogMcpServers } from '../shared/mcpCatalog';
 import { type SpawnedWorkerRecord, retiredOnClose } from '../shared/spawnedWorkers';
 import { planDormancy, type StartWork } from '../shared/dormantWake';
 import { PICHU_ID, PICHU_NAME, PICHU_ROLE } from '../shared/bossLane';
+import { inLiveClaudeGit } from './claudeConfigFence';
 import { agentGitDirs, enclosingRepo, gitDirsOf } from './gitDirs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { bridgeOf, isClaudeProvider, isHiveAwareProvider, providerPreset } from '../shared/agentProvider';
@@ -442,7 +444,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   };
   if (meta.isGod) reg.godId = meta.id;
   this.atomicWriteJson(join(root, 'registry.json'), reg);
-  if (!prev && !meta.isGod && !meta.isAssistant && !meta.directAssignOnly) this.poolEnrollSink?.(meta.id, role);
+  if (!prev && !meta.isGod && !meta.isAssistant && !meta.directAssignOnly) this.poolEnrollSink?.(meta.id, role, meta.spawnRequest === true);
   if (meta.isGod) this.scheduleCampMcpCheck(meta);
   if (meta.isGod && this.standingDispatcher) this.ensureDispatcher(root);
   // Only logs on an invalid cwd (rare) — not a per-spawn line, so no log spam.
@@ -451,6 +453,8 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   }
   this.commit(`hive: register ${meta.id}`);
   this.refreshTaskViews(true);
+  // A Boss that just took its seat gets the holds that were waiting for one, in its first turn.
+  if (meta.isGod) { try { this.sweepBossHolds(); } catch (e) { console.error('[boss-hold] sweep at Boss spawn failed:', e); } }
   // Read before the spawn: a fresh session's first turn gets exactly this work.
   const fresh = this.startPrompt(meta, dir, root);
   // A resume continues the old conversation, which still has not read a send-back.
@@ -1187,7 +1191,8 @@ export function lastSession(this: HiveManager, agentId: string): string | undefi
  */
 export function sandboxWritableDirs(this: HiveManager, meta: AgentMeta, dir: string, root: string, extra?: string[]): string[] {
   const out = [dir, root, meta.cwd ? expandTilde(meta.cwd) : '', ...(extra ?? [])].filter((d) => typeof d === 'string' && d.length > 0);
-  return Array.from(new Set(out));
+  // A worker's copy of ~/.claude can point its .git at the live repo, so the git dirs found from a cwd are checked here too.
+  return Array.from(new Set(out)).filter((d) => meta.isGod || !inLiveClaudeGit(d));
 }
 
 
@@ -1482,7 +1487,7 @@ export function workerPack(this: HiveManager, meta: AgentMeta, dir: string, root
   const parts = this.injectedPromptParts(meta, dir, root, opts.semanticMemory ?? false, opts.knowledgeGraph ?? false, opts.kgCliPath, toolsLine);
   // A prompt template is the user's whole prompt; the pack adds nothing to it.
   if (parts.custom) return { pack: parts.all, seat: '' };
-  const core = buildCore({ rates: this.coreRates(root), protocol: seatTyped ? parts.shared.stable : parts.stable });
+  const core = buildCore({ rates: this.coreRates(root), protocol: seatTyped ? parts.shared.stable : parts.stable, engine: campToolEngine(meta.provider) });
   if (core.length > CORE_CAP) {
     console.error(`[hive] ${meta.id} core is ${core.length} chars, over CORE_CAP ${CORE_CAP}`);
     this.appendLog({ kind: 'core-over-cap', agentId: meta.id, chars: core.length, cap: CORE_CAP });
@@ -1490,7 +1495,7 @@ export function workerPack(this: HiveManager, meta: AgentMeta, dir: string, root
   const memoryDir = join(claudeConfigDir(), 'memory');
   let memoryIndex = '';
   try { memoryIndex = readFileSync(join(memoryDir, 'MEMORY.md'), 'utf8'); } catch { /* no global memory */ }
-  const prior = [priorAssigneeLine(work.prior), otherBranchesLine(work.otherBranches)].filter(Boolean).join('\n');
+  const prior = [priorAssigneeLine(work.prior), otherBranchesLine(work.otherBranches), work.copyNote].filter(Boolean).join('\n');
   const packOpts = {
     core, layer: work.layer ?? EMPTY_LAYER, memoryIndex, memoryDir,
     volatile: seatTyped ? parts.shared.volatile : [parts.volatile, prior].filter(Boolean).join('\n'),

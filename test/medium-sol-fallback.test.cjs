@@ -11,7 +11,7 @@ const { createAgentPicker } = loadTs('src/main/agentPick.ts');
 const { engineFor } = loadTs('src/main/engineChoice.ts');
 const { artWalkSettings, parseModelTiers, resolveAgentWalk, tierOfEntry, validateModelTiers } = loadTs('src/shared/modelTiers.ts');
 const { parseReservations } = loadTs('src/shared/reservations.ts');
-const { entryLabel } = loadTs('src/shared/modelEntry.ts');
+const { cardEngineEntry, entryLabel } = loadTs('src/shared/modelEntry.ts');
 
 const NOW = Date.parse('2026-11-30T23:00:00Z');
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
@@ -38,7 +38,7 @@ function pick({
   const bindings = {
     readConfig: () => ({ modelTiers: tiers, reservations }),
     isLocalOnlyAgent: loadTs('src/main/localEngine.ts').isLocalOnlyAgent,
-    artWalkSettings, parseModelTiers, resolveAgentWalk, parseReservations,
+    artWalkSettings, cardEngineEntry, parseModelTiers, resolveAgentWalk, parseReservations,
     forCardOf: () => card,
     sessionCard: () => card ?? undefined,
     currentStep: loadTs('src/shared/cardSteps.ts').currentStep,

@@ -120,14 +120,15 @@ test('an ordinary base check on a delete-only diff still has nothing to run', as
   } finally { done(); }
 });
 
-test('redOnBaseFor runs the test-fix check for a test-fix testsReady and the ordinary one otherwise', async () => {
+test('redOnBaseFor runs the old test for a test-fix testsReady, and for one with no kind whose tests-only diff changes it', async () => {
   const { dir, g, done } = repo(STALE_TEST);
   try {
     fs.writeFileSync(path.join(dir, 'test/v.test.cjs'), PASSING_TEST);
     g('add', '-A'); g('commit', '-q', '-m', 'replace');
     const head = g('rev-parse', 'HEAD');
     assert.equal((await redOnBaseFor({ worktree: dir, head, kind: 'test-fix' })).oldRed, true);
-    assert.equal((await redOnBaseFor({ worktree: dir, head })).oldRed, undefined);
+    assert.equal((await redOnBaseFor({ worktree: dir, head })).oldRed, true);
+    assert.equal((await redOnBase(dir, head)).oldRed, undefined);
   } finally { done(); }
 });
 
@@ -149,16 +150,17 @@ test('a test-fix testsReady whose diff changes src keeps the ordinary gate', () 
   assert.match(r.reason, /these tests do not catch the bug/);
 });
 
-test('an ordinary testsReady whose tests pass on the base is still cleared, even when an old test was red', () => {
-  const r = redOnBaseReopen(card(ready()), HEAD, FIX_GREEN);
+test('a testsReady with no kind is accepted when its run showed the old test red, and cleared when it did not', () => {
+  assert.equal(redOnBaseReopen(card(ready()), HEAD, FIX_GREEN), null);
+  const r = redOnBaseReopen(card(ready()), HEAD, { ...FIX_GREEN, oldRed: false });
   assert.ok(r);
   assert.equal(r.body.testsReady, null);
   assert.match(r.reason, /these tests do not catch the bug/);
 });
 
-test('the tests-only refusal names the test-fix kind for a red that was a broken test', () => {
+test('the tests-only refusal sends a broken test the run did not confirm to the Boss', () => {
   const r = redOnBaseReopen(card(ready()), HEAD, { ...FIX_GREEN, oldRed: undefined, oldFiles: undefined });
-  assert.match(r.reason, /"kind": "test-fix"/);
+  assert.match(r.reason, /mail the Boss to turn the tests step off/);
 });
 
 test('testsReady takes kind test-fix with its mutation run and stores both on the card', () => {

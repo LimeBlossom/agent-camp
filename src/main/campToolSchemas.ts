@@ -43,16 +43,18 @@ export interface McpToolDefinition {
 
 export const ON_APPROVE_SCHEMA = {
   type: 'object',
-  description: 'Merge sign-off: on "good", harness preflights, fast-forwards branch into target, pushes it unforced (target moved: cherry-pick or worker rebase), closes card, mails worker; other answers go to worker or you',
+  description: 'Merge sign-off (type "merge"), or a ~/.claude change (type "claude-config": patch = absolute path of a git diff against ~/.claude, why; Lime approves the exact diff and the harness applies it). Merge: on "good", harness preflights, fast-forwards branch into target, pushes it unforced (target moved: cherry-pick or worker rebase), closes card, mails worker; other answers go to worker or you',
   properties: {
-    type: { type: 'string', enum: ['merge'] },
+    type: { type: 'string', enum: ['merge', 'claude-config'] },
+    patch: { type: 'string', description: 'claude-config: absolute path of the git diff (git diff origin/HEAD HEAD in a clone with the change committed), at most 20000 characters' },
+    why: { type: 'string', description: 'claude-config: one line on why the change is needed; Lime reads it with the diff' },
     repo: { type: 'string', description: 'Absolute path of the target repository (main tree)' },
     worktree: { type: 'string', description: 'Absolute path of the worker worktree' },
     branch: { type: 'string', description: 'Source branch name' },
     target: { type: 'string', description: 'Target branch name; must be checked out in repo' },
     head: { type: 'string', description: 'Sha Lime is approving; defaults to the branch tip now. A branch that moves after the ask goes back to you' }
   },
-  required: ['type', 'repo', 'worktree', 'branch', 'target']
+  required: ['type']
 };
 
 export const ASK_KIND_SCHEMA = {
@@ -72,6 +74,11 @@ export const RESULT_LABEL_SCHEMA = {
   type: 'string',
   enum: [...RESULT_LABELS],
   description: 'Result only: answer (replies to a question Lime asked) or check (a final check that passed)'
+};
+
+export const OPPORTUNITY_FIELDS = {
+  opportunity: { type: 'string', description: 'Text about something to apply for, enter, sign up for, file or renew: its open save_opportunity id' },
+  noOpportunity: { type: 'string', description: 'Instead of opportunity: why none applies' }
 };
 
 export const STEPS_SCHEMA = {

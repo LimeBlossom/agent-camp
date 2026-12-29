@@ -70,7 +70,6 @@
     "test/camp-sdk-stall-notice.test.cjs",
     "test/camp-spawn-waits-for-engine.test.cjs",
     "test/camp-stale-limit-hold.test.cjs",
-    "test/camp-suite-flake-rerun.test.cjs",
     "test/camp-suite-queue-stuck-bound.test.cjs",
     "test/camp-token-net-own-work.test.cjs",
     "test/card-columns-batch.test.cjs",

@@ -10,6 +10,10 @@ import { reduceStatus, clampPercent, isNewer, installerUrl, shouldShowReleaseDro
 /**
  * Auto-update from GitHub releases.
  *
+ * Currently OFF: `UPDATES_DISABLED` below stops packaged builds from checking,
+ * downloading or installing, whatever `autoUpdate` says. The rest of this
+ * comment describes the paths as they run with that switch off.
+ *
  * Primary path: electron-updater against the `publish` block in
  * electron-builder.yml — the release workflow uploads latest*.yml + zip +
  * blockmaps, macOS builds are Developer ID signed + notarized + stapled, so

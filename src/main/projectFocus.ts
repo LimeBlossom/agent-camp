@@ -11,7 +11,8 @@ export function readProjectFocus(hiveRoot: string): string | null {
   } catch { return null; }
 }
 
-export type ProjectFocusState = { focus: string | null; projects: string[] };
+/** `note`: why the focused project's cards will not start. */
+export type ProjectFocusState = { focus: string | null; projects: string[]; note?: string };
 
 /** What the title bar and the phone page show. Null until the hive root is known: not read yet is not "no focus".
  *  A saved focus the project list lacks is listed too, so a select never falls back to "No focus" for it. */

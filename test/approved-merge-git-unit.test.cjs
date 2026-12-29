@@ -12,7 +12,8 @@ const H1 = 'a'.repeat(40);
 const H2 = 'b'.repeat(40);
 const TARGET = 'lime/local';
 const withGit = (rules, fn) => {
-  const fake = fakeGitRunner(rules);
+  // The card's commits start at BASE unless a test says otherwise.
+  const fake = fakeGitRunner([...rules, ['merge-base', 'BASE\n']]);
   const restore = am.setApprovedGit(fake);
   try { return fn(fake); } finally { restore(); }
 };
@@ -68,7 +69,7 @@ test('limeApprovalFor records the pinned head, the patch ids of target..head and
     assert.equal(a.head, H1);
     assert.equal(a.net, 'same');
     assert.equal(a.branch, 'w1/feature');
-    assert.ok(f.calls[0].args.includes('lime/local..' + H1));
+    assert.ok(f.calls.some((c) => c.args.includes('BASE..' + H1)));
   });
 });
 
@@ -95,7 +96,7 @@ test('limeApprovalCoverage: a rebase with the same patch ids is covered as rebas
 
 test('approvalNewCommitsNote names the commits past the approved patch ids and stays empty otherwise', () => {
   const log = H2 + ' new work\n' + H1 + ' old work\n';
-  const rules = [['log --no-merges --format=%H %s lime/local..refs/heads/w1/feature', log], ['log -p', (c) => c.args.some((x) => x.startsWith(H1)) ? 'OLD' : 'NEW'],
+  const rules = [['log --no-merges --format=%H %s BASE..refs/heads/w1/feature ^lime/local', log], ['log -p', (c) => c.args.some((x) => x.startsWith(H1)) ? 'OLD' : 'NEW'],
     ['patch-id', (c) => (c.input === 'OLD' ? 'p1 x\n' : 'pNew y\n')]];
   withGit(rules, () => {
     const note = am.approvalNewCommitsNote(approvedCard(), '/r', TARGET, 'refs/heads/w1/feature');

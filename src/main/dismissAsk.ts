@@ -4,6 +4,7 @@
  * still around. The Boss gets one mail naming those loose ends and decides what happens
  * to the card. Nothing here deletes or closes anything.
  */
+import { withoutConfigDiff } from './claudeConfigApply';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -93,7 +94,7 @@ export function looseEnds(card: CardLike, deps: { repos?: HarnessFfMergeDeps['re
 export function dismissMailBody(card: { id: string; title?: string; assignee?: string }, ask: { q?: unknown }, ends: LooseEnds): string {
   const lines = [
     `Lime dismissed the ASK ME question on card ${card.id} ("${card.title ?? card.id}", assignee ${card.assignee || 'none'}) without answering it:`,
-    `  Q: ${String(ask.q ?? '')}`,
+    `  Q: ${withoutConfigDiff(String(ask.q ?? ''))}`,
     'The card is still open and blocked; the harness has not closed it or removed anything.',
   ];
   const any = ends.branches.length + ends.worktrees.length + ends.folders.length > 0;

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { cardBase } from './cardRange';
 import { normalizeClaudeConfigFence } from './claudeConfigFence';
 
 /** Card fence and merge fence check, split out of campTools.ts (line ceiling). */
@@ -34,9 +35,16 @@ export function fenceFromCard(hiveRoot: string, cardId: string): string[] | unde
   }
 }
 
-/** Changed paths (renames and copies count both names) that match no fence glob. */
+/** Paths the incoming commits change past `target` and its upstream (renames and copies count both names) that match no fence glob. */
 export function pathsOutsideFence(repo: string, target: string, fence: string[], incoming: string): { paths: string[] } | { error: string } {
-  const diff = spawnSync('git', ['-C', repo, 'diff', '--name-status', '-M', '-z', `refs/heads/${target}...${incoming}`], { encoding: 'utf8' });
+  let failure = '';
+  const base = cardBase(repo, `refs/heads/${target}`, incoming, (cwd, args) => {
+    const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+    if (r.status !== 0) failure = r.stderr || r.stdout;
+    return r;
+  });
+  if (!base) return { error: `git diff for fence check failed: ${failure || `no merge base with ${target}`}` };
+  const diff = spawnSync('git', ['-C', repo, 'diff', '--name-status', '-M', '-z', base, incoming], { encoding: 'utf8' });
   if (diff.status !== 0) return { error: `git diff for fence check failed: ${diff.stderr || diff.stdout}` };
   const fields = diff.stdout.split('\0');
   const changed: string[] = [];
@@ -45,6 +53,11 @@ export function pathsOutsideFence(repo: string, target: string, fence: string[],
     changed.push(...fields.slice(i + 1, i + 1 + take));
     i += take;
   }
+  return { paths: outsideFence(repo, fence, [...new Set(changed)]) };
+}
+
+/** The paths of `repo` that match no glob of the card's fence. */
+export function outsideFence(repo: string, fence: readonly string[], paths: readonly string[]): string[] {
   const globs = normalizeClaudeConfigFence(fence, repo).map((g) => globToRegExp(g.trim()));
-  return { paths: [...new Set(changed)].filter((p) => !globs.some((g) => g.test(p))) };
+  return paths.filter((p) => !globs.some((g) => g.test(p)));
 }

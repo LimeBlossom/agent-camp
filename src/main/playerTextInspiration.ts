@@ -2,29 +2,44 @@
 // ("Inspired by: <work>, <specific detail taken>") in the card or a branch commit, unless the card quotes
 // the added wording verbatim (Lime dictated it). Deterministic; no model turn.
 
-/** Per game repo (matched on the repo folder name): the files whose string literals reach the player. */
-export const PLAYER_TEXT_PATHS: Array<{ repo: RegExp; code: RegExp[]; data: RegExp[]; prose?: true }> = [
+import { codeText, dataText, jsonText, tableText, unityYamlText, type CodeStyle, type HunkLine } from './playerTextLiterals';
+
+/** Per game repo (matched on the repo folder name): the files whose text reaches the player. The first `code` entry
+ *  that matches a file says how its literals are read. `tables` are Key,English,... sheets: only English counts.
+ *  Prefabs and scenes are read in every repo listed. */
+export const PLAYER_TEXT_PATHS: Array<{ repo: RegExp; code: Array<[RegExp, CodeStyle]>; tables: RegExp[]; data: RegExp[]; prose?: true }> = [
   {
     repo: /gravitytactics|wwr/i,
     code: [
-      /Core\/AbilityRegistry\.cs$/, /Core\/Run\/GearFeats\.cs$/, /Core\/View\/FloatingWordLabels\.cs$/,
-      /Logic\.cs$/
+      [/Core\/AbilityRegistry\.cs$/, 'every'], [/Core\/Run\/GearFeats\.cs$/, 'every'], [/Core\/View\/FloatingWordLabels\.cs$/, 'every'],
+      [/Core\/Run\/(?:GearCatalog|DefaultAbilityPool|DefaultWheneverEffectPool|Events\/DefaultEventPool)\.cs$/, 'catalog'],
+      // Simulator, AI, training, dev, scripted-battle and refusal code, board ids and data tables: no screen reads their sentences.
+      [/(?:^|\/)Core\/(?:.*\/)?(?:(?:Sim|AI|Learn|Dev|Scripted|Compatibility)\/.*|BoardPool|ConsentTimeZoneData|PlayerActionApplier|CommandResolver)\.cs$/, 'setters'],
+      [/Logic\.cs$/, 'logic'],
+      // Debug, capture, VFX, attract-bot and scripted-replay code: only its setter lines, the rest is logs and reports.
+      [/Assets\/_Project\/(?:.*\/)?(?:(?:Debug|Capture|VFX)\/.*|[^/]*(?:Autopilot|Watchdog)|AttractMode\/DemoSession|Scripted\/BattleActionPlayer)\.cs$/, 'setters'],
+      [/(?:^|\/)Assets\/_Project\/.*\.cs$/, 'screen'],
+      [/(?:^|\/)Core\/.*\.cs$/, 'screen']
     ],
+    tables: [/Assets\/_Project\/Localization\/(?:UI|Content)\.csv$/],
     data: [/Localization\//i, /Resources\/.*\.(json|csv|txt)$/i, /Store\//i, /Trailer\//i]
   },
   // LitRPGEngine (TypeScript and JSON): `prose` counts only quoted strings of two or more words, so ids and keys do not.
-  { repo: /litrpgengine/i, code: [/^src\/.*\.ts$/, /^ui\/.*\.js$/, /^content\/.*\.ts$/], data: [/^content\/.*\.json$/], prose: true },
-  // ChillSeekersDemake (Rust): only literals in a text-drawing call count (RS_TEXT_CALL), so keys and paths do not.
-  { repo: /chillseekers/i, code: [/Dialogue.*\.cs$/, /Tooltip.*\.cs$/, /\.rs$/], data: [/Localization\//i, /Resources\/(Dialogue|Text|Localization)[^/]*\/.*\.(json|csv|txt)$/i] }
+  { repo: /litrpgengine/i, code: [[/^src\/.*\.ts$/, 'every'], [/^ui\/.*\.js$/, 'every'], [/^content\/.*\.ts$/, 'every']], tables: [], data: [/^content\/.*\.json$/], prose: true },
+  {
+    repo: /chillseekers/i,
+    code: [[/Dialogue.*\.cs$/, 'every'], [/Tooltip.*\.cs$/, 'every'], [/\.rs$/, 'rust']],
+    tables: [],
+    data: [/Localization\//i, /Resources\/(Dialogue|Text|Localization)[^/]*\/.*\.(json|csv|txt)$/i]
+  }
 ];
 
-/** A Logic.cs line only counts when it touches text the player reads. */
-const LOGIC_TEXT_LINE = /\b(Description|DamageInfo|Tooltip|DisplayName|Label|Popup)\b/;
-/** A Rust line draws text the player reads: a draw/label/caption-style call. A comment line never counts. */
-const RS_TEXT_CALL = /\b(draw_text(?:_ex)?|draw_centered_text|centered_text|text|label|caption|title|subtitle|tooltip|message|hint|say|dialogue|show_text|print_text|banner|toast)\s*\(/;
-const RS_COMMENT = /^\s*(\/\/|\/\*|\*)/;
-const STRING_LITERAL = /"((?:[^"\\]|\\.){3,})"/g;
-const WORDY = /[A-Za-z]{3}/;
+/** Editor tools and tests: their strings never reach a player. */
+const NOT_SHIPPED = /(?:^|\/)(?:(?:[^/]*\.)?Editor|[^/]*Tests?|tests)\/|Tests?\.cs$|_tests?\.rs$/;
+const UNITY_YAML = /\.(?:prefab|unity)$/;
+/** Never text data, even inside a Localization folder: Unity's own files, and the WWR .asset tables generated from
+ *  UI.csv and Content.csv. */
+const NOT_DATA = /\.(?:meta|asmdef)$|Assets\/_Project\/Localization\/[^/]*\.asset$/;
 const PROSE_LITERAL = /'((?:[^'\\]|\\.){3,})'|"((?:[^"\\]|\\.){3,})"|`((?:[^`\\]|\\.){3,})`/g;
 const TWO_WORDS = /[A-Za-z]{2}[,.;:!?]?\s+[A-Za-z]/;
 /** A comment, or an error for a programmer. */
@@ -34,6 +49,8 @@ function proseIn(line: string): string[] {
   if (NOT_SHOWN.test(line)) return [];
   return [...line.matchAll(PROSE_LITERAL)].map((m) => m[1] ?? m[2] ?? m[3]).filter((s) => TWO_WORDS.test(s));
 }
+const proseText = (lines: readonly HunkLine[]): string[] => lines.filter((l) => l.changed).flatMap((l) => proseIn(l.text));
+
 /** A real line: starts the line (bullet or quote marks allowed), and neither the work nor the detail is an
  *  unfilled <placeholder>, so a card quoting the template "Inspired by: <work>, <detail>" does not satisfy it. */
 const INSPIRED_BY = /^[\s>*_`-]*Inspired by:\s*(?!<)[^\n,<]*\S[^\n,<]*,\s*(?!<)[^\s<]/im;
@@ -41,37 +58,75 @@ const FILE_HEADER = /^diff --git a\/(.+?) b\/(.+)$/;
 
 export const PLAYER_TEXT_FINDING = 'Player-facing text changed with no "Inspired by: <work>, <specific detail taken>" line in the card result or a branch commit, and the card does not quote the added wording verbatim.';
 
-function addedByFile(diff: string): Map<string, string[]> {
-  const out = new Map<string, string[]>();
-  let cur: string[] | undefined;
-  for (const line of diff.split('\n')) {
-    const h = FILE_HEADER.exec(line);
-    if (h) { cur = []; out.set(h[2], cur); continue; }
-    if (cur && line.startsWith('+') && !line.startsWith('+++')) cur.push(line.slice(1));
+/** One hunk as the file read before and after it, context lines included. */
+interface Hunk { before: HunkLine[]; after: HunkLine[] }
+
+function hunksByFile(diff: string): Map<string, Hunk[]> {
+  const out = new Map<string, Hunk[]>();
+  let hunks: Hunk[] | undefined;
+  for (const raw of diff.split('\n')) {
+    const h = FILE_HEADER.exec(raw);
+    if (h) { hunks = []; out.set(h[2], hunks); continue; }
+    if (!hunks) continue;
+    if (raw.startsWith('@@')) { hunks.push({ before: [], after: [] }); continue; }
+    const sign = raw[0];
+    if (sign !== '+' && sign !== '-' && sign !== ' ') continue;
+    if (!hunks.length) {
+      if (raw.startsWith('+++') || raw.startsWith('---')) continue;
+      hunks.push({ before: [], after: [] });
+    }
+    const hunk = hunks[hunks.length - 1];
+    const line: HunkLine = { text: raw.slice(1).replace(/\r$/, ''), changed: sign !== ' ' };
+    if (sign !== '+') hunk.before.push(line);
+    if (sign !== '-') hunk.after.push(line);
   }
   return out;
 }
 
-/** The added text lines of a game repo's diff: string literals for code files, whole lines for data files. */
-export function addedPlayerText(repo: string, diff: string): string[] {
+type PathEntry = (typeof PLAYER_TEXT_PATHS)[number];
+
+function readerFor(entry: PathEntry, file: string): ((lines: readonly HunkLine[]) => string[]) | undefined {
+  if (NOT_SHIPPED.test(file)) return undefined;
+  if (entry.prose) return [...entry.code.map(([r]) => r), ...entry.data].some((r) => r.test(file)) ? proseText : undefined;
+  if (UNITY_YAML.test(file)) return unityYamlText;
+  if (entry.tables.some((r) => r.test(file))) return tableText;
+  const style = entry.code.find(([r]) => r.test(file))?.[1];
+  if (style) return (lines) => codeText(lines, style);
+  if (NOT_DATA.test(file) || !entry.data.some((r) => r.test(file))) return undefined;
+  return /\.json$/i.test(file) ? jsonText : dataText;
+}
+
+function entryFor(repo: string): PathEntry | undefined {
   const name = repo.split('/').filter(Boolean).pop() ?? repo;
-  const entry = PLAYER_TEXT_PATHS.find((e) => e.repo.test(name));
-  if (!entry) return [];
-  const found: string[] = [];
-  for (const [file, lines] of addedByFile(diff)) {
-    const isData = entry.data.some((r) => r.test(file));
-    const isCode = entry.code.some((r) => r.test(file));
-    if (!isData && !isCode) continue;
-    const logicOnly = isCode && /Logic\.cs$/.test(file);
-    for (const line of lines) {
-      if (entry.prose) { found.push(...proseIn(line)); continue; }
-      if (isData) { if (WORDY.test(line)) found.push(line.trim()); continue; }
-      if (logicOnly && !LOGIC_TEXT_LINE.test(line)) continue;
-      if (/\.rs$/.test(file) && (RS_COMMENT.test(line) || !RS_TEXT_CALL.test(line))) continue;
-      for (const m of line.matchAll(STRING_LITERAL)) if (WORDY.test(m[1])) found.push(m[1]);
-    }
+  return PLAYER_TEXT_PATHS.find((e) => e.repo.test(name));
+}
+
+/** True for a game repo whose diffs are checked for player text. */
+export const checksPlayerText = (repo: string): boolean => entryFor(repo) !== undefined;
+
+/** Git context for every diff given to this check. A setter must share a hunk with the literal it sets, and git's
+ *  default 3 lines lose it in a long concatenated description or a folded m_text value. */
+export const PLAYER_TEXT_CONTEXT = '-U25';
+
+/** Per file, the player text a game repo's diff adds. Wording the same diff also removes was moved, not written. */
+function addedTextByFile(repo: string, diff: string): Map<string, string[]> {
+  const entry = entryFor(repo);
+  const added = new Map<string, string[]>();
+  if (!entry) return added;
+  const removed = new Set<string>();
+  for (const [file, hunks] of hunksByFile(diff)) {
+    const read = readerFor(entry, file);
+    if (!read) continue;
+    for (const h of hunks) for (const s of read(h.before)) removed.add(s);
+    added.set(file, hunks.flatMap((h) => read(h.after)));
   }
-  return found;
+  for (const [file, strings] of added) added.set(file, strings.filter((s) => !removed.has(s)));
+  return added;
+}
+
+/** The player text a game repo's diff adds: wording in code, prefabs and scenes, English table cells, data lines. */
+export function addedPlayerText(repo: string, diff: string): string[] {
+  return [...addedTextByFile(repo, diff).values()].flat();
 }
 
 /** The blocking finding text, or undefined when no player text changed or the change is accounted for.
@@ -124,9 +179,8 @@ export function reviewPlayerText(o: { repo: string; card: string; messages: stri
   // string -> the commit that last added it, and the file it is in
   const seen = new Map<string, { sha: string; load: PlayerTextCommit['load']; file: string }>();
   for (const c of o.commits) {
-    for (const [file, lines] of addedByFile(c.diff)) {
-      const one = `diff --git a/${file} b/${file}\n${lines.map((l) => `+${l}`).join('\n')}\n`;
-      for (const s of addedPlayerText(o.repo, one)) {
+    for (const [file, strings] of addedTextByFile(o.repo, c.diff)) {
+      for (const s of strings) {
         if (isExemptPlayerString(s) || cardLow.includes(s.toLowerCase()) || (still && !still.has(s))) continue;
         seen.set(s, { sha: c.sha, load: c.load, file });
       }

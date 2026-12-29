@@ -9,6 +9,8 @@ import { fleetLimitHold, stalledAgents } from './standupGate';
 import { cardColumnsOf, computeWaitingOn, waitLabel } from '../shared/waitingOn';
 import { liveTimings } from './timings';
 import { readProjectFocus } from './projectFocus';
+import { readProjectSwitches } from './projectSwitches';
+import { cardHeldOff, projectSwitchLines } from '../shared/projectSwitches';
 
 export interface FloorOptions {
   hiveRoot?: string;
@@ -60,8 +62,9 @@ export function floorSummary(opts: FloorOptions): FloorResult {
     } catch { /* unreadable */ }
   }
 
-  const stalled = stalledAgents({ agents: fleetAgents }, { tasks: openTasks }, liveTimings().stallAfterMs / 1000);
-  const banner = [...restartPendingLines(readRestartPending(hiveRoot)), ...mergeOnlyLines(!!hiveRoot && readMergeOnly(hiveRoot))];
+  const switches = readProjectSwitches(hiveRoot);
+  const stalled = stalledAgents({ agents: fleetAgents }, { tasks: openTasks }, liveTimings().stallAfterMs / 1000, Date.now(), (c) => cardHeldOff(c, switches, () => allTasks));
+  const banner = [...restartPendingLines(readRestartPending(hiveRoot)), ...mergeOnlyLines(!!hiveRoot && readMergeOnly(hiveRoot)), ...projectSwitchLines(switches)];
   const focus = hiveRoot ? readProjectFocus(hiveRoot) : null;
   const focusLine = focus ? [`FOCUS: ${focus} (the pool starts its cards first; prefer them when you dispatch)`, ''] : [];
   const lines: string[] = [...banner, ...(banner.length ? [''] : []), ...focusLine, 'ROSTER:'];

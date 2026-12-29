@@ -13,7 +13,7 @@ export interface OpportunityStep {
   id: string;
   title: string;
   owner: StepOwner;
-  /** Finish by this day (YYYY-MM-DD). Absent: the closing day. */
+  /** Finish by this day (YYYY-MM-DD). Absent: the opportunity's own day. */
   due?: string;
   /** The step is done when this card closes. */
   cardId?: string;
@@ -21,14 +21,17 @@ export interface OpportunityStep {
 }
 
 export type OpportunityOutcome =
-  | { kind: 'submitted'; proof: string; at: string; by: string }
+  /** `proof` is absent when the human marked it submitted without a note. */
+  | { kind: 'submitted'; proof?: string; at: string; by: string }
   | { kind: 'skipped'; reason: string; at: string; by: string };
 
 export interface Opportunity {
   id: string;
   title: string;
-  /** Last day it can be taken (YYYY-MM-DD), inclusive. */
-  closes: string;
+  /** Last day it can be taken (YYYY-MM-DD), inclusive. Absent: nobody published one, and `decideBy` is set. */
+  closes?: string;
+  /** Camp's own target day when no closing date is known (YYYY-MM-DD). Never show it as a deadline. */
+  decideBy?: string;
   url?: string;
   project?: string;
   /** Free text: festival, grant, renewal, filing. */
@@ -54,7 +57,9 @@ export interface StepChange { id?: string; title?: string; owner?: string; due?:
 export interface OpportunityChange {
   id?: string;
   title?: string;
+  /** A day, or UNKNOWN_CLOSES together with `decideBy`. */
   closes?: string;
+  decideBy?: string;
   url?: string;
   project?: string;
   kind?: string;
@@ -90,14 +95,23 @@ export function localDay(now: Date): string {
   return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
 }
 
+/** `closes` in a change when no closing date is published. */
+export const UNKNOWN_CLOSES = 'unknown';
+type Days = Pick<Opportunity, 'closes' | 'decideBy'>;
+/** The day it is counted to: the closing day, or Camp's target when none is known. */
+const dayOf = (o: Days): string => o.closes ?? o.decideBy ?? '';
+export const deadlineText = (o: Days): string => (o.closes ? `closes ${o.closes}` : `no known closing date, decide by ${o.decideBy} (Camp's target)`);
+/** Can still be taken. Passing Camp's own target loses nothing, so only a real closing day ends it. */
+export const isOpenOpportunity = (o: Opportunity, today: string): boolean => !o.outcome && (!o.closes || o.closes >= today);
+
 /** Reads the stored file. Throws on a shape it does not know, so a damaged file is never taken for an empty one. */
 export function parseOpportunityState(raw: unknown): OpportunityState {
   if (!isRaw(raw) || !Array.isArray(raw.opportunities) || !Array.isArray(raw.steps)) throw new Error('opportunities file is not readable');
   return { opportunities: raw.opportunities as Opportunity[], steps: raw.steps as OpportunityStep[], notified: Array.isArray(raw.notified) ? raw.notified as string[] : [] };
 }
 
-const TEXT_FIELDS = ['title', 'closes', 'url', 'project', 'kind', 'notes'] as const;
-const CHANGE_KEYS: readonly string[] = ['id', ...TEXT_FIELDS, 'steps', 'submitted', 'skipped', 'reopen'];
+const TEXT_FIELDS = ['title', 'url', 'project', 'kind', 'notes'] as const;
+const CHANGE_KEYS: readonly string[] = ['id', ...TEXT_FIELDS, 'closes', 'decideBy', 'steps', 'submitted', 'skipped', 'reopen'];
 const STEP_KEYS: readonly string[] = ['id', 'title', 'owner', 'due', 'cardId', 'done', 'remove'];
 
 export interface ChangeContext { now: Date; by: string; cards: readonly unknown[]; newId: () => string }
@@ -138,7 +152,7 @@ function changeOpportunity(state: OpportunityState, change: OpportunityChange, c
   const found = next.opportunities.find((o) => o.id === change.id);
   if (create && found) refuse(`opportunity ${change.id} already exists`);
   if (!create && !found) refuse(`unknown opportunity: ${change.id}`);
-  const opp: Opportunity = found ?? { id: str(change.id), title: '', closes: '', steps: [], createdAt: at, history: [] };
+  const opp: Opportunity = found ?? { id: str(change.id), title: '', steps: [], createdAt: at, history: [] };
 
   if (change.reopen) {
     if (!opp.outcome) refuse('it is already open');
@@ -153,15 +167,17 @@ function changeOpportunity(state: OpportunityState, change: OpportunityChange, c
     if (typeof change[field] !== 'string') refuse(`${field} must be text`);
     const value = str(change[field]);
     if (value === (opp[field] ?? '')) continue;
-    if (!value && (field === 'title' || field === 'closes')) refuse(`${field} cannot be empty`);
-    if (!create) said.push(field === 'closes' ? `closes ${opp.closes} to ${value}` : `${field} changed`);
+    if (!value && field === 'title') refuse('title cannot be empty');
+    if (!create) said.push(`${field} changed`);
     if (value) opp[field] = value; else delete opp[field];
   }
   if (!opp.title) refuse('title is required');
-  if (!isDay(opp.closes)) refuse('closes must be a calendar day, YYYY-MM-DD');
+  const daysBefore = deadlineText(opp);
+  changeDays(opp, change, create);
+  if (!create && deadlineText(opp) !== daysBefore) said.push(`${daysBefore}, now ${deadlineText(opp)}`);
   if (opp.url && !/^https?:\/\//i.test(opp.url)) refuse('url must start with http:// or https://');
-  if (create && opp.closes < today) refuse(`closes ${opp.closes} has already passed`);
-  const twin = next.opportunities.find((o) => o.id !== opp.id && !o.outcome && o.closes >= today
+  if (create && dayOf(opp) < today) refuse(`${opp.closes ? 'closes' : 'decideBy'} ${dayOf(opp)} has already passed`);
+  const twin = next.opportunities.find((o) => o.id !== opp.id && isOpenOpportunity(o, today)
     && (o.title.toLowerCase() === opp.title.toLowerCase() || (!!opp.url && o.url === opp.url)));
   if (create && twin) refuse(`already tracked as ${twin.id} (${twin.title})`);
 
@@ -170,8 +186,11 @@ function changeOpportunity(state: OpportunityState, change: OpportunityChange, c
 
   if (change.submitted !== undefined && change.skipped !== undefined) refuse('give submitted or skipped, not both');
   if (change.submitted !== undefined) {
-    const proof = str(change.submitted) || refuse('submitted needs its proof: a confirmation number, link, email or file');
-    opp.outcome = { kind: 'submitted', proof, at, by: ctx.by };
+    if (typeof change.submitted !== 'string') refuse('submitted must be text: its proof');
+    const proof = str(change.submitted);
+    // The human sends the form, so their click is enough; anyone else must show it was sent.
+    if (!proof && ctx.by !== 'human') refuse('submitted needs its proof: a confirmation number, link, email or file');
+    opp.outcome = { kind: 'submitted', ...(proof ? { proof } : {}), at, by: ctx.by };
     said.push('submitted');
   }
   if (change.skipped !== undefined) {
@@ -185,7 +204,7 @@ function changeOpportunity(state: OpportunityState, change: OpportunityChange, c
   for (const o of next.opportunities) {
     if (o.outcome) continue;
     for (const s of next.steps.filter((x) => o.steps.includes(x.id) && !x.doneAt && x.due)) {
-      if (s.due! > o.closes) refuse(`step "${s.title}" is due ${s.due}, after "${o.title}" closes on ${o.closes}`);
+      if (s.due! > dayOf(o)) refuse(`step "${s.title}" is due ${s.due}, after "${o.title}" ${o.closes ? `closes on ${o.closes}` : `reaches its decideBy day ${o.decideBy}`}`);
     }
   }
   next.steps = next.steps.filter((s) => next.opportunities.some((o) => o.steps.includes(s.id)));
@@ -193,6 +212,29 @@ function changeOpportunity(state: OpportunityState, change: OpportunityChange, c
   if (!said.length) refuse('nothing to change');
   opp.history.push({ at, by: ctx.by, what: said.join('; ') });
   return { ok: true, state: next, opportunity: opp };
+}
+
+/** Leaves exactly one of `closes` and `decideBy` set. */
+function changeDays(opp: Opportunity, change: OpportunityChange, create: boolean): void {
+  for (const field of ['closes', 'decideBy'] as const) {
+    if (change[field] !== undefined && typeof change[field] !== 'string') refuse(`${field} must be text`);
+  }
+  const closes = str(change.closes);
+  const decideBy = str(change.decideBy);
+  if (closes !== UNKNOWN_CLOSES && (create || change.closes !== undefined)) {
+    if (!isDay(closes)) refuse(`closes must be a calendar day, YYYY-MM-DD, or "${UNKNOWN_CLOSES}" with decideBy when none is published`);
+    if (change.decideBy !== undefined) refuse(`give decideBy only with closes "${UNKNOWN_CLOSES}"`);
+    opp.closes = closes;
+    delete opp.decideBy;
+    return;
+  }
+  if (closes) delete opp.closes;
+  if (change.decideBy !== undefined) {
+    if (opp.closes) refuse(`it closes on ${opp.closes}; give decideBy only with closes "${UNKNOWN_CLOSES}"`);
+    if (!isDay(decideBy)) refuse('decideBy must be a calendar day, YYYY-MM-DD');
+    opp.decideBy = decideBy;
+  }
+  if (!opp.closes && !opp.decideBy) refuse(`closes "${UNKNOWN_CLOSES}" needs decideBy: the day to decide by, YYYY-MM-DD`);
 }
 
 function changeStep(state: OpportunityState, opp: Opportunity, c: StepChange, ctx: ChangeContext): string[] {
@@ -294,7 +336,10 @@ export interface StepView {
 export interface OpportunityView {
   id: string;
   title: string;
-  closes: string;
+  /** The day `daysLeft` counts to: `closes`, or `decideBy` when no closing date is known. */
+  day: string;
+  closes?: string;
+  decideBy?: string;
   daysLeft: number;
   url?: string;
   project?: string;
@@ -316,7 +361,7 @@ export const SUBMIT_SOON_DAYS = 7;
 
 function stepView(step: OpportunityStep, opp: Opportunity, state: OpportunityState, cards: readonly unknown[], today: string): StepView {
   const card = step.cardId ? cardOf(step.cardId, cards) : undefined;
-  const due = step.due ?? opp.closes;
+  const due = step.due ?? dayOf(opp);
   const done = !!step.doneAt || card?.status === 'done';
   const daysLeft = daysBetween(today, due);
   const waits = card && !done ? computeWaitingOn(card, cards) : [];
@@ -330,7 +375,7 @@ function stepView(step: OpportunityStep, opp: Opportunity, state: OpportunitySta
     : parked ? 'parked'
     : daysLeft <= STEP_SOON_DAYS ? 'dueSoon'
     : undefined;
-  const sharedWith = state.opportunities.filter((o) => o.id !== opp.id && !o.outcome && o.closes >= today && o.steps.includes(step.id)).map((o) => o.title);
+  const sharedWith = state.opportunities.filter((o) => o.id !== opp.id && isOpenOpportunity(o, today) && o.steps.includes(step.id)).map((o) => o.title);
   return { id: step.id, title: step.title, due, daysLeft, done, owner: step.owner, holder, startable: !done && !card, ...(step.cardId ? { cardId: str(card?.id) || step.cardId } : {}), ...(problem ? { problem } : {}), sharedWith };
 }
 
@@ -339,23 +384,25 @@ function opportunityView(opp: Opportunity, state: OpportunityState, cards: reado
     const s = state.steps.find((x) => x.id === id);
     return s ? [stepView(s, opp, state, cards, today)] : [];
   });
-  const daysLeft = daysBetween(today, opp.closes);
-  const phase: OpportunityPhase = opp.outcome?.kind ?? (daysLeft < 0 ? 'missed' : 'open');
+  const day = dayOf(opp);
+  const daysLeft = daysBetween(today, day);
+  const phase: OpportunityPhase = opp.outcome?.kind ?? (isOpenOpportunity(opp, today) ? 'open' : 'missed');
   const next = steps.find((s) => !s.done);
   const problem: ProblemKind | undefined = phase !== 'open' ? undefined
     : !steps.length ? 'noSteps'
     : !next && daysLeft <= SUBMIT_SOON_DAYS ? 'notSubmitted'
     : undefined;
-  const risk: OpportunityRisk = steps.some((s) => s.problem === 'late') ? 'late' : problem || steps.some((s) => s.problem) ? 'atRisk' : 'onTrack';
+  const pastTarget = phase === 'open' && daysLeft < 0;
+  const risk: OpportunityRisk = pastTarget || steps.some((s) => s.problem === 'late') ? 'late' : problem || steps.some((s) => s.problem) ? 'atRisk' : 'onTrack';
   const { steps: _ids, createdAt: _c, history: _h, ...fields } = opp;
-  return { ...fields, daysLeft, phase, risk, steps, ...(next ? { next } : {}), ...(problem ? { problem } : {}) };
+  return { ...fields, day, daysLeft, phase, risk, steps, ...(next ? { next } : {}), ...(problem ? { problem } : {}) };
 }
 
-/** Open ones first, soonest closing first; then the ended ones, latest first. */
+/** Open ones first, soonest day first; then the ended ones, latest first. */
 export function opportunityViews(state: OpportunityState, cards: readonly unknown[], today: string): OpportunityView[] {
   const views = state.opportunities.map((o) => opportunityView(o, state, cards, today));
-  const open = views.filter((v) => v.phase === 'open').sort((a, b) => a.closes.localeCompare(b.closes));
-  const ended = views.filter((v) => v.phase !== 'open').sort((a, b) => b.closes.localeCompare(a.closes));
+  const open = views.filter((v) => v.phase === 'open').sort((a, b) => a.day.localeCompare(b.day));
+  const ended = views.filter((v) => v.phase !== 'open').sort((a, b) => b.day.localeCompare(a.day));
   return [...open, ...ended];
 }
 
@@ -403,13 +450,20 @@ const STEP_LINES: Partial<Record<ProblemKind, (s: StepView) => string>> = {
   cardMissing: (s) => `its card is gone: ${s.title}`
 };
 
+function alertHeading(v: OpportunityView): string {
+  if (v.closes) return v.phase === 'missed' ? `${v.title}: closed ${dayText(v.closes)}` : `${v.title}: closes ${dayText(v.closes)}, ${leftText(v.daysLeft)}`;
+  return `${v.title}: no known closing date, Camp's target ${v.daysLeft < 0 ? `was ${dayText(v.day)}` : `is ${dayText(v.day)}, ${leftText(v.daysLeft)}`}`;
+}
+
 export function planOpportunityAlerts(views: readonly OpportunityView[], today: string, leads: AlertLeads = DEFAULT_ALERT_LEADS): OpportunityAlert[] {
   const out: OpportunityAlert[] = [];
   for (const v of views) {
-    const heading = v.phase === 'missed' ? `${v.title}: closed ${dayText(v.closes)}` : `${v.title}: closes ${dayText(v.closes)}, ${leftText(v.daysLeft)}`;
+    const heading = alertHeading(v);
     const add = (key: string, line: string): void => { out.push({ key: `${v.id}:${key}`, opportunityId: v.id, heading, line, ...(v.url ? { url: v.url } : {}) }); };
     if (v.phase === 'missed') add(`missed:${v.closes}`, 'Missed: no submission was recorded');
     if (v.phase !== 'open') continue;
+    // Said once: with no closing day the entry stays open, so a daily late line would never stop.
+    if (v.daysLeft < 0) { add(`target:${v.day}`, 'Not decided yet: submit it, skip it or move the target'); continue; }
     for (const s of v.steps) {
       if (s.done) continue;
       const who = s.holder === 'human' ? 'you' : 'Camp';
@@ -420,7 +474,7 @@ export function planOpportunityAlerts(views: readonly OpportunityView[], today: 
       if (lead !== undefined) add(`due:${s.id}:${s.due}:${lead}`, `Yours, due ${leftText(s.daysLeft)}: ${s.title}`);
     }
     const lead = reachedLead(leads.closing, v.daysLeft);
-    if (lead !== undefined) add(`closing:${v.closes}:${lead}`, v.next ? `Next: ${v.next.title}` : v.steps.length ? 'Every step is done. Not submitted yet' : 'No steps planned');
+    if (lead !== undefined) add(`closing:${v.day}:${lead}`, v.next ? `Next: ${v.next.title}` : v.steps.length ? 'Every step is done. Not submitted yet' : 'No steps planned');
   }
   return out;
 }

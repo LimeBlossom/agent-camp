@@ -18,7 +18,7 @@ const FINDINGS_KEPT = 200;
 export const MERGE_REVIEW_VERDICTS = ['real', 'false', 'fixed', 'unjudged'] as const;
 export type MergeReviewVerdict = typeof MERGE_REVIEW_VERDICTS[number];
 export type MergeReviewSeverity = 'blocking' | 'non-blocking';
-export interface MergeReviewFinding { id: string; repo: string; head: string; text: string; severity?: MergeReviewSeverity; author?: ReviewAuthor }
+export interface MergeReviewFinding { id: string; repo: string; head: string; text: string; severity?: MergeReviewSeverity; author?: ReviewAuthor; noCodeChange?: true }
 export type MergeReviewVerdicts = Record<string, { verdict?: string; missed?: boolean; card?: string }>;
 const DIFF_CAP_CHARS = 400_000;
 const RECENT_REVIEWS_KEPT = 40;
@@ -60,10 +60,11 @@ export function reviewCardBrief(card: (StepsCard & { id?: unknown; title?: unkno
     ...(desc ? ['', '## Description', desc] : []),
     ...(result ? ['', '## Result', result] : [])].join('\n');
 }
-import { addedPlayerText, playerTextFinding, reviewPlayerText, type PlayerTextCommit } from './playerTextInspiration';
+import { addedPlayerText, checksPlayerText, PLAYER_TEXT_CONTEXT, playerTextFinding, reviewPlayerText, type PlayerTextCommit } from './playerTextInspiration';
+import { patchKey } from './writingSkillUse';
 
 /** Card 827: what the caller knows about the card for the game-writing gate. loadOf reads the commit's own session. */
-export interface WritingReviewInput { approved?: string[]; cut?: string[]; loadOf: (sha: string, commitMs: number) => { state: PlayerTextCommit['load']; key: string } }
+export interface WritingReviewInput { approved?: string[]; cut?: string[]; loadOf: (sha: string, commitMs: number, patchId?: () => string | undefined) => { state: PlayerTextCommit['load']; key: string } }
 import { NO_ENGINE_REASON } from './reviewRoute';
 export interface MergeReviewRecord { repo: string; head: string; at: number; ok: boolean; findings: number; costUsd: number; turns: number }
 export interface MergeReviewState {
@@ -84,6 +85,10 @@ export interface MergeReviewDeps {
   enabled: () => boolean;
   now: () => number;
   git: (cwd: string, args: string[]) => string;
+  /** One commit's patch id (cleanRebase.commitPatchId); without it an accept covers only the accepted sha. */
+  patchId?: (repo: string, rev: string) => string | undefined;
+  /** Where the branch's own commits start (cardRange.ts), or null when git cannot say: the review then covers everything past the target. */
+  cardBase?: (repo: string, target: string, head: string) => string | null;
   runReview: (job: MergeReviewJob) => Promise<{ ok: boolean; stdout: string; creditRefused?: boolean }>;
   /** Why the credit cannot pay for a review now (exhausted, reserved), or null. A refusal skips the review instead of failing it. */
   creditRefusal?: () => string | null;
@@ -128,8 +133,8 @@ export type ReviewScope = 'fix' | 'new' | 'outside';
 const SCOPES: readonly ReviewScope[] = ['fix', 'new', 'outside'];
 /** scenario: the design reviewer's state and wrong outcome (designReview.ts drops a blocking finding without one).
  *  malformed: the findings block did not parse; it blocks whatever the caller filters on. */
-type ReviewItem = { text: string; severity: MergeReviewSeverity; scope?: ReviewScope; scenario?: string; malformed?: true };
-type RawFinding = { severity?: unknown; text?: unknown; scope?: unknown; scenario?: unknown };
+type ReviewItem = { text: string; severity: MergeReviewSeverity; scope?: ReviewScope; scenario?: string; malformed?: true; noCodeChange?: true };
+type RawFinding = { severity?: unknown; text?: unknown; scope?: unknown; scenario?: unknown; noCodeChange?: unknown };
 
 function toItem(f: RawFinding): ReviewItem {
   return {
@@ -137,6 +142,7 @@ function toItem(f: RawFinding): ReviewItem {
     severity: SEVERITIES.includes(f?.severity as MergeReviewSeverity) ? (f.severity as MergeReviewSeverity) : 'blocking',
     ...(SCOPES.includes(f?.scope as ReviewScope) ? { scope: f.scope as ReviewScope } : {}),
     ...(typeof f?.scenario === 'string' && f.scenario.trim() ? { scenario: f.scenario.trim() } : {}),
+    ...(f?.noCodeChange === true ? { noCodeChange: true as const } : {}),
   };
 }
 
@@ -195,7 +201,7 @@ export function parseReview(stdout: string): { text: string; findings: number; i
 
 /** True when a verdict ends a finding's hold: false, fixed, or real, outside the card's scope (outOfScope) and tracked
  *  on its own follow-up card. A real finding inside the card's scope holds until it is fixed on the card (card 2409). */
-const resolvedVerdict = (x?: { verdict?: string; card?: string; outOfScope?: string }): boolean =>
+export const resolvedVerdict = (x?: { verdict?: string; card?: string; outOfScope?: string }): boolean =>
   x?.verdict === 'false' || x?.verdict === 'fixed' || (x?.verdict === 'real' && !!x.card?.trim() && !!x.outOfScope?.trim());
 
 function ledgerRow(rec: MergeReviewRecord, author?: ReviewAuthor): ReviewLedgerRow {
@@ -208,7 +214,10 @@ const usd = (n: number): string => `$${n.toFixed(2)}`;
 export type HeadReviewStatus =
   | { state: 'clean' | 'pending' | 'none' | 'failed' | 'unavailable' }
   | { state: 'infra'; reason: string }
-  | { state: 'blocking'; blocking: string[] };
+  | { state: 'blocking'; blocking: string[]; noCodeChange?: true };
+
+/** True when every finding says no commit settles it: their send-back asks for no code change. */
+export const needsNoCommit = (findings: ReadonlyArray<{ noCodeChange?: true }>): boolean => findings.length > 0 && findings.every((f) => f.noCodeChange === true);
 
 export class MergeReviewer {
   private chain: Promise<void> = Promise.resolve();
@@ -232,11 +241,15 @@ export class MergeReviewer {
     if (!run) return this.skipped.has(key) ? { state: 'unavailable' } : { state: 'none' };
     // A run that failed while the credit is refused cannot be retried, so it waits on nothing: same as a skip.
     if (!run.ok) return this.deps.creditRefusal?.() && !this.deps.fallback?.engine() ? { state: 'unavailable' } : { state: 'failed' };
+    const open = this.openBlocking(repo, head);
+    return open.length ? { state: 'blocking', blocking: open.map((f) => f.text), ...(needsNoCommit(open) ? { noCodeChange: true as const } : {}) } : { state: 'clean' };
+  }
+
+  /** The blocking findings of `head` no verdict has resolved. */
+  openBlocking(repo: string, head: string): MergeReviewFinding[] {
     const v = this.deps.verdicts();
-    const blocking = (st.findingList ?? [])
-      .filter((f) => f.repo === repo && f.head === head && f.severity === 'blocking' && !resolvedVerdict(v[f.id]))
-      .map((f) => f.text);
-    return blocking.length ? { state: 'blocking', blocking } : { state: 'clean' };
+    return (this.deps.loadState().findingList ?? [])
+      .filter((f) => f.repo === repo && f.head === head && f.severity === 'blocking' && !resolvedVerdict(v[f.id]));
   }
 
   constructor(private readonly deps: MergeReviewDeps) {}
@@ -265,6 +278,14 @@ export class MergeReviewer {
     return run;
   }
 
+  /** Where a pre-merge review's range starts, and the range its diff reads; `opts.base` names the target branch. The
+   *  card's base is diffed with two dots (cardRange.ts); only the bare target needs three. */
+  private reviewRange(opts: { repo: string; head: string; base?: string }): { base: string; range: string } {
+    const own = opts.base ? this.deps.cardBase?.(opts.repo, opts.base, opts.head) : `${opts.head}~1`;
+    const base = own ?? opts.base!;
+    return { base, range: `${base}${own ? '..' : '...'}${opts.head}` };
+  }
+
   private async reviewBranchNow(opts: { repo: string; branch: string; head: string; base?: string; card?: string; cardId?: string; writing?: WritingReviewInput }): Promise<{
     ok: boolean; skipped?: boolean; skipReason?: string; infra?: boolean | string; head: string;
     findings: MergeReviewFinding[]; blocking: MergeReviewFinding[]; nonBlocking: MergeReviewFinding[]; text: string;
@@ -277,13 +298,15 @@ export class MergeReviewer {
       d.log({ kind: 'merge-review-skipped', reason: skipReason, repo: opts.repo, head: opts.head, preMerge: true });
       return { ok: true, skipped: true, skipReason, head: opts.head, findings: [], blocking: [], nonBlocking: [], text: '' };
     }
-    const base = opts.base ?? `${opts.head}~1`;
+    const { base, range } = this.reviewRange(opts);
     let preDiff = '';
+    let textDiff = '';
     let changedFiles: string[] = [];
     let gitFailed = false;
     try {
-      changedFiles = d.git(opts.repo, ['diff', '--name-only', '-z', `${base}...${opts.head}`]).split('\0').filter(Boolean);
-      preDiff = d.git(opts.repo, ['diff', '--src-prefix=a/', '--dst-prefix=b/', `${base}...${opts.head}`]);
+      changedFiles = d.git(opts.repo, ['diff', '--name-only', '-z', range]).split('\0').filter(Boolean);
+      preDiff = d.git(opts.repo, ['diff', '--src-prefix=a/', '--dst-prefix=b/', range]);
+      textDiff = this.playerTextDiff(opts.repo, range);
     } catch { gitFailed = true; }
     if (!gitFailed && !preDiff.trim()) {
       d.log({ kind: 'merge-review-skipped', reason: 'empty-diff', repo: opts.repo, head: opts.head, preMerge: true });
@@ -291,13 +314,13 @@ export class MergeReviewer {
     }
     const rec: MergeReviewRecord = { repo: opts.repo, head: opts.head, at: d.now(), ok: false, findings: 0, costUsd: 0, turns: 0 };
     let text = '';
-    let items: Array<{ text: string; severity: MergeReviewSeverity }> = [];
+    let items: ReviewItem[] = [];
     let billing = false;
     let infraWhy = '';
     let commits = '';
     try { commits = d.git(opts.repo, ['log', '--format=%B', `${base}..${opts.head}`]); } catch { /* no commit text: the card alone is checked */ }
-    const writing = gitFailed ? undefined : opts.writing ? this.writingReview(opts.repo, base, opts.head, preDiff, opts.card ?? '', commits, opts.writing) : undefined;
-    const legacy = gitFailed || writing ? undefined : playerTextFinding({ repo: opts.repo, diff: preDiff, card: opts.card, commits });
+    const writing = gitFailed ? undefined : opts.writing ? this.writingReview(opts.repo, base, opts.head, opts.base, textDiff, opts.card ?? '', commits, opts.writing) : undefined;
+    const legacy = gitFailed || writing ? undefined : playerTextFinding({ repo: opts.repo, diff: textDiff, card: opts.card, commits });
     const textFindings = writing ? writing.findings : legacy ? [legacy] : [];
     const textFinding = textFindings.length > 0;
     const textAsk = writing?.ask.length ? { textAsk: writing.ask } : {};
@@ -351,7 +374,7 @@ export class MergeReviewer {
     next.totals = t;
     next.ledger = [...(next.ledger ?? this.history()), ledgerRow(rec, author)];
     const short = opts.head.slice(0, 9);
-    const fresh: MergeReviewFinding[] = rec.ok || textFinding ? items.map((item, i) => ({ id: `${short}#${i + 1}`, repo: opts.repo, head: opts.head, text: item.text.slice(0, FINDING_TEXT_CAP), severity: item.severity, ...(author ? { author } : {}) })) : [];
+    const fresh: MergeReviewFinding[] = rec.ok || textFinding ? items.map((item, i) => ({ id: `${short}#${i + 1}`, repo: opts.repo, head: opts.head, text: item.text.slice(0, FINDING_TEXT_CAP), severity: item.severity, ...(item.noCodeChange ? { noCodeChange: true as const } : {}), ...(author ? { author } : {}) })) : [];
     next.findingList = [...(next.findingList ?? []), ...fresh].slice(-FINDINGS_KEPT);
     d.saveState(next);
     try { d.publishFindings(next.findingList ?? []); } catch { /* the scorecard is a convenience */ }
@@ -376,13 +399,13 @@ export class MergeReviewer {
     const d = this.deps;
     const none = { ok: true, skipped: true, skipReason: 'the reviewer accepted this head', head: opts.head, findings: [], blocking: [], nonBlocking: [], text: '' };
     if (!d.enabled() || !d.repos().includes(opts.repo)) return none;
-    const base = opts.base ?? `${opts.head}~1`;
+    const { base, range } = this.reviewRange(opts);
     let diff = '';
-    try { diff = d.git(opts.repo, ['diff', '--src-prefix=a/', '--dst-prefix=b/', `${base}...${opts.head}`]); } catch { return none; }
+    try { diff = this.playerTextDiff(opts.repo, range); } catch { return none; }
     if (!diff.trim()) return none;
     let commits = '';
     try { commits = d.git(opts.repo, ['log', '--format=%B', `${base}..${opts.head}`]); } catch { /* the card alone is checked */ }
-    const writing = opts.writing ? this.writingReview(opts.repo, base, opts.head, diff, opts.card ?? '', commits, opts.writing) : undefined;
+    const writing = opts.writing ? this.writingReview(opts.repo, base, opts.head, opts.base, diff, opts.card ?? '', commits, opts.writing) : undefined;
     const legacy = writing ? undefined : playerTextFinding({ repo: opts.repo, diff, card: opts.card, commits });
     const texts = writing ? writing.findings : legacy ? [legacy] : [];
     const found: MergeReviewFinding[] = texts.map((t, i) => ({ id: `${opts.head.slice(0, 9)}#w${i + 1}`, repo: opts.repo, head: opts.head, text: t.slice(0, FINDING_TEXT_CAP), severity: 'blocking' }));
@@ -393,26 +416,36 @@ export class MergeReviewer {
     };
   }
 
+  /** The branch diff the text check reads, or '' for a repo it does not cover. Kept apart from the model review's diff,
+   *  whose DIFF_CAP_CHARS budget the wider context would use up. */
+  private playerTextDiff(repo: string, range: string): string {
+    if (!checksPlayerText(repo)) return '';
+    return this.deps.git(repo, ['diff', PLAYER_TEXT_CONTEXT, '--src-prefix=a/', '--dst-prefix=b/', range]);
+  }
+
   /** Card 827: per-commit diffs and times, so each string is checked against its own commit's skill load. Only
    *  runs when the whole diff adds player text, so other repos pay one regex pass. Unknown loads come back as keys. */
-  private writingReview(repo: string, base: string, head: string, diff: string, card: string, messages: string, w: WritingReviewInput): ReturnType<typeof reviewPlayerText> | undefined {
+  private writingReview(repo: string, base: string, head: string, target: string | undefined, diff: string, card: string, messages: string, w: WritingReviewInput): ReturnType<typeof reviewPlayerText> | undefined {
     if (!addedPlayerText(repo, diff).length) return undefined;
     const d = this.deps;
-    const keyOf = new Map<string, string>();
+    const keysOf = new Map<string, string[]>();
     const commits: PlayerTextCommit[] = [];
     try {
-      const log = d.git(repo, ['log', '--reverse', '--no-merges', '--format=%H %ct', `${base}..${head}`]);
+      const log = d.git(repo, ['log', '--reverse', '--no-merges', '--format=%H %ct', `${base}..${head}`, ...(target ? [`^${target}`] : [])]);
       for (const row of log.split('\n').filter(Boolean)) {
         const [sha, ct] = row.trim().split(' ');
         const at = Number(ct) * 1000;
-        const one = d.git(repo, ['show', '--format=', '--src-prefix=a/', '--dst-prefix=b/', sha]);
-        const load = w.loadOf(sha, at);
-        keyOf.set(sha, load.key);
+        const one = d.git(repo, ['show', PLAYER_TEXT_CONTEXT, '--format=', '--src-prefix=a/', '--dst-prefix=b/', sha]);
+        const patchId = (): string | undefined => d.patchId?.(repo, sha);
+        const load = w.loadOf(sha, at, patchId);
+        // Card 888: a held commit is named by its sha and its patch, so the Boss's accept outlives a rebase.
+        const patch = load.state === 'unknown' ? patchId() : undefined;
+        keysOf.set(sha, [load.key, ...(patch ? [patchKey(patch)] : [])]);
         commits.push({ sha, diff: one, load: load.state });
       }
     } catch { return undefined; }
     const r = reviewPlayerText({ repo, card, messages, commits, approved: w.approved, cut: w.cut, finalDiff: diff });
-    return r.unknownLoads ? { ...r, unknownLoads: r.unknownLoads.map((sha) => keyOf.get(sha) ?? sha) } : r;
+    return r.unknownLoads ? { ...r, unknownLoads: r.unknownLoads.flatMap((sha) => keysOf.get(sha) ?? [sha]) } : r;
   }
 
   /** Queues a review of the range this merge added; resolves when it is done. Never throws. */
@@ -455,7 +488,7 @@ export class MergeReviewer {
     if (!gitFailed && !preDiff.trim()) return skip('empty-diff');
     const rec: MergeReviewRecord = { repo: m.repo, head: m.head, at: d.now(), ok: false, findings: 0, costUsd: 0, turns: 0 };
     let text = '';
-    let items: Array<{ text: string; severity: MergeReviewSeverity }> = [];
+    let items: ReviewItem[] = [];
     let billing = false;
     try {
       if (gitFailed) throw new Error('diff failed');
@@ -483,7 +516,7 @@ export class MergeReviewer {
     next.totals = t;
     next.ledger = [...(next.ledger ?? this.history()), ledgerRow(rec, author)];
     const short = m.head.slice(0, 9);
-    const fresh: MergeReviewFinding[] = rec.ok ? items.map((item, i) => ({ id: `${short}#${i + 1}`, repo: m.repo, head: m.head, text: item.text.slice(0, FINDING_TEXT_CAP), severity: item.severity, ...(author ? { author } : {}) })) : [];
+    const fresh: MergeReviewFinding[] = rec.ok ? items.map((item, i) => ({ id: `${short}#${i + 1}`, repo: m.repo, head: m.head, text: item.text.slice(0, FINDING_TEXT_CAP), severity: item.severity, ...(item.noCodeChange ? { noCodeChange: true as const } : {}), ...(author ? { author } : {}) })) : [];
     next.findingList = [...(next.findingList ?? []), ...fresh].slice(-FINDINGS_KEPT);
     if (rec.ok) next.lastReviewed = { ...(next.lastReviewed ?? {}), [m.repo]: m.head };
     if (billing) next.retired = 'billing error: the promo credit looks spent or invalid';

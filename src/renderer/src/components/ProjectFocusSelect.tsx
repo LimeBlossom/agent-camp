@@ -6,7 +6,7 @@ const NO_FOCUS = '';
 
 export function ProjectFocusSelect() {
   /** Null until the saved focus has been read, which is shown as loading, never as "No focus". */
-  const [state, setState] = useState<{ focus: string | null; projects: string[] } | null>(null);
+  const [state, setState] = useState<{ focus: string | null; projects: string[]; note?: string } | null>(null);
   const [error, setError] = useState('');
   const pullRef = useRef<() => void>(() => {});
 
@@ -25,10 +25,10 @@ export function ProjectFocusSelect() {
     if (!state) return;
     const project = value === NO_FOCUS ? null : value;
     const failed = (why: string): void => { setError(why); pullRef.current(); };
-    setState({ ...state, focus: project });
+    setState({ ...state, focus: project, note: undefined });
     setError('');
     void window.cth.setProjectFocus(project)
-      .then((r) => { if (!r.ok) failed(r.error ?? 'Focus not changed'); })
+      .then((r) => { if (!r.ok) failed(r.error ?? 'Focus not changed'); else pullRef.current(); })
       .catch(() => failed('Focus not changed'));
   };
   return (
@@ -42,7 +42,7 @@ export function ProjectFocusSelect() {
         <option value={NO_FOCUS}>{state ? 'No focus' : 'Loading...'}</option>
         {state?.projects.map((p) => <option key={p} value={p}>{p}</option>)}
       </select>
-      {error && <span role="alert" style={{ color: 'var(--cth-warn)' }}>{error}</span>}
+      {(error || state?.note) && <span role="alert" style={{ color: 'var(--cth-warn)' }}>{error || state?.note}</span>}
     </label>
   );
 }

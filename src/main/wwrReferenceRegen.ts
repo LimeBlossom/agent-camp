@@ -8,6 +8,7 @@
 import { execFile } from 'node:child_process';
 import { isAbsolute, normalize } from 'node:path';
 import { DEFAULT_PRIORITY } from '../shared/taskPriority';
+import { tipFetchArgs } from './gitFetchTip';
 
 export const WWR_REFERENCE_LOG_KIND = 'wwr-reference-regen';
 /** Card ids this module opens start with this; only open cards under it are read for duplicate findings. */
@@ -267,8 +268,10 @@ export class WwrReferenceRegen {
    */
   private async rebaseAndPush(vault: string, commit: string, remote: string, merge: string, firstError: string): Promise<string> {
     const short = merge.replace(/^refs\/heads\//, '');
-    await this.gitOk('push', vault, ['fetch', '-q', remote, merge]);
-    const upstream = await this.gitOk('push', vault, ['rev-parse', 'FETCH_HEAD']);
+    const incoming = tipFetchArgs(remote, merge);
+    await this.gitOk('push', vault, incoming.fetch);
+    const upstream = await this.gitOk('push', vault, incoming.read);
+    await this.git(vault, incoming.drop);
     const parent = await this.gitOk('push', vault, ['rev-parse', commit + '^']);
     const parentPushed = await this.git(vault, ['merge-base', '--is-ancestor', parent, upstream]);
     if (parentPushed.code !== 0) throw new StageError('push', 'push rejected and unpushed commits lie under the regen commit ' + commit.slice(0, 9) + ', so it was not rebased', firstError);

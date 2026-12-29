@@ -88,18 +88,54 @@ function floor(cards) {
     playerTextSweptAt: 0
   };
   f.sweepPlayerTextHolds = (gap) => gate.sweepPlayerTextHolds.call(f, gap);
-  f.hold = (rev, msg = { id: 'm1' }) => gate.holdPlayerText.call(f, 'w1', 'god', msg, { repo: CSD, branch: 'b', head: 'h1', target: 'main', testLine: '', cardId: 'c1' }, 'h1', { blocking: [], ...rev });
-  f.answer = (a) => gate.answerPlayerTextHold.call(f, ledger.find((x) => x.id === 'c1'), ledger[0].playerTextHold.q, a);
+  f.hold = (rev, msg = { id: 'm1' }, head = 'h1', tip = head) => gate.holdPlayerText.call(f, 'w1', 'god', msg, { repo: CSD, branch: 'b', head, target: 'main', testLine: '', cardId: 'c1' }, head, { blocking: [], ...rev }, tip);
+  f.answerPlayerTextHold = (c, v) => gate.answerPlayerTextHold.call(f, c, v);
+  f.answer = (a) => { ledger[0].playerTextHold.answer = a; return f.sweepPlayerTextHolds(0); };
   return f;
 }
 
-test('textAsk: one humanQA entry and a hold, no merge; one entry after two reviews', () => {
+test('textAsk: one Boss hold, no question on the card, no merge; one after two reviews', () => {
   const f = floor([card]);
   assert.equal(f.hold({ textAsk: ['A thawing puzzle'] }), true);
   assert.equal(f.hold({ textAsk: ['A thawing puzzle'] }), true);
-  assert.equal(f.ledger[0].humanQA.length, 1);
-  assert.match(f.ledger[0].humanQA[0].q, /^PLAYER TEXT:.*«A thawing puzzle».*keep.*cut/);
+  assert.equal(f.ledger[0].humanQA, undefined);
+  assert.equal(f.bossHolds.length, 1);
+  assert.match(f.bossHolds[0][4], /«A thawing puzzle».*playerTextAnswer.*keep.*cut/);
   assert.deepEqual(f.ledger[0].playerTextHold.strings, ['A thawing puzzle']);
+});
+
+for (const [kind, rev, field] of [
+  ['wording', { textAsk: ['A thawing puzzle'] }, 'playerTextHold'],
+  ['writing load', { unknownLoads: ['s1:d4e5f6a'] }, 'writingLoadHold']
+]) {
+  test(`a new done at a new head with the same ${kind} moves the hold to it and mails the Boss once`, () => {
+    const f = floor([card]);
+    f.hold(rev);
+    // An ordinary send-back leaves the hold on the card.
+    assert.equal(f.hold(rev, { id: 'm2' }, 'h2'), true);
+    assert.equal(f.ledger[0][field].head, 'h2');
+    assert.equal(f.ledger[0][field].done.msg.id, 'm2');
+    assert.equal(f.bossHolds.length, 2);
+  });
+
+  test(`a scratch rebase of the held tip is the same ${kind} hold`, () => {
+    const f = floor([card]);
+    f.hold(rev);
+    assert.equal(f.hold(rev, { id: 'm1' }, 'rebased', 'h1'), true);
+    assert.equal(f.ledger[0][field].head, 'h1');
+    assert.equal(f.bossHolds.length, 1);
+  });
+}
+
+test('a keep not yet swept releases the new done, with no second mail', async () => {
+  const f = floor([card]);
+  f.hold({ textAsk: ['A thawing puzzle'] });
+  f.ledger[0].playerTextHold.answer = 'keep';
+  f.hold({ textAsk: ['A thawing puzzle'] }, { id: 'm2' }, 'h2');
+  assert.equal(f.bossHolds.length, 1);
+  await f.sweepPlayerTextHolds(0);
+  assert.equal(f.redrives[0][2].id, 'm2');
+  assert.equal(f.redrives[0][3].head, 'h2');
 });
 
 test('a blocking finding wins: no hold, no ask', () => {
@@ -122,8 +158,7 @@ test('unknown load: holdForBoss once, hold set, no rework; unknown plus ask hold
 test('keep approves the strings and re-drives the held done through the merge review', async () => {
   const f = floor([card]);
   f.hold({ textAsk: ['A thawing puzzle'] });
-  assert.match(f.answer('keep'), /kept/);
-  await new Promise((r) => setImmediate(r));
+  await f.answer('keep');
   assert.deepEqual(f.ledger[0].playerTextApproved, ['A thawing puzzle']);
   assert.equal(f.ledger[0].playerTextHold, undefined);
   assert.equal(f.redrives.length, 1);
@@ -132,10 +167,10 @@ test('keep approves the strings and re-drives the held done through the merge re
   assert.equal(f.ledger[0].playerTextRedrive, undefined, 'spent once');
 });
 
-test('cut records the string and sends the card back, escalate false', () => {
+test('cut records the string and sends the card back, escalate false', async () => {
   const f = floor([card]);
   f.hold({ textAsk: ['A thawing puzzle'] });
-  assert.match(f.answer('cut it'), /sent back/);
+  await f.answer('cut');
   assert.deepEqual(f.ledger[0].playerTextCut, ['A thawing puzzle']);
   assert.equal(f.reworks.length, 1);
   assert.equal(f.reworks[0].rework, 'c1');
@@ -144,21 +179,14 @@ test('cut records the string and sends the card back, escalate false', () => {
   assert.equal(f.redrives.length, 0);
 });
 
-test('an answer that is neither keep nor cut leaves the hold', () => {
-  const f = floor([card]);
-  f.hold({ textAsk: ['A thawing puzzle'] });
-  assert.match(f.answer('hmm, maybe'), /neither keep nor cut/);
-  assert.ok(f.ledger[0].playerTextHold);
-});
-
-test('closed held card: the sweep drops the hold and dismisses the open ask, no merge attempt', async () => {
-  const f = floor([card]);
-  f.hold({ textAsk: ['A thawing puzzle'] });
-  f.ledger[0].status = 'done';
+test('closed held card: the sweep drops the hold and dismisses an old open ask, no merge attempt', async () => {
+  const q = 'PLAYER TEXT: c1';
+  const f = floor([{ ...card, status: 'done', humanQA: [{ q, askedAt: 't' }], playerTextHold: { strings: ['x y z w'], head: 'h1', q, askedAt: 't' } }]);
   await f.sweepPlayerTextHolds(0);
   assert.equal(f.ledger[0].playerTextHold, undefined);
   assert.ok(f.ledger[0].humanQA[0].dismissedAt);
   assert.equal(f.redrives.length, 0);
+  assert.equal(f.bossHolds.length, 0);
 });
 
 test('restart sweep: an answered keep (redrive on the ledger) re-drives; an unanswered hold stays held', async () => {
@@ -217,6 +245,43 @@ test('writingCheck on an accepted head: no skill load is a blocking finding nami
 test('writingCheck on an accepted head: unknown load comes back as hold keys', () => {
   const r = reviewer().writingCheck({ repo: CSD, branch: 'b', head: 'h7', base: 'base', card: brief, writing: writing('unknown') });
   assert.deepEqual(r.unknownLoads, ['s1:aaaaaaa']);
+});
+
+// A setter more than git's default 3 context lines above the edit: the text check asks for wider context.
+// One word with final punctuation: no sentence rule reads it, only the Description setter, and the gate does not exempt it.
+const FAR_TEXT = 'Frostbitten.';
+function farSetterReviewer({ commitText = CITE, jobs = [] } = {}) {
+  const above = ['        Description =', ...[1, 2, 3, 4, 5, 6].map((n) => `            "part ${n} of the old story " +`)];
+  const diffWith = (args) => {
+    const context = Number(args.find((a) => /^-U\d+$/.test(a))?.slice(2) ?? 3);
+    return ['diff --git a/Core/A.cs b/Core/A.cs', '--- a/Core/A.cs', '+++ b/Core/A.cs', '@@ -1 +1 @@',
+      ...above.slice(-context).map((l) => ` ${l}`), '-            "and the ice forgets";', `+            "${FAR_TEXT}";`, ''].join('\n');
+  };
+  let stored = {};
+  return new MergeReviewer({
+    repos: () => ['/repos/GravityTactics'], enabled: () => true, now: () => 1,
+    git: (_cwd, args) => args.includes('--name-only') ? 'Core/A.cs\0'
+      : args[0] === 'log' && args.includes('--reverse') ? 'aaaaaaa1 1765713600\n'
+      : args[0] === 'log' ? commitText
+      : diffWith(args),
+    runReview: async (job) => { jobs.push(job); return { ok: true, stdout: NO_DEFECTS }; },
+    notifyBoss: () => {}, postResult: () => {}, verdicts: () => ({}), publishFindings: () => {}, log: () => {},
+    loadState: () => stored, saveState: (s) => { stored = JSON.parse(JSON.stringify(s)); }
+  });
+}
+const farInput = { repo: '/repos/GravityTactics', branch: 'b', head: 'h9', base: 'base', card: brief };
+
+test('a setter 6 lines above the edit: the gate asks in both reviewBranch and writingCheck', async () => {
+  const jobs = [];
+  const r = await farSetterReviewer({ jobs }).reviewBranch({ ...farInput, writing: writing(true) });
+  assert.deepEqual(r.textAsk, [FAR_TEXT]);
+  assert.doesNotMatch(jobs[0].diff, /Description =/, 'the model review keeps the default context');
+  assert.deepEqual(farSetterReviewer().writingCheck({ ...farInput, writing: writing(true) }).textAsk, [FAR_TEXT]);
+});
+
+test('a setter 6 lines above the edit: the plain finding sees it too', async () => {
+  const r = await farSetterReviewer({ commitText: 'reword the story' }).reviewBranch(farInput);
+  assert.ok(r.blocking.some((f) => /Inspired by/.test(f.text)));
 });
 
 test('reviewer-accepted head: the pre-merge path hands the writing result to holdPlayerText', async () => {

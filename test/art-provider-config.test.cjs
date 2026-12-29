@@ -20,3 +20,9 @@ test('art is pinned to codex by default, and null lifts the pin', () => {
   writeConfig({ artProvider: null });
   assert.equal(readConfig().artProvider, null);
 });
+
+test('agy is kept to image-making by default, and null lifts it', () => {
+  assert.deepEqual(readConfig().imageOnlyProviders, ['antigravity']);
+  writeConfig({ imageOnlyProviders: null });
+  assert.equal(readConfig().imageOnlyProviders, null);
+});

@@ -17,7 +17,7 @@ const moveRules = (f) => commit(f.repo, 'Core/Rules.cs', 'rules two\n');
 const shared = (first, last) => [first, ...SHARED_LINES.slice(1, -1), last].join('\n') + '\n';
 const maxFiles = (value) => ({ deps: { gtGreenCarryMaxFiles: () => value } });
 
-test('a target move on a file the gate reads lands the tested change on its green, with no second run', async (t) => {
+test('gt-green-carry: a target move on a file the gate reads lands the tested change on its green, with no second run', async (t) => {
   const { f, first, next, evidence } = await runsAfterMove(t, moveRules);
   assert.equal(next.runs.length, 0, 'the gate did not run again');
   const base = git('-C', f.repo, 'rev-parse', TARGET);
@@ -29,6 +29,8 @@ test('a target move on a file the gate reads lands the tested change on its gree
   assert.equal(carried.length, 1, JSON.stringify(carried));
   assert.deepEqual({ branch: carried[0].branch, from: carried[0].from, to: carried[0].to, candidate: carried[0].candidate, read: carried[0].read }, { branch: BRANCH, from: first.base, to: base, candidate: evidence.candidate, read: ['Core/Rules.cs'] });
   assert.deepEqual(next.rows('suite-finished').map((e) => e.outcome), ['ran', 'reused-green-evidence']);
+  assert.deepEqual(next.coreChecks, [evidence.candidate], 'Core was checked once, on the commit about to land');
+  assert.deepEqual([carried[0].coreCheck, typeof carried[0].coreCheckMs], ['passed', 'number']);
   const again = await camp(f);
   await again.suite();
   assert.equal(again.runs.length, 0, 'the same done queued again takes the green saved for the moved target');
@@ -55,12 +57,13 @@ test('a move the gate never reads does not count against the limit', async (t) =
   assert.deepEqual(next.rows('gt-green-carried').map((e) => e.read), [['Core/Rules.cs']]);
 });
 
-test('the target changing a file the tested change also changed runs the gate, even when the two merge cleanly', async (t) => {
+test('gt-green-carry: the target changing a file the tested change also changed runs the gate, even when the two merge cleanly', async (t) => {
   const { f, next, evidence } = await runsAfterMove(t, (f) => commit(f.repo, 'Core/Shared.cs', shared(SHARED_LINES[0], 'target')), undefined, { before: (f) => commit(f.wt, 'Core/Shared.cs', shared('branch', SHARED_LINES.at(-1))) });
   assert.equal(git('-C', f.repo, 'show', `${evidence.candidate}:Core/Shared.cs`) + '\n', shared('branch', 'target'), 'the two edits merged cleanly');
   assert.equal(next.runs.length, 1);
   assert.deepEqual(next.rows('gt-green-dropped').map((e) => [e.reason, e.both]), [['same-file', ['Core/Shared.cs']]]);
   assert.equal(next.rows('gt-green-carried').length, 0);
+  assert.equal(next.coreChecks.length, 0, 'a green refused already costs no Core run');
 });
 
 test('a green whose failures the old target shared is not carried to the moved target', async (t) => {

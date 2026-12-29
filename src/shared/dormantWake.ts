@@ -6,6 +6,7 @@
  * testable on its own, the way `broadcast.ts` is.
  */
 
+import { campToolCall, type CampToolEngine } from './campToolCall';
 import { jobResultLines } from './jobResults';
 import { isProgressOnly } from './hiveNudge';
 import { startPacketText, type StartPacket } from './startPacket';
@@ -244,6 +245,8 @@ export interface StartMessage {
 /** Everything the start prompt says; paths are absolute and native, built by the caller. */
 export interface StartWork {
   isGod: boolean;
+  /** The agent's engine: how its prompt spells the camp tools. */
+  engine: CampToolEngine;
   memoryPath: string;
   archivePath: string;
   memoryChars: number;
@@ -345,7 +348,7 @@ function bundledStartPromptText(w: StartWork): string {
     steps.push(packet ? `Your work, by id:\n${work.join('\n')}` : `Your work, by id (read only these, not the rest of your inbox):\n${work.join('\n')}`);
     const first = tasks[0];
     const startWith = first ? `Start with \`${first.id}\`, the first card above${first.status === 'doing' ? ' (it is already "doing": continue it)' : ''}; work one card at a time. ` : '';
-    steps.push(`${startWith}${cardHelp} Set a card to "doing" when you start it with patch_my_card; never write tasks.json. After handling a message, move its file into inbox/.done/.`);
+    steps.push(`${startWith}${cardHelp} Set a card to "doing" when you start it with ${campToolCall('patch_my_card', w.engine)}; never write tasks.json. After handling a message, move its file into inbox/.done/.`);
     if (first && packet) steps.push(startPacketText(packet));
     if (first) {
       if (first.description?.trim() && !packet) {
@@ -355,7 +358,7 @@ function bundledStartPromptText(w: StartWork): string {
         steps.push(`Card \`${first.id}\` handoff brief:\n${first.brief.trim()}`);
       }
       if (first.project === 'PokeCamp') {
-        steps.push('Include a "Token cost" section in your done message or testsReady handoff brief covering added or removed model turns, wakes, mails, nudges, prompt or tool-description text, who pays (Boss/Opus, worker, Lime’s phone), how often, and "net: lower|same|higher" with one reason. A higher net needs Lime’s approval on the card. The harness derives net, adds and removes from your diff and stores them on the card; send payer and reason (patch_my_card tokens {net, adds, removes, payer, reason}, or the tokens field of finish_card) before your done only when your diff adds or removes session starts, wakes, mails or nudges (anywhere, not only in wake/nudge/mail files). A done on a diff without such code is never refused for tokens.');
+        steps.push(`Include a "Token cost" section in your done message or testsReady handoff brief covering added or removed model turns, wakes, mails, nudges, prompt or tool-description text, who pays (Boss/Opus, worker, Lime’s phone), how often, and "net: lower|same|higher" with one reason. A higher net needs Lime’s approval on the card. The harness derives net, adds and removes from your diff and stores them on the card; send payer and reason (${campToolCall('patch_my_card', w.engine)} tokens {net, adds, removes, payer, reason}, or the tokens field of ${campToolCall('finish_card', w.engine)}) before your done only when your diff adds or removes session starts, wakes, mails or nudges (anywhere, not only in wake/nudge/mail files). A done on a diff without such code is never refused for tokens.`);
       }
     }
     for (const t of tasks.slice(0, START_WORK_LIST_LIMIT)) {

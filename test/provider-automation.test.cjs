@@ -9,7 +9,6 @@ const {
   compactionCommandForProvider,
   contextCommandsForProvider,
   isCompactionCommand,
-  remoteControlCommandForProvider,
   terminalReadySettleMs,
   terminalReadyToReceive
 } = loadTs('src/shared/providerAutomation.ts');
@@ -117,13 +116,6 @@ test('every provider preset has a considered context-command entry', () => {
     assert.ok(entry.clear === null || entry.clear.startsWith('/'), preset.id);
     assert.equal(typeof entry.compactTakesFocus, 'boolean', preset.id);
   }
-});
-
-test('Claude alone receives a remote-control slash command', () => {
-  assert.equal(remoteControlCommandForProvider('claude', 'Michael'), '/remote-control Michael');
-  assert.equal(remoteControlCommandForProvider('codex', 'Jim'), null);
-  assert.equal(remoteControlCommandForProvider('grok', 'Grok'), null);
-  assert.equal(remoteControlCommandForProvider('kimi', 'Pam'), null);
 });
 
 test('provider readiness policies allow each TUI to settle', () => {

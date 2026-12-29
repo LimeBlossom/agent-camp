@@ -19,7 +19,6 @@ import {
   allowCompactionDelivery,
   clearCommandForProvider,
   compactionCommandForProvider,
-  remoteControlCommandForProvider,
   terminalReadyToReceive
 } from '../../../shared/providerAutomation';
 import { DEFAULT_CONTEXT_TRIGGER, bossCompactionFocus, type ContextRule } from '../../../shared/triggers';
@@ -47,7 +46,6 @@ const GOD_ID = 'god';
 const SPAWN_ACCENTS = ['coral', 'mint', 'sky', 'lemon', 'lilac', 'peach'] as const;
 const GOD_PTY = `pty-${GOD_ID}`;
 
-const REMOTE_CONTROL_SETTLE_MS = 1500;
 // Provider-agnostic PTY-quiescence idle fallback (#2e). A non-Claude bridge that
 // fires a 'working' event but never its turn-end signal (Stop / session.idle /
 // agent_end) would pin the agent 'working' forever → the idle-only inbox-wake nudge
@@ -78,9 +76,8 @@ const INITIAL_GOD_PROMPT = [
 ].join('\n');
 
 // Per-pty submission chain. Every submitToPty for a given pty is appended here so
-// two callers (e.g. the boot sequence's /remote-control and the inbox-wake nudge)
-// can NEVER interleave their text + Enter — which jammed them onto one line and
-// produced "Unknown command: /remote-control<next prompt>".
+// two callers (e.g. the boot sequence's orientation prompt and the inbox-wake nudge)
+// can NEVER interleave their text + Enter, which jammed them onto one line.
 const writeChains = new Map<string, Promise<void>>();
 const readyPids = new Map<string, number>();
 const promptSubmits = createPromptSubmitWatch();
@@ -336,7 +333,7 @@ export function useHive(config: HarnessConfig | null): void {
   const limitWaits = useRef<LimitWaits>({});
   // Per-agent timestamp until which auto-typers (inbox-wake #3, queue-drain #4)
   // must leave the agent alone — set while its boot sequence is typing so nothing
-  // collides with /remote-control + the orientation prompt.
+  // collides with the orientation prompt.
   const bootGraceUntil = useRef<Record<string, number>>({});
   // Agents whose one-time TUI protocol seed (Crush, seedDelivery:'type-into-tui')
   // has already been typed — guards effect #3b against re-seeding. (ondev-b)
@@ -488,9 +485,8 @@ export function useHive(config: HarnessConfig | null): void {
       useStore.getState().addAgent(god);
       useStore.getState().setGodStatus('ready');
 
-      // Kick Michael off once his TUI is up. Always re-enable remote control so
-      // the human can approve permission prompts from their phone (best-effort — a
-      // failed/unknown slash command just prints to his terminal and is harmless).
+      // Kick Michael off once his TUI is up. Remote Control is already on: the spawn
+      // passes it as a launch flag (mainSpawn), so nothing is typed for it here.
       // Then, ONLY on a genuinely fresh spawn, hand him the orientation prompt —
       // a RESUMED Michael already has his full context and must not be re-oriented
       // mid-thread (that would reset the floor's situational awareness). Both go
@@ -506,12 +502,6 @@ export function useHive(config: HarnessConfig | null): void {
           if (!started.ok) { useStore.getState().setGodStatus('failed'); return; }
           const resumedGod = started.resumed === true;
           bootGraceUntil.current[GOD_ID] = Date.now() + BOOT_GRACE_MS;
-          const remoteCommand = remoteControlCommandForProvider(godProvider, godName);
-          if (remoteCommand) {
-            // settleMs pauses the chain ~1.5s after /remote-control before the
-            // orientation prompt (fresh spawns only) is submitted next.
-            await submitToPty(GOD_PTY, remoteCommand, godProvider, REMOTE_CONTROL_SETTLE_MS);
-          }
           // A type-into-tui god (Crush) can't ride its hive protocol on argv, so the
           // main process hands it back as seedPrompt, typed FIRST (identity), then the
           // orientation kick; a boot-resumed Boss gets only its resume line (card 2418).

@@ -53,6 +53,8 @@ function rebasedOnto(git: GitRun, repo: string, head: string, target: string): b
     const [email, authored, committed, ...subject] = line.split('\t');
     return { key: [email, authored, ...subject].join('\t'), committed: Number(committed) };
   });
+  // A head with a merge commit is landedIn's alone to answer: a twin on the target may have been reverted since.
+  if (read(['rev-list', '--merges', `${target}..${head}`]).length) return false;
   const missing = read(['cherry', target, head]).filter((l) => l.startsWith('+ '));
   if (!missing.length) return false;
   const onTarget = commits([target, `^${head}`]);

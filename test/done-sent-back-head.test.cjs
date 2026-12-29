@@ -61,10 +61,10 @@ async function floor(t, { branchOnly = false, reviewerSeat = false } = {}) {
     fs.writeFileSync(path.join(outbox, name), JSON.stringify({ to: 'god', act: 'done', subject: CARD + ' done', body: 'ready for merge.', cardId: CARD }));
     await hive.routeSettled();
   };
-  const sendBack = async (sender = 'god') => {
+  const sendBack = async (sender = 'god', extra = {}) => {
     const outbox = path.join(home, 'hive', 'agents', sender, 'outbox');
     fs.mkdirSync(outbox, { recursive: true });
-    fs.writeFileSync(path.join(outbox, 'rework.json'), JSON.stringify({ to: WORKER, act: 'request', subject: 'fix three things', body: 'details', rework: CARD, escalate: false }));
+    fs.writeFileSync(path.join(outbox, 'rework.json'), JSON.stringify({ to: WORKER, act: 'request', subject: 'fix three things', body: 'details', rework: CARD, escalate: false, ...extra }));
     await hive.routeSettled();
   };
   const logRows = (kind) => hive.logTail(500).filter((r) => r.kind === kind && r.id === CARD);
@@ -226,6 +226,74 @@ test('a card with only a branch (no testsReady worktree) still refuses a done at
   await f.sendDone('done-branch-only.json');
   assert.equal(f.logRows('done-refused-sent-back').length, 1, JSON.stringify(f.hive.logTail(20)));
   assert.equal(f.logRows('auto-merge').length, 0);
+});
+
+// A send-back can ask for no code change (task-20261221212535-lo6dtf: the same head was the right answer and its done was refused).
+const NO_CHANGE = { noCodeChange: true };
+const opens = (f) => f.hive.logTail(200).filter((r) => r.kind === 'review-open' && r.id === CARD);
+
+test('noCodeChange: a done at the sent-back head opens a review, and an old accept at that head merges nothing', async (t) => {
+  const f = await floor(t, { reviewerSeat: true });
+  f.hive.setFfMergeDeps({ repos: { GT: f.repo, WWR: f.repo } });
+  await f.sendBack('god', NO_CHANGE);
+  assert.equal(f.card().sentBackHead?.head, f.head, JSON.stringify(f.hive.logTail(20)));
+  assert.equal(f.card().sentBackHead?.noCodeChange, true);
+  assert.match(String(f.card().brief), /No code change is needed/);
+  const old = { repo: f.repo, worktree: f.wt, branch: BRANCH, target: 'main', head: f.head, step: 1 };
+  f.hive.writeTasks(f.hive.readLedger().map((c) => (c.id === CARD ? { ...c, reviewPassed: old } : c)));
+  await f.sendDone('done-same-no-change.json');
+  assert.deepEqual(f.logRows('done-refused-sent-back'), []);
+  assert.equal(opens(f).length, 1, JSON.stringify(f.hive.logTail(20)));
+  assert.equal(f.hive.readLedger().find((c) => c.id === opens(f)[0].reviewCard)?.reviewOf?.head, f.head);
+  assert.equal(f.card().reviewPassed ?? undefined, undefined, 'the accept from before the send-back is void');
+  assert.equal(f.logRows('auto-merge').length, 0);
+  assert.notEqual(f.card().status, 'done');
+});
+
+test('noCodeChange: a small-lane card at the sent-back head goes to review too', async (t) => {
+  const f = await floor(t, { reviewerSeat: true });
+  f.hive.setFfMergeDeps({ repos: { GT: f.repo, WWR: f.repo } });
+  f.hive.writeTasks(f.hive.readLedger().map((c) => (c.id === CARD ? { ...c, lane: 'small' } : c)));
+  await f.sendBack('god', NO_CHANGE);
+  await f.sendDone('done-small.json');
+  assert.equal(opens(f).length, 1, JSON.stringify(f.hive.logTail(20)));
+});
+
+test('noCodeChange: a done at an ancestor of the sent-back head is still refused', async (t) => {
+  const f = await floor(t, { reviewerSeat: true });
+  put(f.wt, 'src/c.ts', 'export const c = 1;');
+  git(f.wt, 'add', '.');
+  git(f.wt, 'commit', '-qm', 'more');
+  await f.sendBack('god', NO_CHANGE);
+  assert.equal(f.card().sentBackHead?.noCodeChange, true);
+  git(f.wt, 'reset', '-q', '--hard', f.head);
+  await f.sendDone('done-older.json');
+  assert.equal(f.logRows('done-refused-sent-back').length, 1, JSON.stringify(f.hive.logTail(20)));
+  assert.equal(opens(f).length, 0);
+});
+
+test('without noCodeChange the refusal says what to do when no code change was asked', async (t) => {
+  const f = await floor(t);
+  await f.sendBack();
+  assert.equal(f.card().sentBackHead?.noCodeChange, undefined);
+  await f.sendDone('done-same-plain.json');
+  assert.equal(f.logRows('done-refused-sent-back').length, 1);
+  assert.match(f.workerMail(), /asked for no code change.*noCodeChange true/);
+});
+
+test('a later normal send-back clears noCodeChange, by rework or by status patch', async (t) => {
+  for (const again of ['sendBack', 'statusSendBack']) {
+    const f = await floor(t, { reviewerSeat: true });
+    await f.sendBack('god', NO_CHANGE);
+    assert.equal(f.card().sentBackHead?.noCodeChange, true);
+    await f[again]();
+    assert.equal(f.card().sentBackHead?.head, f.head, again);
+    assert.equal(f.card().sentBackHead?.noCodeChange, undefined, again);
+    f.hive.writeTasks(f.hive.readLedger().map((c) => (c.id === CARD ? { ...c, status: 'doing' } : c)));
+    await f.sendDone('done-after-normal.json');
+    assert.equal(f.logRows('done-refused-sent-back').length, 1, `${again}: ${JSON.stringify(f.hive.logTail(20))}`);
+    assert.equal(opens(f).length, 0, again);
+  }
 });
 
 test('the review card heads at the branch the done names, not the card\'s stale branch (card lospmp)', async (t) => {

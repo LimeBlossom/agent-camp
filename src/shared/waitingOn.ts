@@ -28,7 +28,9 @@ export type WaitingOnEntry =
   /** Another worker's uncommitted work blocks the start (never the assignee's own): mustAct names who clears it (the holder commits, or the Boss records keep or discard). */
   | { kind: 'dirty-worktree'; mustAct: 'holder' | 'boss'; holder: string; path: string; since: string }
   /** A live agent's worktree holds the card's branch: the pool waits for that agent instead of reclaiming the card every pass. */
-  | { kind: 'branch-held'; holder: string; path: string; since: string };
+  | { kind: 'branch-held'; holder: string; path: string; since: string }
+  /** The start needs a new Unity checkout and the drive is low; the harness clears it when space returns. */
+  | { kind: 'low-disk'; freeGb: number; limitGb: number; since: string };
 
 /** A wait a worker declared on its own card with a task-patch waitingOn (card 2400), stored as the card's
  *  workerWait. A restart wait holds until the next Camp start, a date wait until that time, and a card wait
@@ -220,6 +222,8 @@ function waitsIn(card: unknown, board: BoardIndex): WaitingOnEntry[] {
     });
   }
 
+  const low = card.lowDiskWait;
+  if (isRaw(low)) waits.push({ kind: 'low-disk', freeGb: Number(low.freeGb), limitGb: Number(low.limitGb), since: String(low.since ?? '') });
   const held = card.branchHeldWait;
   if (isRaw(held)) {
     waits.push({
@@ -245,6 +249,7 @@ export function waitLabel(w: WaitingOnEntry): string {
   if (w.kind === 'engine') return `${w.engine} turn`;
   if (w.kind === 'harness-check') return `harness check ${w.check}`;
   if (w.kind === 'merge') return `merge (uncommitted edits in the main tree: ${w.files.join(', ')})`;
+  if (w.kind === 'low-disk') return `disk space (${w.freeGb} GB free, limit ${w.limitGb} GB)`;
   if (w.kind === 'branch-held') return `branch held by ${w.holder}`;
   if (w.kind === 'dirty-worktree') return w.mustAct === 'boss' ? 'dirty-worktree (Boss must record keep or discard)' : `dirty-worktree (${w.holder} must commit)`;
   return w.kind;

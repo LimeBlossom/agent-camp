@@ -2,10 +2,14 @@
 import { join } from 'node:path';
 import type { HiveManager } from './hive';
 import type { HiveMessage, HiveTask } from './hiveTypes';
-import { claudeChangeShapeError, claudeWritable, dropClaudeRef, landClaudeChange, proposeClaudeChange, type ClaudeChange, type ClaudeChangeArg, type ClaudeWritable } from './claudeProposal';
+import { claudeChangeShapeError, claudeWritable, dropClaudeRef, dropClaudeRefs, landClaudeChange, proposeClaudeChange, type ClaudeChange, type ClaudeChangeArg, type ClaudePlan, type ClaudeWritable } from './claudeProposal';
 import { resolveDoneCardCached } from './doneCard';
 import { sendBackMark } from './sentBackWork';
 import { hiveScratchRoot } from './workspacePaths';
+import { applyingAsk, claudeHeadOf, claudeOpen, declineRefusal, endedRefs, limeChangeOpen } from './claudeCardState';
+import { previewChange, repoWorkError } from './claudeConfigApply';
+import { isClaudeConfigFence } from './claudeConfigFence';
+import { outsideFence } from './mergeFence';
 
 /** Proposals and landings both write the live repo, so they run one at a time. */
 let queue: Promise<void> = Promise.resolve();
@@ -30,13 +34,45 @@ function openDirs(hive: HiveManager, configDir: string): string[] {
   return dirs;
 }
 
+/** Why a built change cannot go to its reviewer, before any commit is kept. */
+function planError(hive: HiveManager, configDir: string, cardId: string, plan: ClaudePlan, byDefault: boolean, msg: HiveMessage): string | null {
+  const card = hive.cardRecord(cardId) as HiveTask | null;
+  if (!card) return `${cardId} is not on the board`;
+  const { fence } = card as { fence?: unknown };
+  if (isClaudeConfigFence(fence)) {
+    const outside = outsideFence(configDir, fence as string[], plan.files.map((f) => f.path));
+    if (outside.length) return `${outside.join(', ')} is outside the card's fence`;
+  }
+  const declined = declineRefusal(card, plan.files, byDefault);
+  if (declined || plan.route === 'review') return declined;
+  const branch = hive.cardRepoBranch(card, msg);
+  if (branch) return repoWorkError(branch);
+  const shown = previewChange(configDir, plan.base, plan.tree);
+  return shown.ok ? null : shown.error;
+}
+
+/** A done on a card whose change for Lime is still open, and which brings no new one: why it cannot be taken, or null. */
+function openChangeError(hive: HiveManager, card: HiveTask, msg: HiveMessage): string | null {
+  const failed = card.claudeChange?.failed;
+  if (failed) return `the card's ~/.claude change was not applied (${failed}) and this done does not carry it. Send the files again, or claudeChange with paths [] to withdraw it`;
+  const branch = hive.cardRepoBranch(card, msg);
+  if (branch) return repoWorkError(branch);
+  return sentBackAsIs(card) ? SENT_BACK : null;
+}
+
+const SENT_BACK = 'the ~/.claude change was sent back and its files are the same. Change them, or send claudeChange with paths [] to withdraw it';
+/** Whether the card's change for Lime was sent back since its done brought it. */
+const sentBackAsIs = (card: HiveTask): boolean => limeChangeOpen(card) && card.claudeChange?.proposed !== sendBackMark(card);
+
 /** The done loop's step for a done that carries claudeChange: 'pending' while git builds the commit the reviewer reads. */
 export function claudeChangeStep(this: HiveManager, msg: HiveMessage, partial: Record<string, unknown>, writtenAtMs: number, full: string, archived: string): 'none' | 'pending' | 'refused' | 'ok' {
   const configDir = this.claudeConfigDir;
-  if (msg.act !== 'done' || partial.claudeChange === undefined || !configDir) return 'none';
+  if (msg.act !== 'done' || !configDir) return 'none';
+  const brings = partial.claudeChange !== undefined;
+  if (!brings && (msg.from === this.bossId() || partial.partial === true || partial.needsBossDecision)) return 'none';
   const tasks = this.reviewLedger();
   const card = resolveDoneCardCached(msg.from, msg, tasks, this.wakeCardsForDone(msg.from, msg, writtenAtMs)).card as unknown as HiveTask | undefined;
-  if (card?.reviewOf) return 'none';
+  if (card?.reviewOf || (!brings && (!card || card.status === 'done' || !limeChangeOpen(card)))) return 'none';
   const cardId = card?.id ?? msg.cardId ?? 'no card';
   const refuse = (reason: string, next = 'Fix it and send your done again.'): 'refused' => {
     this.appendLog({ kind: 'done-refused-claude-change', from: msg.from, id: cardId, reason });
@@ -45,6 +81,11 @@ export function claudeChangeStep(this: HiveManager, msg: HiveMessage, partial: R
     this.store.rename(full, archived);
     return 'refused';
   };
+  if (card && card.status !== 'done' && applyingAsk(card)) return refuse('Lime approved the ~/.claude change and it is being applied', 'Camp closes the card when it is live; send nothing more for it.');
+  if (!brings) {
+    const why = openChangeError(this, card as HiveTask, msg);
+    return why ? refuse(why) : 'none';
+  }
   const shape = claudeChangeShapeError(partial.claudeChange);
   const change = partial.claudeChange as ClaudeChangeArg;
   if (!card || card.status === 'done') {
@@ -73,10 +114,16 @@ export function claudeChangeStep(this: HiveManager, msg: HiveMessage, partial: R
     mine.set(full, started);
     const title = String(msg.subject ?? '').replace(`${card.id}: `, '').trim() || 'agent change';
     const dirs = openDirs(this, configDir);
+    const { claudeChange: was } = card;
+    const prior = was && !was.failed && !was.declined && !was.landed ? was : undefined;
+    const check = (plan: ClaudePlan): void => {
+      const why = planError(this, configDir, card.id, plan, change.byDefault === true, msg);
+      if (why) throw new Error(why);
+    };
     const scratch = join(this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), msg.from);
     queue = queue.then(async () => {
       try {
-        started.settled = { change: await proposeClaudeChange({ configDir, dirs, scratch, change, cardId: card.id, title, prior: card.claudeChange }) };
+        started.settled = { change: await proposeClaudeChange({ configDir, dirs, scratch, change, cardId: card.id, title, prior, check }) };
       } catch (e) { started.settled = { error: e instanceof Error ? e.message : String(e) }; }
       this.routeOnce();
     }).catch((e) => { console.error('[claude-change] route after proposal:', e); });
@@ -85,38 +132,50 @@ export function claudeChangeStep(this: HiveManager, msg: HiveMessage, partial: R
   if (!run.settled) return 'pending';
   if ('error' in run.settled) return refuse(run.settled.error);
   const next = run.settled.change;
-  // A different commit voids an accept of the one before it.
-  if (card.claudeChange?.head !== next.head) {
-    this.patchTask(card.id, { claudeChange: next, reviewPassed: undefined });
-    this.appendLog({ kind: 'claude-change-proposed', id: card.id, from: msg.from, head: next.head, paths: next.paths });
+  const mark = sendBackMark(card);
+  // A different commit voids an accept of the one before it; a refused or declined change sent again starts over.
+  const { claudeChange: had } = card;
+  if (had && !had.failed && had.files === next.files && next.route === 'lime' && sentBackAsIs(card)) return refuse(SENT_BACK);
+  if (had?.head !== next.head || had.failed || had.declined || had.landed) {
+    this.patchTask(card.id, { claudeChange: { ...next, mark, proposed: mark }, reviewPassed: undefined });
+    this.appendLog({ kind: 'claude-change-proposed', id: card.id, from: msg.from, head: next.head, paths: next.paths, route: next.route });
+  } else if (had.mark !== mark) {
+    this.patchTask(card.id, { claudeChange: { ...had, mark } });
   }
   return 'ok';
 }
 
-/** True while the card carries a ~/.claude change with no accept since its last send-back: its done always gets a review card. */
-export function claudeUnreviewed(card: HiveTask | undefined): boolean {
-  return !!card?.claudeChange && card.claudeChange.accepted?.mark !== sendBackMark(card);
+/** The stored patch's paths, unless the card was sent back since a done carried it. */
+export function claudeCurrentPaths(card: HiveTask | undefined): string[] | undefined {
+  return card?.claudeChange && card.claudeChange.mark === sendBackMark(card) ? card.claudeChange.paths : undefined;
 }
 
 /** The line that puts the exact commit in front of the reviewer. */
 export function claudeReviewNote(card: HiveTask, configDir: string | null): string[] {
   const c = card.claudeChange;
-  if (!c || !configDir) return [];
-  return [`This card also changes ~/.claude: review commit ${c.head} (git -C ${configDir} show ${c.head}), files ${c.paths.join(', ')}. Your accept covers it: Camp then applies exactly that commit to the live folder.`];
+  if (!c || !configDir || claudeHeadOf(card) !== c.head) return [];
+  const then = c.route === 'lime' ? 'Your accept covers it: Camp then shows Lime exactly that commit and applies it only on Lime\'s yes.' : 'Your accept covers it: Camp then applies exactly that commit to the live folder.';
+  return [`This card also changes ~/.claude: review commit ${c.head} (git -C ${configDir} show ${c.head}), files ${c.paths.join(', ')}. ${then}`];
 }
 
 /** The card fields an accept adds: null when the review read another ~/.claude commit than the card carries now. */
 export function claudeAccept(card: HiveTask, reviewed: string | undefined): Partial<HiveTask> | null {
   const c = card.claudeChange;
-  if (c?.head !== reviewed) return null;
-  return c ? { claudeChange: { ...c, accepted: { mark: sendBackMark(card), ...(card.merge === false ? { noMerge: true as const } : {}) } } } : {};
+  if (claudeHeadOf(card) !== reviewed) return null;
+  // A change for Lime is accepted in the write that asks (askLime).
+  return c && c.route !== 'lime' ? { claudeChange: { ...c, accepted: { mark: sendBackMark(card), ...(card.merge === false ? { noMerge: true as const } : {}) } } } : {};
 }
 
-const unsettled = (c: HiveTask | undefined): boolean => c?.status === 'done' && !!c.claudeChange && !c.claudeChange.landed && !c.claudeChange.failed;
+const unsettled = (c: HiveTask | undefined): boolean => c?.status === 'done' && !!c.claudeChange && c.claudeChange.route !== 'lime' && !c.claudeChange.landed && !c.claudeChange.failed;
 
-/** Every close goes through writeTasks: a card that turns done there has its ~/.claude change applied or dropped. */
+/** Every close goes through writeTasks: a card that turns done there has its ~/.claude change applied or dropped. A change
+ *  for Lime is not landed by a close (claudeLedgerRules drops it); here only the refs of ended changes go. */
 export function claudeOnClose(this: HiveManager, before: readonly HiveTask[], after: readonly HiveTask[]): void {
-  if (!this.claudeConfigDir) return;
+  const configDir = this.claudeConfigDir;
+  if (!configDir) return;
+  const ended = endedRefs(before, after);
+  // After the write, and only what it left ended: a write that failed keeps its commits.
+  if (ended.length) queueMicrotask(() => dropClaudeRefs(configDir, endedRefs(ended.map(({ id, head }) => before.find((b) => b?.id === id && b.claudeChange?.head === head) as HiveTask), (this.readLedger() ?? []) as HiveTask[])));
   for (const card of after) {
     if (unsettled(card) && before.find((b) => b?.id === card.id)?.status !== 'done') settle(this, card.id);
   }
@@ -144,7 +203,7 @@ function settle(hive: HiveManager, cardId: string): void {
       await dropClaudeRef(configDir, cardId);
       return;
     }
-    const r = !claudeUnreviewed(card) ? await landClaudeChange({ configDir, dirs: openDirs(hive, configDir), change }) : { why: 'the card closed with no accepted review of it' };
+    const r = !claudeOpen(card) ? await landClaudeChange({ configDir, dirs: openDirs(hive, configDir), change }) : { why: 'the card closed with no accepted review of it' };
     if ('why' in r) {
       record({ failed: r.why });
       mailBoss(hive, `${cardId}: ~/.claude change not applied`, `${r.why}. The live folder is unchanged. The change is commit ${change.head} in ~/.claude (${change.paths.join(', ')}); a worker must redo it on a fresh clone.`);

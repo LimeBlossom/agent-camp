@@ -476,6 +476,7 @@ function createLimitBeatHarness(overrides = {}) {
       registry: () => ({ godId: 'god', agents: { fuecoco: { name: 'Fuecoco', provider: 'codex' } } }),
       tasks: () => ({ tasks: [{ id: 'card-1', assignee: 'fuecoco', status: 'doing' }] }),
       inbox: () => [],
+      wakingInbox: () => [], heldOff: () => false, heldOffCards: () => [], heldOffId: () => false,
       appendLog: (evt) => logged.push(evt),
       root: () => null,
       send: (m) => mailed.push(m),

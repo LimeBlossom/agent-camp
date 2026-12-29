@@ -50,6 +50,9 @@ test('reviewReportError accepts a full accept and a send_back with fixes, and na
   assert.match(String(reviewReportError({ ...accept, coverage: [{ step: 1, evidence: 'x' }] }, { steps: 2 })), /step 2|coverage/);
   const back = { ...accept, verdict: 'send_back', coverage: [], fixes: [{ where: 'a.ts:1', scenario: 's', expected: 'e' }], escalate: { reason: 'r' } };
   assert.equal(reviewReportError(back, { steps: 2 }), undefined);
+  assert.equal(reviewReportError({ ...back, noCodeChange: true }, { steps: 2 }), undefined);
+  assert.match(String(reviewReportError({ ...back, noCodeChange: 'yes' }, { steps: 2 })), /noCodeChange/);
+  assert.match(String(reviewReportError({ ...accept, noCodeChange: true }, { steps: 2 })), /noCodeChange/, 'only a send_back asks for anything');
   assert.match(String(reviewReportError({ ...back, fixes: [] }, { steps: 2 })), /fix/);
   assert.match(String(reviewReportError({ ...back, escalate: undefined }, { steps: 2 })), /escalate/);
   assert.match(String(reviewReportError({ ...accept, verdict: 'maybe' }, { steps: 2 })), /verdict/);

@@ -1,0 +1,60 @@
+// The files reviewed by hand on 2026-12-23 (vault: Software Design/Hot File Review 2026-12-23.md), so the first run skips them.
+
+export const HOT_FILE_SEED_AT = new Date(2026, 11, 23, 23, 59, 59).getTime();
+
+export const HOT_FILE_SEED: Record<'PokeCamp' | 'WWR', readonly string[]> = {
+  PokeCamp: [
+    'src/main/hive.ts',
+    'src/main/hiveReview.ts',
+    'src/main/taskPatch.ts',
+    'src/main/testsCheckpoint.ts',
+    'src/main/hiveTaskMessages.ts',
+    'src/main/harnessFfMerge.ts',
+    'src/main/approvedMerge.ts',
+    'src/main/mergePreflight.ts',
+    'src/main/hiveAutoMerge.ts',
+    'src/main/mergeReview.ts',
+    'src/main/campMergeSuite.ts',
+    'src/main/unityBroker.ts',
+    'src/main/stallLadder.ts',
+    'src/main/hiveRework.ts',
+    'src/main/hiveRouting.ts',
+    'src/main/todoNudge.ts',
+    'src/main/cardClone.ts',
+    'src/main/campTools.ts',
+    'src/main/config.ts',
+    'src/main/hooks.ts',
+    'src/main/agentJail.ts',
+    'src/main/index.ts',
+    'src/main/phonePage.ts',
+    'src/shared/dormantWake.ts',
+    'src/shared/waitingOn.ts',
+    'src/renderer/src/hooks/useHive.ts',
+    'src/renderer/src/components/CommandCenterPanel.tsx'
+  ],
+  WWR: [
+    'Assets/_Project/Scripts/View/CombatAnimator.cs',
+    'Assets/_Project/Scripts/UnitView.cs',
+    'Assets/_Project/Scripts/EffectService.cs',
+    'Assets/_Project/Scripts/View/FeltGoblins.cs',
+    'Assets/_Project/Scripts/InputController.cs',
+    'Assets/_Project/Scripts/GameManager.cs',
+    'Core/CommandResolver.cs',
+    'Core/AI/PlayerAIStrategy.cs',
+    'Assets/_Project/Scripts/Run/MapView.cs',
+    'Assets/_Project/Scripts/Run/Reward/EffectDraftScreen.cs',
+    'Assets/_Project/Scripts/View/AttackVfxCatalog.cs',
+    'Assets/_Project/Scripts/Hazards/HazardRenderer.cs',
+    'Assets/_Project/Scripts/AbilityTile.cs',
+    'Assets/_Project/Scripts/AbilityBar.cs',
+    'Assets/_Project/Scripts/RestButton.cs',
+    'Core/Whenever/WheneverFactory.cs',
+    'Core/Commands/DamageCommand.cs',
+    'Core/ForceMotionResolver.cs',
+    'Core/Commands/MoveCommand.cs',
+    'Core/UnitFactory.cs',
+    'Core/AbilityRegistry.cs',
+    'Assets/_Project/Scripts/Run/Reward/RewardPipeline.cs',
+    'Core/Run/RunState.cs'
+  ]
+};

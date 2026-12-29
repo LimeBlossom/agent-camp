@@ -35,7 +35,7 @@ const { contextLaunch, compactAtLaunch, WORKER_SUBAGENT_MODEL, CLAUDE_AUTOCOMPAC
 const { withSettingsEnv, settingsEnvOf } = loadTs('src/main/launchSettingsEnv.ts');
 const { creditsOnlyClaudeEnv } = loadTs('src/main/creditsOnly.ts');
 const { compactAtFor } = loadTs('src/shared/bossLane.ts');
-const { agentLabel, withAgentSessionName } = loadTs('src/main/agentSessionName.ts');
+const { agentLabel, withAgentSessionName, withBossRemoteControl } = loadTs('src/main/agentSessionName.ts');
 const { localSpawnArgs, localSpawnEnv } = loadTs('src/main/localEngine.ts');
 
 const WINDOW = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW';
@@ -45,7 +45,7 @@ const BOSS_RULE = { enabled: true, bossMinContextTokens: BOSS_BUDGET };
 const windowOf = (compactAt) => String(compactAt + CLAUDE_AUTOCOMPACT_BUFFER_TOKENS);
 
 /** One launch through the real spawnAgentProcess: the args and env that reach the PTY, and the settings file they name. */
-async function launch(meta, { rule, local, creditsOnly, env } = {}) {
+async function launch(meta, { rule, local, creditsOnly, env, provider = 'claude', resumeSessionId } = {}) {
   const home = fs.mkdtempSync(path.join(userData, 'home-'));
   const hive = stubHiveGit(new HiveManager(() => home));
   hives.push(hive);
@@ -59,12 +59,15 @@ async function launch(meta, { rule, local, creditsOnly, env } = {}) {
     isCreditsOnly: () => creditsOnly === true,
     creditsOnlyAnchors: () => ({}),
     creditsOnlySpawnCheck: () => ({ ok: true }),
-    inferAgentProvider: () => 'claude',
+    inferAgentProvider: () => provider,
+    seedSessionTranscript: () => resumeSessionId !== undefined,
+    providerPreset: () => ({}),
     LOCAL_ENTRY: { provider: 'claude' },
     isClaudeProvider: (p) => p === 'claude',
     argsWithAutoModeFlag: (a) => [...a],
     agentLabel,
     withAgentSessionName,
+    withBossRemoteControl,
     nonInteractiveEnvForProvider: () => ({}),
     ensureClaudePermissionsAccepted: () => ({ trusted: true }),
     knowledge: { active: () => false, env: () => ({}) },
@@ -89,12 +92,14 @@ async function launch(meta, { rule, local, creditsOnly, env } = {}) {
     withSettingsEnv,
     ptyManager: { isCommandAvailable: () => true, spawn: (o) => { spawned.push(o); return { ok: true }; } }
   });
-  await spawn({ id: meta.id, cwd: home, command: 'claude', args: [], env, hive: { ...meta, cwd: home } }, null);
+  await spawn({ id: meta.id, cwd: home, command: 'claude', args: [], env, hive: { ...meta, cwd: home }, resumeSessionId }, null);
   assert.equal(spawned.length, 1, 'the launch reached the PTY');
   const [opts] = spawned;
-  assert.equal(opts.args.filter((a) => a === '--settings').length, 1);
-  const file = opts.args[opts.args.indexOf('--settings') + 1];
-  return { env: opts.env, settings: JSON.parse(fs.readFileSync(file, 'utf8')) };
+  // Only a Claude launch writes a --settings file; other engines return their args alone.
+  const settings = opts.args.includes('--settings')
+    ? JSON.parse(fs.readFileSync(opts.args[opts.args.indexOf('--settings') + 1], 'utf8'))
+    : undefined;
+  return { args: opts.args, env: opts.env, settings };
 }
 
 test('a worker launch carries the window and subagent model in its settings file, hooks kept', async () => {
@@ -160,4 +165,33 @@ test('a launch leaves no git history behind to race the teardown', async () => {
   assert.deepEqual(hive.pendingCommits, []);
   assert.equal(hive.commitTimer, null);
   assert.equal(hive.committing, null);
+});
+
+// The spawn wiring (mainSpawn.ts, where withBossRemoteControl is applied): the real helpers, the real spawn body.
+const countOf = (args, flag) => args.filter((a) => a === flag).length;
+const valueOf = (args, flag) => args[args.indexOf(flag) + 1];
+
+test('a fresh Boss launch starts Remote Control once, named for the Boss', async () => {
+  const { args } = await launch({ id: 'god', name: 'Boss', isGod: true }, { rule: BOSS_RULE });
+  assert.equal(countOf(args, '--remote-control'), 1);
+  assert.equal(valueOf(args, '--remote-control'), 'Boss');
+});
+
+test('a resumed Boss launch keeps Remote Control, and the resume id is not read as its name', async () => {
+  const { args } = await launch({ id: 'god', name: 'Boss', isGod: true }, { rule: BOSS_RULE, resumeSessionId: 'sid-1' });
+  assert.equal(valueOf(args, '--resume'), 'sid-1');
+  assert.equal(countOf(args, '--remote-control'), 1);
+  assert.equal(valueOf(args, '--remote-control'), 'Boss');
+});
+
+test('a worker and Pichu launch carry no Remote Control flag', async () => {
+  for (const meta of [{ id: 'w1', name: 'W' }, { id: 'pichu', name: 'Pichu', isGod: false }]) {
+    const { args } = await launch(meta);
+    assert.equal(args.includes('--remote-control'), false, meta.name);
+  }
+});
+
+test('a Boss on a non-Claude engine carries no Claude Remote Control flag', async () => {
+  const { args } = await launch({ id: 'god', name: 'Boss', isGod: true }, { provider: 'codex' });
+  assert.equal(args.includes('--remote-control'), false);
 });

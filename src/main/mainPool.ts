@@ -14,11 +14,13 @@ import { type RestartPendingKind, type FloorWork, type FloorLive, withRunningSdk
 import type { CampWrapUp } from '../shared/campWrapUp';
 import { beginCampActivity } from './campActivity';
 import { sdkCreditQuotaBlocked } from './creditsLedger';
-import { projectEntry } from './projects';
+import { projectEntry, projectNames } from './projects';
 import { type ProjectFocusState, projectFocusState, readProjectFocus, validateProjectFocus, writeProjectFocus } from './projectFocus';
+import { projectSwitchState, readProjectSwitches, writeProjectSwitches } from './projectSwitches';
+import type { ProjectSwitches, ProjectSwitchState } from '../shared/projectSwitches';
 import { type ResumeLiveAgent, RestartResumer, type RestartResumeRow } from './restartResume';
 import { type LedgerRow, BootResume, transcriptFound as bootTranscriptFound } from './bootResume';
-import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, statSync, readFileSync, writeFileSync, copyFileSync, constants } from 'node:fs';
 import { removeTreeSync } from './removeTree';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -29,6 +31,7 @@ import { agySignedOut } from './agyQuota';
 import type { PoolCard } from '../shared/poolCard';
 import type { ExhaustionMap } from './providerLimits';
 import { parseModelTiers, HARD_MODEL_WAIT, CARD_ENGINE_WAIT } from '../shared/modelTiers';
+import { stepEngineBlock } from './cardEngineGate';
 import { isLocalOnlyAgent } from './localEngine';
 import { getEngineThresholds, engineFor, type EngineId } from './engineChoice';
 import { entryLabel } from '../shared/modelBalance';
@@ -36,7 +39,7 @@ import { parseModelEntry } from '../shared/modelEntry';
 import { wakeModeBatch } from './wakeModeBatch';
 import { currentStep } from '../shared/cardSteps';
 import { isExhausted } from './providerLimits';
-import { readConfig, resetConfig, writeConfig, type ScheduledMission, type HarnessConfig } from './config';
+import { configPath, readConfig, resetConfig, writeConfig, type ScheduledMission, type HarnessConfig } from './config';
 import { isAlive } from './procKill';
 import { makePoolOwnerFence } from './poolOwnerFence';
 import type { HiveTask } from './hive';
@@ -47,16 +50,18 @@ import { postSlackReply } from './slack';
 import { DEFAULT_CONTEXT_TRIGGER, type ContextTriggerConfig } from '../shared/triggers';
 import { analytics } from './analytics';
 import { type NudgeCard, openCards, cardStartRefusal } from './todoNudge';
+import { campToolEngine } from '../shared/campToolCall';
 import { tasksOf, mailWakesAgent, rosterIdsOf } from '../shared/dormantWake';
 import { type WorkerStatus, nothingToSave } from './closingTime';
 import type { AgentProvider } from '../shared/agentProvider';
 import { stalledAgents } from './standupGate';
 import { MERGE_ONLY_REFUSAL, mergeOnlyHolds, mergeOnlyHoldsWake } from '../shared/mergeOnly';
 import { publishMergeOnly, readMergeOnly, syncMergeOnlyFile } from './mergeOnly';
-import { PoolStallWatch, PoolStallMail, StartInFlightWatch, type PoolState, type PoolWorker, workerOnlyWaitsOnLime, planPoolClaim, settlePoolPass } from './poolAssignment';
+import { PoolStallWatch, PoolStallMail, StartInFlightWatch, type PoolState, type PoolWorker, type ToldCauses, workerOnlyWaitsOnLime, planPoolClaim, settlePoolPass, reportUnservable, configuredPoolWorkers, unservedProjectNote, unservableRepeat } from './poolAssignment';
+import { isWorkerProjects } from '../shared/poolProjects';
 import { oneRunPerTurn } from './poolPassScheduler';
 import { workerNeeds } from '../shared/cardNeeds';
-import { enrollmentFor, notInPool } from './poolEnroll';
+import { notInPool, poolEnrollPlan, migratePoolProjects } from './poolEnroll';
 import { poolOwnerBlocker } from '../shared/poolOwnerSettled';
 import { liveSessionOwners, otherLiveSession, poolWakeRefusal, PoolWakeRetry, releasableClaimCards, poolClaimReleasePatch, poolWorkerHoldWhy } from './poolWakeRetry';
 import { queuedPoolCard } from '../shared/poolCard';
@@ -65,7 +70,7 @@ import { claudePacerVerdict } from '../shared/claudePacer';
 import { getValidProjects } from './campTools';
 import { shutdownNowAtRest } from './shutdownNowAtRest';
 import { breaker, control, hive, hookServer, pendingInstallRelaunch, ptyManager, ptyToAgent, restartPending, roster, sessionWork, spawns, stuckEscalator, telemetry, todoNudger, toolCalls, warnedBadWorkerNeeds, turnsHeld } from './mainBoot';
-import { allowQuit, allWindows, clearMissionTimers, integrationBroker, memory, persist, reflector, setAllowQuit, syncMissions, teardownPty } from './mainPty';
+import { allowQuit, allWindows, clearMissionTimers, informGod, integrationBroker, memory, persist, reflector, setAllowQuit, syncMissions, teardownPty } from './mainPty';
 import { clearContextTimers, crashTracker, liveWebContents, ptyForAgent, slackReplyScriptPath, syncContextTriggers } from './mainBeats';
 import { lastSlackUrl, slackServer, startSlackServer, stopSlackServer, stopWebhookDoneObserver } from './mainSlack';
 import { type AgentSpawnOptions, creditsOnlyEntry, jailRefusals } from './mainSpawn';
@@ -73,10 +78,10 @@ import { engineWindows, exhaustedEngines, explicitWakeDispatches, forCardOf, liv
 import { createShutdownGate, shutdownNowRoute } from './shutdownGate';
 import { createWrapUpHandler } from './closeDrain';
 import { agentAtRest, campInstallDir, campMaintenanceBlockers, campShutdown, campWrapUp, cancelCampShutdown, closingTime, mailCampBoss, setCampShutdown, startCampRestartWatchdog, teardownAndQuit } from './mainStall';
-import { agentRestarter, agentWalk, candidateFor, checkpointRestarts, engineReadings, exclusionFor, limitHeld, limitRosterAgents, limitWaits, liveSessions, pendingSwitches, quotaBlockedFor, readTailText, sdkCardEngineWait, switchAgentView } from './mainEngine';
+import { agentRestarter, agentWalk, candidateFor, checkpointRestarts, engineReadings, exclusionFor, isGodAgent, limitHeld, limitRosterAgents, limitWaits, liveSessions, pendingSwitches, quotaBlockedFor, readTailText, sdkCardEngineWait, switchAgentView, testsCheckpoint } from './mainEngine';
 import { liveModelOf, writeHandoff } from './mainLimits';
 import { agentOffNow, agentSdkScheduler, creditsLedger, isAgentSdkAgent, unityBroker } from './mainBrokers';
-import { stopEphemeralWorkerWatcher } from './mainServices';
+import { designReview, stopEphemeralWorkerWatcher } from './mainServices';
 import { noteTasksChanged, pendingCardCloses, readCodexContext, sendTodoNudge, todoNudgeFacts } from './mainNudges';
 
 /** Who blocks a restart or shutdown by being mid-step: every live worker that is not at rest, except `sender`
@@ -230,11 +235,13 @@ export function installPool(): void {
   hive.setPoolWorkerConfigSource((id) => readConfig().poolAssignment?.workers?.[id]);
   hive.setPoolWorkerNeedsSource((id) => readConfig().poolAssignment?.workers?.[id]?.needs ?? (readConfig().poolAssignment?.workers?.[id] ? [] : undefined));
   hive.setPoolWorkerCountSource(() => Object.keys(readConfig().poolAssignment?.workers ?? {}).length);
-  hive.setPoolEnrollSink((id, role) => {
-    const workers = readConfig().poolAssignment?.workers ?? {};
-    const entry = enrollmentFor(id, role, workers, hive.registry().agents);
-    if (!entry) return;
-    writeConfig({ poolAssignment: { ...readConfig().poolAssignment, workers: { ...workers, [id]: entry } } });
+  hive.setPoolEnrollSink((id, role, quiet) => {
+    const poolAssignment = readConfig().poolAssignment;
+    const plan = poolEnrollPlan(id, role, poolAssignment, hive.registry().agents, quiet === true);
+    for (const b of plan.bad) console.warn(`[pool] config ignored: ${b}`);
+    if (plan.notice) informGod(`[pool] ${id} is not in the pool`, plan.notice);
+    if (!plan.workers) return;
+    writeConfig({ poolAssignment: { ...poolAssignment, workers: plan.workers } });
     hive.appendLog({ kind: 'pool-enrolled', agentId: id, role } as Parameters<typeof hive.appendLog>[0]);
   });
   hive.setPoolBrokerRunSource((id, cardId) => unityBroker.activeRuns().some((r) => (id ? r.agentId === id : unityBroker.waitingCardIds(r.agentId).has(cardId))));
@@ -252,6 +259,13 @@ export function installPool(): void {
   hive.setApprovedMergeDeps({ cleanup: () => readConfig().harnessMergeCleanup === true });
   hive.setCardPatchedObserver((sender, cardId) => stuckEscalator.cardPatched(sender, cardId));
   hive.setCardPatchGate((sender, cardId, patch, ledger) => {
+    if (patch.status === 'doing') {
+      const card = tasksOf(ledger).find((t) => t?.id === cardId);
+      if (card && card.status !== 'doing' && hive.heldOff(card)) {
+        hive.appendLog({ kind: 'card-start-refused', agentId: sender, card: cardId, reason: 'project-off' });
+        return `${cardId} is in a project Lime switched off: it waits until the project is on again.`;
+      }
+    }
     if (patch.status === 'doing' && mergeOnlyOn()) {
       const card = tasksOf(ledger).find((t) => t?.id === cardId);
       if (card && card.status !== 'doing' && mergeOnlyHolds(true, card)) {
@@ -274,7 +288,7 @@ export function installPool(): void {
     const allowed = todoNudger.mayWork(sender, cardId, openCards(sender, tasksOf(ledger) as NudgeCard[]));
     if (allowed || patch.status !== 'doing') return null;
     hive.appendLog({ kind: 'card-start-refused', agentId: sender, card: cardId });
-    return cardStartRefusal(cardId, hive.offerCards(sender, openCards(sender, tasksOf(ledger) as NudgeCard[])).cards.filter((c) => c.status === 'doing' && String(c.id) !== cardId).map((c) => String(c.id)));
+    return cardStartRefusal(cardId, hive.offerCards(sender, openCards(sender, tasksOf(ledger) as NudgeCard[])).cards.filter((c) => c.status === 'doing' && String(c.id) !== cardId).map((c) => String(c.id)), campToolEngine(hive.agentProvider(sender)));
   });
   ipcMain.handle('app:startClosingTime', createWrapUpHandler({
     cancelRestart: () => campRestarts.cancel('lime', 'the operator is closing Camp'),
@@ -309,7 +323,7 @@ export function installPool(): void {
     }
   });
   poolStallWatch = new PoolStallWatch();
-  poolStallMail = new PoolStallMail();
+  poolStallMail = new PoolStallMail(toldCausesFile(() => hive.root()));
   poolStartWatch = new StartInFlightWatch((message) => {
     console.warn(`[pool] ${message}`);
     hive.appendLog({ kind: 'pool-start-deadline', message });
@@ -347,10 +361,18 @@ export function installPool(): void {
   ipcMain.handle('projectFocus:get', () => projectFocusNow());
   ipcMain.handle('projectFocus:set', (_evt, project: unknown) => setProjectFocusByLime(project));
   setInterval(syncProjectFocus, PROJECT_FOCUS_POLL_MS).unref();
+  ipcMain.handle('projectSwitches:get', () => projectSwitchesNow());
+  ipcMain.handle('projectSwitches:set', (_evt, change: unknown) => setProjectSwitchByLime(change));
+  setInterval(syncProjectSwitches, PROJECT_FOCUS_POLL_MS).unref();
   // A worker's done is matched to the card its headless wake ran on (card 1899).
   hive.setWakeCardsOf((id, atMs) => agentSdkScheduler.wakeCardsAt(id, atMs));
   // Releasing an unstarted card: a quota-blocked owner (limitHeld) has no session and will not run it, so it is settled (card 1864).
   hive.setAgentOff((id) => agentOffNow(id));
+  hive.setCardEngineBlock((card, engine) => {
+    // The Boss holds cards it does not work, so its own limits say nothing about the worker that will run the card.
+    const worker = typeof card.assignee === 'string' && card.assignee && !isGodAgent(card.assignee) ? card.assignee : undefined;
+    return stepEngineBlock(card, engine, { cfg: readConfig(), nowMs: Date.now(), ...(worker ? { exclusion: exclusionFor(worker, false), role: hive.registry().agents[worker]?.role } : {}) });
+  });
   hive.setOwnerQuotaBlocked((id) => {
     const { live, dormant } = limitRosterAgents();
     const entry = [...live, ...dormant].find((a) => a.id === id)?.current;
@@ -369,7 +391,7 @@ export function installPool(): void {
       liveSession: !!ptyForAgent(id) || liveSessions.has(id) || spawns.active().includes(id) || toolCalls.active().includes(id) ||
         pendingInstallRelaunch.has(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil,
       wakeQueued: existsSync(join(root, 'wake-requests', `${id}.json`)),
-      mailWakes: hive.inbox(id).some(mailWakesAgent)
+      mailWakes: hive.wakingInbox(id).some(mailWakesAgent)
     });
   });
 
@@ -714,9 +736,7 @@ export function installPool(): void {
 
 /** The doing cards an agent holds now, for the boot resume's card check. */
 export function doingCardIds(agentId: string): string[] {
-  return (tasksOf(hive.tasks()) as Array<{ id?: unknown; assignee?: unknown; status?: unknown }>)
-    .filter((t) => t.assignee === agentId && t.status === 'doing' && typeof t.id === 'string')
-    .map((t) => t.id as string);
+  return hive.resumableCardIds(agentId);
 }
 
 /** How much of cost-ledger.jsonl the first resumed turn reads for the session's last row before the restart. */
@@ -842,7 +862,7 @@ export function mergeOnlyOn(): boolean { return readConfig().mergeOnly === true;
 
 /** True when merge-only holds every open card of a dormant agent and no mail wakes it. */
 export function mergeOnlyHoldsAgent(agentId: string): boolean {
-  return mergeOnlyOn() && mergeOnlyHoldsWake(true, { live: false, hasMail: hive.inbox(agentId).some(mailWakesAgent), cards: hive.offerCards(agentId, openCards(agentId, wakeModeTasks())).cards });
+  return mergeOnlyOn() && mergeOnlyHoldsWake(true, { live: false, hasMail: hive.wakingInbox(agentId).some(mailWakesAgent), cards: hive.offerCards(agentId, openCards(agentId, wakeModeTasks())).cards });
 }
 
 /** Lime's own switch, from the desktop banner or the phone page. */
@@ -984,7 +1004,7 @@ export function closingWorkerStatus(id: string): WorkerStatus {
   if (!cwd?.isDirectory()) return { canAnswer: false, dead: true, reason: 'invalid working directory (cwd)', ...observation };
   if (limitWaits.has(id)) return { canAnswer: false, reason: 'out of usage quota', ...observation };
   const stallSec = liveTimings().stallAfterMs / 1000;
-  if (stalledAgents(hive.fleet(), hive.tasks(), stallSec).has(id)) return { canAnswer: false, stalled: true, reason: 'STALLED', ...observation };
+  if (stalledAgents(hive.fleet(), hive.tasks(), stallSec, Date.now(), (c) => hive.heldOff(c)).has(id)) return { canAnswer: false, stalled: true, reason: 'STALLED', ...observation };
   if (silentSecAgo !== undefined && silentSecAgo > stallSec && !todoNudger.isIdle(id)) return { canAnswer: false, frozen: true, reason: 'frozen', ...observation };
   return { canAnswer: true, ...observation };
 }
@@ -1035,12 +1055,15 @@ export function wakeModeFor(agentId: string): ReturnType<typeof closingTime.wake
   const mode = closingTime.wakeMode(agentId);
   if (mode === 'normal' && turnsHeld() && holdsDormantWake(restartPending.state(), {
     live: !!ptyForAgent(agentId),
-    hasMail: hive.inbox(agentId).some(mailWakesAgent),
+    hasMail: hive.wakingInbox(agentId).some(mailWakesAgent),
     cards: openCards(agentId, wakeModeTasks())
   })) return 'skip';
   if (mode === 'normal' && mergeOnlyOn() && mergeOnlyHoldsWake(true, {
-    live: !!ptyForAgent(agentId), hasMail: hive.inbox(agentId).some(mailWakesAgent), cards: hive.offerCards(agentId, openCards(agentId, wakeModeTasks())).cards
+    live: !!ptyForAgent(agentId), hasMail: hive.wakingInbox(agentId).some(mailWakesAgent), cards: hive.offerCards(agentId, openCards(agentId, wakeModeTasks())).cards
   })) return 'skip';
+  // All its open cards are of projects that are off, and no other mail waits.
+  if (mode === 'normal' && hive.heldOffCards(agentId).length && !hive.wakingInbox(agentId).some(mailWakesAgent) &&
+      !openCards(agentId, wakeModeTasks()).some((c) => !hive.heldOff(c))) return 'skip';
   const cardId = mode === 'normal' ? forCardOf(agentId)?.id : undefined;
   if (mode === 'normal' && crashTracker.held(agentId)) return 'skip';
   if (mode === 'normal' && jailRefusals.held(agentId, cardId)) return 'skip';
@@ -1060,7 +1083,72 @@ export let poolStallMail!: PoolStallMail;
 const warnedNotInPool = new Set<string>();
 export let poolStartWatch!: StartInFlightWatch;
 
-const requestPoolPass = oneRunPerTurn(() => runPoolPass(), (error) => console.error('[pool] assignment pass failed:', error));
+const requestPoolPass = oneRunPerTurn(() => {
+  try { migratePoolConfig(); } catch (e) { reportPoolFault('moving the pool project lists over', e); }
+  runPoolPass();
+}, (error) => reportPoolFault('the pool assignment pass', error));
+
+/** A failure that stops cards from starting goes to the Boss, with the same quiet interval as any other cause. */
+function reportPoolFault(what: string, error: unknown): void {
+  console.error(`[pool] ${what} failed:`, error);
+  try {
+    let raw: unknown;
+    // An unreadable config may be what failed.
+    try { raw = readConfig().poolAssignment?.unservableRepeatHours; } catch { /* the default interval */ }
+    const repeatMs = unservableRepeat(raw).ms;
+    const now = Date.now();
+    const due = poolStallMail.due([{ cause: `${what} failed`, cards: [] }], now, repeatMs);
+    if (!due.length) return;
+    const why = error instanceof Error ? error.message : String(error);
+    mailCampBoss(`Pool fault: ${what} failed`, `Cards may not start until this is fixed. The error: ${why}`, { bossKind: 'pool-stalled' });
+    poolStallMail.markTold(due, now, repeatMs);
+    hive.appendLog({ kind: 'pool-fault', what, error: why } as Parameters<typeof hive.appendLog>[0]);
+  } catch (e) {
+    console.error('[pool] reporting the failure failed:', e);
+  }
+}
+
+/** Waits for a readable projects.json: without the registered names the old lists cannot be carried over. */
+function migratePoolConfig(): void {
+  const root = hive.root();
+  const registered = root ? projectNames(root) : undefined;
+  if (!registered) return;
+  const done = migratePoolProjects(readConfig().poolAssignment, hive.registry().agents, registered);
+  if (!done) return;
+  keepConfigCopy();
+  writeConfig({ poolAssignment: done.poolAssignment });
+  hive.appendLog({ kind: 'pool-projects-migrated', excluded: done.excluded } as Parameters<typeof hive.appendLog>[0]);
+}
+
+/** Keeps config.json as it was beside it, for a rollback to older code that reads only lists. Never overwrites a copy. */
+function keepConfigCopy(): void {
+  const file = configPath();
+  const before = readFileSync(file, 'utf8');
+  for (let n = 0; ; n++) {
+    const copy = `${file}.before-pool-projects${n ? `.${n}` : ''}`;
+    if (!existsSync(copy)) return copyFileSync(file, copy, constants.COPYFILE_EXCL);
+    if (readFileSync(copy, 'utf8') === before) return;
+  }
+}
+
+/** Side work: an unreadable or unwritable file costs at most a repeated mail. */
+function toldCausesFile(root: () => string | null): ToldCauses {
+  const path = (): string => join(root() ?? '', 'pool-unservable-told.json');
+  return {
+    load: () => {
+      try {
+        const told: unknown = JSON.parse(readFileSync(path(), 'utf8'));
+        return told && typeof told === 'object' && !Array.isArray(told)
+          ? Object.fromEntries(Object.entries(told).filter((e): e is [string, number] => typeof e[1] === 'number'))
+          : {};
+      } catch { return {}; }
+    },
+    save: (told) => {
+      if (!root()) return;
+      try { writeFileSync(path(), JSON.stringify(told)); } catch (e) { console.error('[pool] saving told causes failed:', e); }
+    }
+  };
+}
 
 export function schedulePoolPass(): void {
   requestPoolPass();
@@ -1106,7 +1194,29 @@ export const FOCUS_SET_BY_LIME = 'lime';
 export let lastProjectFocus: string | null | undefined;
 
 /** The saved focus for the title bar and the phone page; null until it can be read. */
-export function projectFocusNow(): ProjectFocusState | null { return projectFocusState(hive.root(), getValidProjects); }
+export function projectFocusNow(): ProjectFocusState | null {
+  const root = hive.root();
+  const state = projectFocusState(root, getValidProjects);
+  if (!root || !state?.focus) return state;
+  try {
+    const workers = readConfig().poolAssignment?.workers ?? {};
+    const switches = readProjectSwitches(root);
+    if (state.focus && (switches.holdAll || switches.off.includes(state.focus))) return { ...state, note: `${state.focus} is off` };
+    // No pool configured: the focus still orders the Boss's work, and there is no worker to miss.
+    if (!Object.keys(workers).length) return state;
+    const reg = hive.registry();
+    const note = unservedProjectNote(state.focus, configuredPoolWorkers(readConfig().poolAssignment, reg.agents, reg.godId).configured, (p) => projectProblem(root, p));
+    return note ? { ...state, note } : state;
+  } catch (e) {
+    console.error('[pool] focus note failed:', e);
+    return state;
+  }
+}
+
+function projectProblem(root: string, project: string): string | undefined {
+  const entry = projectEntry(root, project);
+  return entry.ok ? undefined : entry.error;
+}
 
 /** Lime's own focus change, from the title bar or the phone page; null clears it. */
 export function setProjectFocusByLime(project: unknown): { ok: boolean; error?: string } {
@@ -1131,6 +1241,43 @@ export function syncProjectFocus(): void {
     schedulePoolPass();
   }
   lastProjectFocus = focus;
+}
+
+let lastProjectSwitches: ProjectSwitches | undefined;
+
+export function projectSwitchesNow(): ProjectSwitchState | null {
+  const root = hive.root();
+  return root ? projectSwitchState(root, getValidProjects(root)) : null;
+}
+
+/** Lime's own switch, from the title bar or the phone page. No agent tool reaches it. */
+export function setProjectSwitchByLime(change: unknown): { ok: boolean; error?: string } {
+  const root = hive.root();
+  if (!root) return { ok: false, error: 'no hive root' };
+  syncProjectSwitches(); // a change in the first seconds after a start still has a previous value to log
+  try {
+    const set = writeProjectSwitches(root, change, getValidProjects(root), 'lime');
+    if ('error' in set) return { ok: false, error: set.error };
+  } catch (e) { return { ok: false, error: `Switch not saved: ${e instanceof Error ? e.message : String(e)}` }; }
+  syncProjectSwitches();
+  return { ok: true };
+}
+
+/** Logs a change of the switches and starts whatever it released. */
+export function syncProjectSwitches(): void {
+  const root = hive.root();
+  if (!root) return;
+  const now = readProjectSwitches(root);
+  const before = lastProjectSwitches;
+  lastProjectSwitches = now;
+  if (before ? JSON.stringify(before) === JSON.stringify(now) : !now.fault) return;
+  hive.appendLog({ kind: 'project-switches', off: [...now.off], previous: before ? [...before.off] : null, ...(now.fault ? { fault: now.fault, holdAll: !!now.holdAll } : {}) });
+  if (!before) return;
+  schedulePoolPass();
+  todoNudger.cardsChanged();
+  void testsCheckpoint.resumeHeld();
+  void designReview.resumePending(tasksOf(hive.tasks())).catch((e) => console.error('[design-review]', e));
+  hive.routeOnce();
 }
 
 /** Last pacer state runPoolPass logged, so the log gets one row per change rather than one per pass. */
@@ -1190,12 +1337,13 @@ export function runPoolPass(): void {
     hive.appendLog({ kind: 'pool-stalled', message: `pool diagnostic: ${id}:notInPool`, reason: `${id}:notInPool` } as Parameters<typeof hive.appendLog>[0]);
   }
   hive.reclaimUnavailablePoolCards();
-  void hive.liftDirtyWaits().catch((e) => console.error('[pool] lifting dirty-worktree waits failed:', e));
-  void hive.liftBranchHeldWaits().catch((e) => console.error('[pool] lifting branch-held waits failed:', e));
+  void hive.liftDirtyWaits().catch((e) => reportPoolFault('lifting dirty-worktree waits', e));
+  void hive.liftBranchHeldWaits().catch((e) => reportPoolFault('lifting branch-held waits', e));
+  void hive.liftLowDiskWaits().catch((e) => reportPoolFault('lifting low-disk waits', e));
   // Card 5567: a waiting pool card holding a passed review is closed (landed) or cleared before the pool plans (runs synchronously).
-  void hive.settleStalePassedReviews().catch((e) => console.error('[pool] settling passed reviews failed:', e));
+  void hive.settleStalePassedReviews().catch((e) => reportPoolFault('settling passed reviews', e));
   const cards = tasksOf(hive.tasks()) as HiveTask[];
-  const queued = cards.filter((card) => card.status === 'todo' && queuedPoolCard(card));
+  const queued = cards.filter((card) => card.status === 'todo' && queuedPoolCard(card) && !hive.heldOff(card));
   const reg = hive.registry();
   poolWakeRetry.prune((id) => !!reg.agents[id] && !reg.agents[id].archived);
   const rosterSnapshot = roster.read();
@@ -1219,6 +1367,7 @@ export function runPoolPass(): void {
     hive.appendLog({ kind: 'claude-pacer', hold: pacer.hold, ...(weekly ? { percent: weekly.percent } : {}), ...(pacer.allowedPercent !== undefined ? { allowedPercent: Math.round(pacer.allowedPercent) } : {}), ...(pacer.reason ? { reason: pacer.reason } : {}) });
   }
   const skipped: Record<string, 'pinned' | 'keptRunning'> = {};
+  const absent = new Set<string>();
   const doneHeld = (id: string, cardId: string): boolean => hive.doneHeld(id, cardId);
   const state: PoolState = {
     focus: readProjectFocus(root),
@@ -1226,28 +1375,46 @@ export function runPoolPass(): void {
     restartPending: turnsHeld(),
     doneHeld,
     mergeOnly: mergeOnlyOn(),
+    switchedOff: (card) => hive.heldOff(card),
     onMergeOnlySkip: (cardId) => hive.noteMergeOnlySkip(cardId, 'pool-claim'),
     notInPool: missing,
+    ...(() => {
+      const { configured, problems, repeatMs } = configuredPoolWorkers(settings, reg.agents, reg.godId, projectNames(root));
+      return { configured, configProblems: problems, repeatMs };
+    })(),
+    absent,
+    cannotEverStart: (workerId, card) => {
+      if (jailRefusals.held(workerId, card.id) || hive.cloneRefusalHeld(workerId, card.id)) return 'refused';
+      // Only a set engine can be one a worker may never run; a spent or blocked engine is another code.
+      if (typeof card.engine !== 'string' || !card.engine.trim()) return null;
+      const worker = state.workers.find((w) => w.id === workerId);
+      return worker && launchRefusal(worker, card)?.code === 'otherEngine' ? 'engine' : null;
+    },
+    projectProblem: (project) => { const entry = projectEntry(root, project); return entry.ok ? undefined : entry.error; },
     warn: (line) => console.warn(`[pool] ${line}`),
     workers: Object.entries(settings?.workers ?? {}).flatMap(([id, access]) => {
       const agent = reg.agents[id];
       const bad = workerNeeds(access?.needs).bad;
       for (const b of bad) {
         const key = `${id}:${b}`;
-        if (!warnedBadWorkerNeeds.has(key)) { warnedBadWorkerNeeds.add(key); console.warn(`[pool] worker ${id} config needs "${b}": only unity, network and chrome are known; ignored`); }
+        if (!warnedBadWorkerNeeds.has(key)) { warnedBadWorkerNeeds.add(key); console.warn(`[pool] worker ${id} config needs "${b}": only unity, network, chrome and libvirt are known; ignored`); }
       }
       const view = restorable.get(id) ?? liveViews.get(id);
       // An SDK worker has no PTY roster row: the SDK scheduler wakes it from its todo cards.
       const sdk = isAgentSdkAgent(id);
       if (!agent || agent.archived || agent.isGod || id === reg.godId || agent.isAssistant ||
-          !Array.isArray(access?.kinds) || !Array.isArray(access?.projects)) return [];
-      if (view?.pinned || keepRunning.has(id)) { skipped[id] = view?.pinned ? 'pinned' : 'keptRunning'; return []; }
-      if (!sdk && !view) return [];
+          !Array.isArray(access?.kinds) || !isWorkerProjects(access?.projects)) return [];
+      if (view?.pinned || keepRunning.has(id)) { skipped[id] = view?.pinned ? 'pinned' : 'keptRunning'; absent.add(id); return []; }
+      if (!sdk && !view) {
+        // A roster with no rows at all has not been written yet, which says nothing about one worker.
+        if (restorable.size + liveViews.size) absent.add(id);
+        return [];
+      }
       const controlState = control.snapshot(id);
       const pendingWake = existsSync(join(root, 'wake-requests', `${id}.json`));
       const sdkRunning = sdk && agentSdkScheduler.isRunning(id);
       const sdkReserveHeld = sdk && creditsLedger.reserveRefusal('sdk-wake') !== null;
-      const idleLive = !sdk && !agent.dormant && !!liveViews.get(id) && todoNudger.isIdleForPool(id, now, workerOnlyWaitsOnLime(id, cards, doneHeld)) && !!todoNudgeFacts(id).canClose;
+      const idleLive = !sdk && !agent.dormant && !!liveViews.get(id) && todoNudger.isIdleForPool(id, now, workerOnlyWaitsOnLime(id, cards, doneHeld, (card) => hive.heldOff(card))) && !!todoNudgeFacts(id).canClose;
       const dispatchedUntil = explicitWakeDispatches.get(id) ?? 0;
       const startPending = poolStartWatch.observe(id, pendingWake || spawns.active().includes(id) || toolCalls.active().includes(id) ||
         pendingInstallRelaunch.has(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil, now);
@@ -1266,7 +1433,7 @@ export function runPoolPass(): void {
         startInFlight: idleLive ? transitionInFlight : (startPending || otherLiveSession(id, '', ptyToAgent, livePtyIds()) || liveSessions.has(id) || limitHeld(id) || sdkRunning),
         // A mid-tool-call worker is working, not starting.
         startPending: startPending && !toolCalls.active().includes(id),
-        wakingMail: hive.inbox(id).some(mailWakesAgent),
+        wakingMail: hive.wakingInbox(id).some(mailWakesAgent),
         onHold: holdWhy !== null,
         holdWhy: holdWhy ?? undefined,
         quotaHeld: limitHeld(id),
@@ -1305,6 +1472,8 @@ export function runPoolPass(): void {
           !!why(entry) || (pacer.hold && candidate.engine === 'claude') };
       }
     });
+    // The set engine is refused for this worker itself, which no reset ends.
+    if (pick.quotaBlocked && pick.cardEngineSkipped?.why === 'refused') return { code: 'otherEngine' };
     if (pick.entry && !pick.quotaBlocked && !isExhausted(exhaustion, engineFor(pick.entry.provider, pick.entry.model), now)) return null;
     const tried = [...(cardEng?.ok ? [cardEng.entry] : []), ...walk.walk.map((w) => w.entry)].map((e) => engineFor(e.provider, e.model));
     if (tried.some((e) => e?.startsWith('agy')) && agySignedOut()) return { code: 'agySignedOut' };
@@ -1314,6 +1483,8 @@ export function runPoolPass(): void {
     return { code: pacer.hold && tried.includes('claude') ? 'pacer' : 'noModel' };
   };
   if (!queued.length) {
+    // Cards the pool refuses outright are never queued, so they are reported here too.
+    reportUnservable({ cards, state, now, stallMail: poolStallMail, mailBoss: (subject, body) => mailCampBoss(subject, body, { bossKind: 'pool-stalled' }), log: (entry) => hive.appendLog(entry as Parameters<typeof hive.appendLog>[0]) });
     poolStallWatch.reset();
     publishPoolIdle(cards, state, skipped);
     return;

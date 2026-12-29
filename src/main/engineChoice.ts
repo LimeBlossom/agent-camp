@@ -7,6 +7,7 @@
  */
 import { inferAgentProvider, isAgentProvider, type AgentProvider } from '../shared/agentProvider';
 import { isMaxPercent } from '../shared/modelBalance';
+import { artWalkSettings, imageOnlyRefusal } from '../shared/modelTiers';
 import { VISUAL_CHECK_POINTER, WORK_KINDS, imageMakingEngineError, isWorkKind, type WorkKind } from '../shared/workKind';
 
 /** An engine a request can name: which CLI runs it, and on which model when that is
@@ -110,11 +111,44 @@ export function defaultEnginesForKind(kind: unknown, agy = true): EngineId[] {
 /**
  * The engines a spawn request walks. A named list, command or provider wins, and a hard card
  * keeps the tier walk Lime configured, so only a non-hard request with none of those gets the
- * kind defaults (undefined means "leave the request's engines alone").
+ * kind defaults (undefined means "leave the request's engines alone"), less the engines `cfg` keeps for image-making.
  */
-export function spawnRequestEngines(req: { hard: boolean; engines?: unknown; command?: unknown; provider?: unknown; kind?: unknown }, agy = true): EngineId[] | undefined {
+export function spawnRequestEngines(
+  req: { hard: boolean; engines?: unknown; command?: unknown; provider?: unknown; kind?: unknown },
+  agy = true,
+  cfg: EngineConfig & Parameters<typeof artWalkSettings>[0] = {}
+): EngineId[] | undefined {
   if (req.hard || req.engines !== undefined || req.command || req.provider) return undefined;
-  return defaultEnginesForKind(req.kind, agy);
+  const table = getEngines(cfg);
+  const settings = artWalkSettings(cfg);
+  const kind = isWorkKind(req.kind) ? req.kind : undefined;
+  return defaultEnginesForKind(req.kind, agy).filter((id) => !imageOnlyRefusal(table[id].provider, kind, settings));
+}
+
+/**
+ * A spawn's named provider and engine list, held to imageOnlyProviders: why it is refused, or the list less the
+ * engines kept for image-making. A request with no kind is code.
+ */
+export function imageOnlySpawn(
+  provider: string | undefined,
+  engines: unknown,
+  kind: unknown,
+  cfg: EngineConfig & Parameters<typeof artWalkSettings>[0] = {}
+): { error: string } | { engines?: EngineRef[] } {
+  const settings = artWalkSettings(cfg);
+  const work = isWorkKind(kind) ? kind : undefined;
+  const named = provider ? imageOnlyRefusal(provider, work, settings) : null;
+  if (named) return { error: named };
+  const table = getEngines(cfg);
+  const asked = parseEngineList(engines);
+  const refusals: string[] = [];
+  const kept = asked.filter((ref) => {
+    const why = imageOnlyRefusal(table[engineRefId(ref)]?.provider ?? '', work, settings);
+    if (why) refusals.push(why);
+    return !why;
+  });
+  if (!refusals.length) return {};
+  return kept.length ? { engines: kept } : { error: refusals[0] };
 }
 
 /** What the Boss reads about engines: Camp picks them, so only kind and difficulty are taught. */

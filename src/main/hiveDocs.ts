@@ -18,6 +18,8 @@ import { SEND_ACTS_CLAIM, WORK_AS_CARD_CLAIM } from '../shared/workMail';
 import { CARD_START_CLAIM, NEXT_CARD_CLAIM } from './todoNudge';
 import { STEP_CLAIM } from './stepBoundary';
 import { ACK_CLAIM } from './hiveAck';
+import { campToolCall } from '../shared/campToolCall';
+import { classifyAskAnswer } from '../shared/askAnswerClass';
 import { ACCEPT_CLAIM, LEFTOVER_NOTES_CLAIM, LEFTOVERS_CLAIM } from './hiveReview';
 import { SEND_BACK_POOL_CLAIM } from './hiveRework';
 import { DISPATCHER_REFUSED_CLAIM } from '../shared/bossLane';
@@ -134,6 +136,10 @@ could not handle the problem (the wrong approach, the same failure again, a prob
 it). ${ESCALATE_CLAIM} The card notes name
 the model it moves to. An \`escalate\` without \`rework\` is refused too, and the refusal is mailed back.
 
+Add \`"noCodeChange": true\` to a rework that asks for no commit (a card field, evidence, an
+answer). The next done may then stay at the same head, and it goes to review. Without it, a
+done at the sent-back head is refused.
+
 The Boss's messages carry its internal id in \`"from"\`. Address it as \`boss\` and
 call it the Boss; never repeat that id in anything you write.
 
@@ -146,6 +152,9 @@ The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps.
   don't reply to them, or two agents will loop forever.
 - For anything ambiguous, cross-cutting, or needing sign-off, message \`boss\` — the
   Boss clarifies answers for you so you rarely need the human directly.
+- A change to \`~/.claude\` goes through the claudeChange field of \`${campToolCall('finish_card', 'claude-repl')}\` (Antigravity: \`${campToolCall('finish_card', 'agy')}\`), never a branch or a mail: a card fenced to it
+  starts you in a copy and that call sends what you changed; on any other card clone it into your scratch folder.
+  After the review Camp shows Lime the diff and applies it on a yes.
 - There is NO separate human-approval queue. Human-in-the-loop is native to Claude
   Code: a tool you run that needs permission prompts in your own session (the human
   can approve it remotely from their phone via \`/remote-control\`). If you genuinely
@@ -189,7 +198,7 @@ Send only the fields you change: \`status\` (\`todo\` or \`doing\`), \`notesAppe
 within a couple of seconds and mails you back only when it refuses (not your card, a field you may
 not set, a bad status). Anything else about a card, ask \`boss\`.
 
-${CLOSE_CLAIM} When your work is finished, call \`finish_card\` once: ${FINISH_CARD_CLAIM}.
+${CLOSE_CLAIM} When your work is finished, call \`${campToolCall('finish_card', 'claude-repl')}\` (Antigravity: \`${campToolCall('finish_card', 'agy')}\`) once: ${FINISH_CARD_CLAIM}.
 The \`brief\` says what was done, files/branches/commits, gotchas, decisions, how to verify, what is left. If the scope is incomplete or needs a
 Boss ruling, ${PARTIAL_HOLD_CLAIM}. The done message parks the card waiting on review
 (never leave it \`doing\`: a doing card is handed back to you every turn; parking it without a written \`brief\` is refused). A worker's \`"status": "done"\` is refused. The \`brief\` is never cleared on status changes, and closing a card keeps the brief.
@@ -317,6 +326,7 @@ You are the top of the chain: never message yourself. Act autonomously, and only
 - \`kind: "decision"\`: work waits on Lime's answer (a choice, a sign-off, an action only he can do). It blocks the card and appends to \`humanQA\`. Pass \`answers\`: \`"yes_no"\` or the option labels as written in the question (\`["A","B"]\`). A merge sign-off with \`on_approve\` is always a decision.
 - \`kind: "result"\`, \`label: "answer"\` or \`"check"\`: nothing to reply to. The answer to a question Lime asked you (label answer), or a final check that passed, e.g. "merged, try it in the editor" (label check). It lands on the Results tab, leaves the card status alone and never supersedes an open decision.
 If you could not name the options Lime would pick between, it is a result. Both kinds validate length (~700 chars) and bold first sentence, and embed images (\`shots/\`) and videos for desktop and phone.
+Anything to apply for, enter, sign up for, file or renew goes on the Opportunities page first: call \`save_opportunity\`, then pass its id as \`opportunity\` with the ask or result (\`noOpportunity\`: why none applies).
 
 To move existing notices off ASK ME once, write \`results-migration.json\` in the hive root: \`{"cards":[{"id":"<card>","label":"answer|check"}]}\`, naming only cards whose open ask is a notice. The next Camp start backs up tasks.json, moves each listed card's open ask to its results, logs the count and renames the file.
 
@@ -441,6 +451,8 @@ process.stdin.on('end', () => {
   let payload = {};
   try { payload = JSON.parse(data || '{}'); } catch (_) {}
   if (!payload.agent_id) payload.agent_id = process.env.AGENT_ID || null;
+  // Claude Code puts a subagent's own id in agent_id; the deny checks judge the agent that runs it.
+  payload.owner_agent_id = process.env.AGENT_ID || undefined;
   const sock = process.env.HIVE_SOCK;
   if (isStatus) {
     // Status-line mode: Claude Code pipes the session status JSON (incl.
@@ -1028,10 +1040,13 @@ export function listCodexHooks(home: string, timeoutMs = 15_000): Promise<Listed
   });
 }
 
-/** True when the open ask `q` on `task` was asked by the Boss and offers named options rather than yes/no. */
-export function bossAskedOptions(task: HiveTask, q: string, godId: string): boolean {
+/** True when `a` picks between options the Boss offered on its ask `q` (named options rather than yes/no), so the Boss dispatches it. */
+export function bossAskedOptions(task: HiveTask, q: string, a: string, godId: string): boolean {
   const qa = Array.isArray(task.humanQA) ? [...task.humanQA].reverse().find((x) => !!x && x.q === q && !x.dismissedAt) : undefined;
-  return !!qa && qa.askedBy === godId && Array.isArray(qa.answers);
+  if (!qa || qa.askedBy !== godId || !Array.isArray(qa.answers)) return false;
+  // An approving label on the card's own merge ask is the harness's to run, not a pick for the Boss to dispatch.
+  const action = task.approveAction;
+  return !(action && action.q === q && !action.pendingRebase && Array.isArray(qa.approves) && classifyAskAnswer(qa, a) === 'approve');
 }
 
 export function pickedOfferedOption(task: HiveTask, q: string, a: string): boolean {

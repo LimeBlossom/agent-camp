@@ -1,6 +1,10 @@
+import { HOT_FILE_DEFAULTS, type HotFileReviewSettings } from '../shared/hotFileSettings';
 import type { Reservation } from '../shared/reservations';
+import type { PoolRoleSetting } from '../shared/poolRoles';
+import type { WorkerProjects } from '../shared/poolProjects';
 import type { PacerSettings } from '../shared/claudePacer';
 import type { ScratchWaitSettings } from '../shared/scratchWaits';
+import type { LowDiskSettings } from '../shared/lowDisk';
 import type { EngineConfig } from './engineChoice';
 import type { BossInboxNudgeConfig } from '../shared/bossInboxBatch';
 import { setTimingsConfigReader, type TimingsConfig } from './timings';
@@ -24,7 +28,7 @@ import { CONTEXT_LIMIT_KEYS, isValidCompactAt, type ContextLimitKey, type Contex
 import { expandTilde, normalizeHiveHome } from './fs';
 import type { IntegrationRecord } from '../shared/integrations';
 import type { AgentModelEntry } from '../shared/modelBalance';
-import type { ModelTiers, Tier } from '../shared/modelTiers';
+import { DEFAULT_IMAGE_ONLY_PROVIDERS, type ModelTiers, type Tier } from '../shared/modelTiers';
 import { migrateModelCommand, migrateModelList } from '../shared/modelMigration';
 import { isCatalogModel, migrateModel } from '../shared/modelCatalogCheck';
 import { LOCAL_MODEL } from '../shared/localModel';
@@ -218,13 +222,25 @@ export interface KnowledgeGraphConfig {
 }
 
 export interface HarnessConfig {
+  /** Weekly hot file check (card camp-weekly-hot-file-check): enabled, day, lookbackMonths, perProject, minFixCommits,
+   *  restWeeks. Read through normalizeHotFileReview, so a bad or missing value takes its default. */
+  hotFileReview?: Partial<HotFileReviewSettings>;
   /** IANA zone every agent-facing time is rendered in (e.g. America/Chicago). Unset = America/Chicago. */
   timeZone?: string;
   /** Fresh viewers per visual PASS on object art and how many must name it (card 582). Unset = 2 of 3. */
   visualBlindVotes?: { count?: number; need?: number };
   /** Operator-owned worker pool settings. Omitted settings use the defaults. */
   poolAssignment?: {
-    workers?: Record<string, { kinds: Array<'code' | 'research' | 'neural-net'>; projects: string[]; needs?: Array<'unity' | 'network' | 'chrome'> }>;  };
+    /** `projects`: a list takes only those; {"except": [...]} takes every project in projects.json but those. */
+    workers?: Record<string, { kinds: Array<'code' | 'research' | 'neural-net'>; projects: WorkerProjects; needs?: Array<'unity' | 'network' | 'chrome' | 'libvirt'> }>;
+    /** Role name to the entry a new agent with that role gets in `workers`: {kinds, projects, needs?}, "peer" to copy a listed worker, or
+     *  null for none. Merged over DEFAULT_POOL_ROLES (shared/poolRoles.ts); a bad value is ignored with a warning. */
+    roles?: Record<string, PoolRoleSetting>;
+    /** Hours before the Boss hears again of a standing reason cards cannot start. At least 1; unset = 24. */
+    unservableRepeatHours?: number;
+    /** Set once the old per-worker project lists have been rewritten (migratePoolProjects). */
+    projectsMigrated?: boolean;
+  };
   /** Has the user completed the first-run onboarding? */
   onboardingComplete: boolean;
   /** Self-identified audience picked on the first onboarding screen. Drives the
@@ -391,6 +407,8 @@ export interface HarnessConfig {
   unityMemoryHistoryRuns?: number;
   /** Runs that may start ahead of a request waiting for memory before the memory is held for it. Unset or negative = 2. */
   unityMemoryMaxPasses?: number;
+  /** Minutes a merge gate may wait for memory before a live agent run is stopped and requeued for it. Unset or outside 1 to 40 = 5. */
+  unityGateWaitMinutes?: number;
   /** An agent's Unity request (same project, executeMethod, args, env and code) that failed this many times in a row
    *  the same way is refused; 0 disables. Unset or not a whole number of 0 or more = 2. */
   unityRepeatFailureLimit?: number;
@@ -449,6 +467,9 @@ export interface HarnessConfig {
   /** The model an art kind (image-making excepted when it is Claude) takes when artProvider has no room.
    *  Unset = Fable (shared/modelTiers.ts artWalkSettings); null makes art wait for artProvider. */
   artFallback?: AgentModelEntry | null;
+  /** Providers that run image-making and nothing else, beside artProvider. Default antigravity; [] or null lifts it.
+   *  An unknown name keeps the default in force (shared/modelTiers.ts parseImageOnlyProviders). */
+  imageOnlyProviders?: string[] | null;
   /** Per-server consent state for the default MCP bundle, keyed by catalog id.
    *  Seeded from MCP_CATALOG (safe-readonly ON, write/secret OFF); the user flips
    *  these in Settings. A server is wired into an agent only when enabled here. */
@@ -561,6 +582,8 @@ export interface HarnessConfig {
   harnessMergeCleanup?: boolean;
   /** Hours of quiet before the hourly scratch clean-up acts (shared/scratchWaits.ts). */
   scratchCleanup?: ScratchWaitSettings;
+  /** What Camp does when the checkouts' drive runs low (shared/lowDisk.ts). */
+  lowDisk?: LowDiskSettings;
   /** Auto-update from GitHub releases (v0.3.4). Default ON. Packaged builds
    *  check on boot + every ~6h, download in the background, and show a
    *  "restart to update" toast — installation is always user-initiated. OFF
@@ -724,6 +747,7 @@ export interface HarnessConfig {
 const DEFAULTS: HarnessConfig = {
   onboardingComplete: false,
   artProvider: 'codex',
+  imageOnlyProviders: [...DEFAULT_IMAGE_ONLY_PROVIDERS],
   harnessHome: null,
   recentHives: [],
   registeredRepos: [],
@@ -753,6 +777,7 @@ const DEFAULTS: HarnessConfig = {
   strongKeepalive: false,
   harnessMergeCleanup: true,
   autoUpdate: true,
+  hotFileReview: { ...HOT_FILE_DEFAULTS },
   telemetryEnabled: true,
   multiWindow: true,
   tvShowOffices: false,

@@ -73,6 +73,13 @@ export function validateModel(raw: unknown, provider: AgentProvider): { ok: true
 }
 
 /** Parse and validate one balancer ladder entry (`{ provider, model? }` or `"<provider>/<model>"`). */
+/** The engine Lime set on a card, or null when the card has none that parses. */
+export function cardEngineEntry(card: { engine?: unknown } | null | undefined): AgentModelEntry | null {
+  if (typeof card?.engine !== 'string') return null;
+  const parsed = parseModelEntry(card.engine);
+  return parsed.ok ? parsed.entry : null;
+}
+
 export function parseModelEntry(raw: unknown): { ok: true; entry: AgentModelEntry } | { ok: false; reason: string } {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();

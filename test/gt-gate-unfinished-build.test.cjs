@@ -53,7 +53,7 @@ function floor(t) {
 
 const BUILD = 'mkdir -p Core.Tests/bin Core/obj Library Assets/Art/bin; : > Assets/Art/bin/keep; : > Core.Tests/bin/partial; : > Core/obj/partial; : > Library/keep';
 
-test('build output of a Core run that was killed is cleared before the next build', LINUX, async (t) => {
+test('gt-gate-unfinished-build: output of a killed Core run is cleared before the next build', LINUX, async (t) => {
   const f = floor(t);
   f.dotnet(`${BUILD}; kill -9 $$`);
   await assert.rejects(f.run());

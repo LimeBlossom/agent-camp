@@ -11,15 +11,23 @@ export const UNITY_EXPECTED_GB_DEFAULT = 5;
 export const UNITY_EXPECTED_GB_HEAVY_DEFAULT = 11;
 export const UNITY_MEMORY_HISTORY_RUNS_DEFAULT = 10;
 export const UNITY_MEMORY_MAX_PASSES_DEFAULT = 2;
+/** How long a merge gate may wait for memory before a live agent run is stopped for it. Outside the bounds the
+ *  default applies: the upper one is under the gate request's own deadline. */
+export const UNITY_GATE_WAIT_MINUTES_DEFAULT = 5;
+export const UNITY_GATE_WAIT_MINUTES_MIN = 1;
+export const UNITY_GATE_WAIT_MINUTES_MAX = 40;
 export const UNITY_MEMORY_HISTORY_FILE = 'unity-memory-history.json';
 /** Every reason this module gives starts so; the broker tells a memory wait from any other by it. */
 export const UNITY_MEMORY_WAIT = 'unity memory: ';
 /** Every OOM reason starts so; the repeat limit tells a memory kill from a failing exit by it. */
 export const UNITY_OOM_REASON = 'ran out of its memory limit';
+/** The run id of a merge gate's own run starts so. */
+export const GATE_RUN_PREFIX = 'unity-preflight/';
+const MS_PER_MIN = 60_000;
 const GIB = 1024 ** 3;
 
 export interface UnityMemorySettings extends UnitySliceSettings {
-  expectedGb?: unknown; expectedHeavyGb?: unknown; historyRuns?: unknown; maxPasses?: unknown;
+  expectedGb?: unknown; expectedHeavyGb?: unknown; historyRuns?: unknown; maxPasses?: unknown; gateWaitMinutes?: unknown;
 }
 export interface ScopeSample { heldBytes: number; peakBytes: number; oomKills: number }
 export interface UnityCgroup {
@@ -46,6 +54,7 @@ export interface UnityMemoryDeps {
   root: () => string | null;
   disk: () => MemoryDisk;
   log: (row: Record<string, unknown>) => void;
+  now: () => number;
 }
 
 interface LiveRun {
@@ -60,8 +69,10 @@ interface LiveRun {
   alone: boolean;
   /** Sampled only since this Camp took it over. */
   adopted: boolean;
+  /** Being stopped for a merge gate: its memory counts as free while it dies. */
+  stopping?: boolean;
 }
-interface Waiter { id: string; passes: number; holding: boolean; gateGb?: number }
+interface Waiter { id: string; passes: number; holding: boolean; gateGb?: number; since: number }
 
 const positive = (v: unknown, fallback: number): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fallback);
 const whole = (v: unknown, min: number, fallback: number): number => (Number.isInteger(v) && (v as number) >= min ? (v as number) : fallback);
@@ -122,13 +133,14 @@ export class UnityMemory {
     return heavy ? positive(s.expectedHeavyGb, UNITY_EXPECTED_GB_HEAVY_DEFAULT) : positive(s.expectedGb, UNITY_EXPECTED_GB_DEFAULT);
   }
 
-  /** Why this request waits for memory, or null. A gate run is never held for an agent's reservation, and a gate run
-   *  waiting for memory holds it from its first refusal: its requester has a deadline. */
-  waitReason(filePath: string, reqId: string, plan: () => RunMemoryPlan, gate: boolean): string | null {
+  /** Why this request waits for memory, or null. Neither a gate run nor one stopped for a gate and requeued is held
+   *  for an agent's reservation. A gate run waiting for memory holds it from its first refusal: its requester has a
+   *  deadline. */
+  waitReason(filePath: string, reqId: string, plan: () => RunMemoryPlan, gate: boolean, requeued = false): string | null {
     if (!this.cgroup()) return null;
     const maxPasses = whole(this.deps.settings()?.maxPasses, 0, UNITY_MEMORY_MAX_PASSES_DEFAULT);
     // With nothing live, a held request is short of memory no run will free: the others go on.
-    if (!gate && this.live.size) {
+    if (!gate && !requeued && this.live.size) {
       for (const [file, w] of this.waiters) {
         if (!this.deps.disk().existsSync(file)) { this.waiters.delete(file); continue; }
         if (!w.holding || w.passes < maxPasses) continue;
@@ -139,7 +151,7 @@ export class UnityMemory {
     const mine = plan().expectedGb;
     const reason = this.shortage(mine, gate ? 0 : this.gateHeldGb());
     if (reason) {
-      const w = this.waiters.get(filePath) ?? { id: reqId, passes: 0, holding: true };
+      const w = this.waiters.get(filePath) ?? { id: reqId, passes: 0, holding: true, since: this.deps.now() };
       w.holding = true;
       if (gate) w.gateGb = mine;
       this.waiters.set(filePath, w);
@@ -156,25 +168,69 @@ export class UnityMemory {
     return held;
   }
 
-  private shortage(mine: number, gateGb: number): string | null {
+  /** The live agent runs to stop for a gate that has waited past the setting: the newest one that frees enough,
+   *  else newest first until enough, else none. Adopted and gate runs are never candidates. */
+  pickForGate(filePath: string, spared: (runId: string) => boolean): { runIds: string[]; waitedMin: number } | null {
+    const w = this.waiters.get(filePath);
+    if (!w || w.gateGb === undefined) return null;
+    const set = this.deps.settings()?.gateWaitMinutes;
+    const limit = typeof set === 'number' && set >= UNITY_GATE_WAIT_MINUTES_MIN && set <= UNITY_GATE_WAIT_MINUTES_MAX
+      ? set : UNITY_GATE_WAIT_MINUTES_DEFAULT;
+    const waitedMin = (this.deps.now() - w.since) / MS_PER_MIN;
+    if (waitedMin <= limit) return null;
+    const mine = w.gateGb;
+    const gone = new Set<string>([...this.live].filter(([, run]) => run.stopping).map(([id]) => id));
+    const fits = (also: string[]): boolean => !this.shortage(mine, 0, new Set([...gone, ...also]));
+    // Stops already in flight are enough: wait for them.
+    if (fits([])) return null;
+    const newest = [...this.live].reverse()
+      .filter(([id, run]) => !run.adopted && !run.stopping && !id.startsWith(GATE_RUN_PREFIX) && !spared(id))
+      .map(([id]) => id);
+    const one = newest.find((id) => fits([id]));
+    let runIds = one ? [one] : [];
+    if (!one) {
+      const enough = newest.findIndex((_, i) => fits(newest.slice(0, i + 1)));
+      runIds = newest.slice(0, enough + 1);
+    }
+    return runIds.length ? { runIds, waitedMin: Math.round(waitedMin) } : null;
+  }
+
+  markStopping(runId: string): void {
+    const run = this.live.get(runId);
+    if (run) run.stopping = true;
+  }
+
+  /** A request that left the queue for good: a later one of the same name starts its own wait. */
+  forget(filePath: string): void {
+    this.waiters.delete(filePath);
+  }
+
+  /** gone: runs counted as already ended, so what they hold is available again. */
+  private shortage(mine: number, gateGb: number, gone: ReadonlySet<string> = new Set()): string | null {
     let expected = 0;
     let unclaimed = 0;
-    for (const run of this.live.values()) {
+    let freed = 0;
+    let live = 0;
+    for (const [id, run] of this.live) {
+      if (gone.has(id)) { freed += run.held / GIB; continue; }
+      live++;
       expected += Math.max(run.plan.expectedGb, run.heldPeak / GIB);
       unclaimed += Math.max(0, run.plan.expectedGb - run.held / GIB);
     }
     const { maxGb } = this.limits();
     // With nothing live or held the sum is not asked: a run bigger than the slice still starts, alone.
-    const beside = this.live.size > 0 || gateGb > 0;
+    const beside = live > 0 || gateGb > 0;
     const forGate = gateGb ? `, ${gb(gateGb)} GB is held for the merge gate's waiting run` : '';
     if (beside && expected + gateGb + mine > maxGb) {
       return `${UNITY_MEMORY_WAIT}live runs expect ${gb(expected)} GB${forGate} and this one ${gb(mine)} GB, over the ${maxGb} GB unity.slice limit; it starts when a run ends`;
     }
     const reserve = this.deps.reserveGb();
-    const available = reserve > 0 ? this.deps.availableGb() : null;
-    if (available === null) return null;
-    // Alone, the reserve is not added on top: a heavy run would wait forever on a busy desktop.
-    if (!beside) {
+    const measured = reserve > 0 ? this.deps.availableGb() : null;
+    if (measured === null) return null;
+    const available = measured + freed;
+    // Alone, the reserve is not added on top: a heavy run would wait forever on a busy desktop. A run is only
+    // stopped for a gate when the reserve still fits without it, so none dies on a marginal estimate.
+    if (!beside && !gone.size) {
       return available >= Math.max(mine, reserve) ? null
         : `${UNITY_MEMORY_WAIT}MemAvailable ${gb(available)} GB is under the ${gb(Math.max(mine, reserve))} GB this run needs; it starts when memory frees`;
     }

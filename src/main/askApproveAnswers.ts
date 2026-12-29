@@ -1,3 +1,15 @@
+import { YES_NO } from './campToolSchemas';
+
+/** Why a decision's answers do not make it answerable, or null when they do. */
+export function badAnswers(answers: unknown, questionMd: string): string | null {
+  if (answers === YES_NO) return null;
+  if (!Array.isArray(answers) || answers.length < 2 || !answers.every((a) => typeof a === 'string' && a.trim())) {
+    return `a decision needs answers: "${YES_NO}", or two or more option labels from the question (e.g. ["A","B"]). With nothing to choose it is a result.`;
+  }
+  const missing = (answers as string[]).filter((a) => !questionMd.includes(a.trim()));
+  return missing.length ? `answers ${missing.join(', ')} do not appear in question_md; name each option in the question.` : null;
+}
+
 /** limeApproval is the harness's to write when Lime approves; no tool input may carry it. */
 export function limeApprovalError(tokens: unknown): string | undefined {
   return tokens && typeof tokens === 'object' && 'limeApproval' in tokens ? 'tokens.limeApproval is recorded by the harness when Lime approves the ask; leave it out.' : undefined;

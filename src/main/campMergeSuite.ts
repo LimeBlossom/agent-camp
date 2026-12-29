@@ -72,8 +72,14 @@ export const REPORTER = `data:text/javascript,${encodeURIComponent(`
 import * as os from 'node:os';
 export default async function* (events) {
   for await (const { type, data } of events) {
-    if (type === 'test:summary' && !data.file) {
-      yield JSON.stringify({ type, counts: data.counts }) + '\\n';
+    if (type === 'test:summary') {
+      // node sends one per test file that ran to its end, then one for the whole run (no file).
+      yield JSON.stringify(data.file ? { type: 'file-summary', file: data.file, tests: data.counts.tests } : { type, counts: data.counts }) + '\\n';
+    } else if (type === 'test:enqueue' && data.nesting === 0 && data.file?.endsWith(data.name)) {
+      yield JSON.stringify({ type: 'test-file', file: data.file }) + '\\n';
+    } else if (type === 'test:pass') {
+      const { name, nesting, file, skip, todo, details } = data;
+      yield JSON.stringify({ type, name, nesting, file, skip, todo, suite: details?.type === 'suite' }) + '\\n';
     } else if (type === 'test:complete' && data.nesting === 0 && data.file?.endsWith(data.name)) {
       // Read here, as the file ends: by the time the gate reports a flake the overload may be over.
       const load = data.details?.error?.failureType === 'testTimeoutFailure' ? { load1: os.loadavg()[0], cpus: os.cpus().length } : undefined;
@@ -83,19 +89,21 @@ export default async function* (events) {
       const { failureType, exitCode, signal, message: errorMessage, cause } = data.details?.error ?? {};
       const message = String(cause?.message ?? errorMessage ?? '').slice(0, ${SUITE_RED_COMPARE_MAX});
       // Set by test-support/mcp-session.cjs: the machine's load when a session used up its file's time.
-      yield JSON.stringify({ type, name, nesting, file, failureType, exitCode, signal, todo, message, deadlineLoad: cause?.fileDeadline }) + '\\n';
+      yield JSON.stringify({ type, name, nesting, file, failureType, exitCode, signal, todo, message, suite: data.details?.type === 'suite', deadlineLoad: cause?.fileDeadline }) + '\\n';
     }
   }
 }
 `)}`;
 
-export interface SuiteFailure { key: string; label: string; comparable: boolean; mustPass: boolean; message?: string; /** The failure is the whole test file (it exited, or its file-level test timed out), not one assertion. */ fileLevel?: boolean; /** The file ran out of its time limit, as a whole or in a session that waits up to it: it is no assertion verdict. */ timeout?: boolean; /** The machine's load when the time ran out. */ load?: MachineLoad }
+export interface SuiteFailure { /** No test file can be tied to it: nothing can rerun it. */ unowned?: boolean; key: string; label: string; comparable: boolean; mustPass: boolean; message?: string; /** The failure is the whole test file (it exited, or its file-level test timed out), not one assertion. */ fileLevel?: boolean; /** The file ran out of its time limit, as a whole or in a session that waits up to it: it is no assertion verdict. */ timeout?: boolean; /** The machine's load when the time ran out. */ load?: MachineLoad }
 
 export interface SuiteRun {
   tests: number;
   failed: number;
   failures: SuiteFailure[];
   fileTimes?: FileTime[];
+  /** The keys of the tests seen passing (a skip or todo is not a pass). */
+  passed?: string[];
   /** Temp folders the run left behind, for the caller to judge (blamedLeaks). */
   leaks?: SuiteLeak[];
   /** Requested test files this commit does not have. */
@@ -111,14 +119,48 @@ export const MUST_PASS_TEST_FILES: ReadonlySet<string> = new Set([
   'test/camp-mcp-graph-no-electron.test.cjs'
 ]);
 
+interface SuiteEvent { type: string; name: string; nesting: number; file?: string; suite?: boolean; tests?: number }
+
+/** The test file node ran each result in. node's `file` on a result is the file that called test(), which for a helper is not
+ *  a test file. Each file's results come as one block that its summary closes; a file that died after a failure sends none, so a
+ *  summary owns the block only when its test count matches. A result with no owner is absent from the map. */
+function resultOwners(cwd: string, events: readonly SuiteEvent[]): Map<SuiteEvent, string> {
+  const path = (file: string | undefined): string => resolve(cwd, file || '.');
+  const testFiles = new Set(events.filter((event) => event.type === 'test-file').map((event) => path(event.file)));
+  const owners = new Map<SuiteEvent, string>();
+  let block: SuiteEvent[] = [];
+  const close = (owner?: string): void => {
+    for (const event of block) {
+      const own = owner ?? (testFiles.has(path(event.file)) ? path(event.file) : undefined);
+      if (own) owners.set(event, relative(cwd, own));
+    }
+    block = [];
+  };
+  for (const event of events) {
+    if (event.type === 'file-summary') {
+      close(block.filter((result) => !result.suite).length === event.tests ? path(event.file) : undefined);
+    } else if (event.type === 'test:pass' || event.type === 'test:fail') {
+      // The file's own result (it ran no test, exited or timed out) ends the block without counting in it.
+      if (testFiles.has(path(event.file)) && path(event.name) === path(event.file)) {
+        close();
+        owners.set(event, relative(cwd, path(event.file)));
+      } else block.push(event);
+    }
+  }
+  close();
+  return owners;
+}
+
 export function parseRun(cwd: string, stdout: string, status: number): SuiteRun {
+  const passed: string[] = [];
+  const events = stdout.trim().split('\n').map((line) => JSON.parse(line));
+  const owners = resultOwners(cwd, events);
   const failures: SuiteFailure[] = [];
   const ancestry: string[] = [];
   const fileTimes: FileTime[] = [];
   const loads = new Map<string, MachineLoad>();
   let summary: { tests: number; failed: number } | undefined;
-  for (const line of stdout.trim().split('\n')) {
-    const event = JSON.parse(line);
+  for (const event of events) {
     if (event.type === 'test:summary') {
       summary = event.counts;
     } else if (event.type === 'file-time') {
@@ -127,26 +169,31 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
     } else if (event.type === 'test:start') {
       ancestry.length = event.nesting;
       ancestry.push(event.name);
+    } else if (event.type === 'test:pass') {
+      const file = owners.get(event);
+      if (file && !event.skip && !event.todo) passed.push(JSON.stringify([file, [...ancestry.slice(0, event.nesting), event.name]]));
     } else if (event.type === 'test:fail' && event.failureType !== 'subtestsFailed' && !event.todo) {
       // A todo test that fails is node's expected failure: it is not a failure of this suite.
-      const file = relative(cwd, resolve(cwd, event.file || '.'));
+      const owner = owners.get(event);
+      const file = owner ?? relative(cwd, resolve(cwd, event.file || '.'));
       const names = [...ancestry.slice(0, event.nesting), event.name];
       const fileExited = event.exitCode !== undefined || !!event.signal;
-      const label = fileExited ? `${file} (test file exited)` : `${file}: ${names.join(' > ')}`;
+      const label = fileExited ? `${file} (test file exited)` : `${file}: ${names.join(' > ')}${owner ? '' : ' (no test file can be tied to it, so it is never excused)'}`;
       const comparable = event.failureType === 'testCodeFailure' && !fileExited;
       const fileLevel = fileExited || (names.length === 1 && !!event.file && resolve(cwd, event.name) === resolve(cwd, event.file));
-      const mustPass = MUST_PASS_TEST_FILES.has(file);
+      // With no test file there is nothing to rerun or compare on the base, so it is treated as must-pass.
+      const mustPass = !owner || MUST_PASS_TEST_FILES.has(file);
       // A must-pass file whose MCP server never replies is declined, not held: that hang is what the file is there to catch.
       const deadline: MachineLoad | undefined = mustPass ? undefined : event.deadlineLoad;
       const timeout = !!deadline || (fileLevel && event.failureType === 'testTimeoutFailure');
       const load: MachineLoad | undefined = deadline ?? loads.get(file);
-      failures.push({ key: JSON.stringify([file, names]), label, comparable, fileLevel, ...(timeout ? { timeout: true, ...(load ? { load } : {}) } : {}), mustPass, ...(event.message ? { message: event.message } : {}) });
+      failures.push({ key: JSON.stringify([file, names]), label, comparable, fileLevel, ...(timeout ? { timeout: true, ...(load ? { load } : {}) } : {}), mustPass, ...(owner ? {} : { unowned: true }), ...(event.message ? { message: event.message } : {}) });
     }
   }
   const totals = summary && { tests: summary.tests, failed: summary.failed };
   const incomplete = suiteIncompleteReason({ totals, exitStatus: status, failures: failures.length });
   if (incomplete || !totals) throw new Error(`the test runner did not report a complete suite: ${incomplete ?? 'no plan line: it printed no totals'}`);
-  return { tests: totals.tests, failed: totals.failed, failures, ...(fileTimes.length ? { fileTimes } : {}) };
+  return { tests: totals.tests, failed: totals.failed, failures, ...(passed.length ? { passed } : {}), ...(fileTimes.length ? { fileTimes } : {}) };
 }
 
 /** The `node --test` arguments of a gate run. A test or whole file over the timeout fails red (testTimeoutFailure) naming itself. */
@@ -458,13 +505,16 @@ function failureFileAndTest(failure: SuiteFailure): { file: string; test: string
   return { file, test: names.join(' > ') };
 }
 
-/** How one file came out of a run of named files. A file that hit the time limit did not finish, whatever assertions failed before it: 'timeout', never 'red'. A run that ran nothing, or counted a failure it did not pin to one of its files, proves nothing. */
-function fileOutcome(run: SuiteRun, files: readonly string[], file: string): 'green' | 'timeout' | 'red' | 'absent' | 'untrusted' {
+/** How one file came out of a run of named files. It is green only when each test of `failed` in it was seen passing. A file that hit the time limit did not finish, whatever assertions failed before it: 'timeout', never 'red'. A run that ran nothing, or counted a failure it did not pin to one of its files, proves nothing. */
+function fileOutcome(run: SuiteRun, files: readonly string[], file: string, failed: readonly SuiteFailure[] = []): 'green' | 'timeout' | 'red' | 'absent' | 'untrusted' {
   if (run.absent?.includes(file)) return 'absent';
   const attributed = run.failures.length > 0 || run.failed === 0;
   if (run.tests === 0 || !attributed || !run.failures.every((failure) => files.includes(failureFileAndTest(failure).file))) return 'untrusted';
   const own = run.failures.filter((failure) => failureFileAndTest(failure).file === file);
-  return !own.length ? 'green' : own.some((failure) => failure.timeout) ? 'timeout' : 'red';
+  if (own.length) return own.some((failure) => failure.timeout) ? 'timeout' : 'red';
+  const passed = new Set(run.passed);
+  // A whole-file failure names no test, so the file running clean is all there is to see.
+  return failed.every((failure) => failure.fileLevel || failureFileAndTest(failure).file !== file || passed.has(failure.key)) ? 'green' : 'untrusted';
 }
 const RERUN_ERROR_MAX = 300;
 
@@ -597,7 +647,7 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
         // file red on the target too cannot hold back another file's flake; a failure the rerun counted but did not
         // pin to one of its files leaves every file unproven.
         for (const file of files) {
-          const outcome = fileOutcome(rerun, files, file);
+          const outcome = fileOutcome(rerun, files, file, flaky);
           Object.assign(redOf(file) ?? {}, { rerun: outcome === 'absent' ? 'untrusted' : outcome });
         }
         const excused = flaky.filter((failure) => redOf(fileOf(failure))?.rerun === 'green');
@@ -643,7 +693,7 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
       try {
         const confirm = await snapshot(plan.repo, plan.candidate, options?.signal, confirmFiles);
         for (const file of confirmFiles) {
-          const outcome = fileOutcome(confirm, confirmFiles, file);
+          const outcome = fileOutcome(confirm, confirmFiles, file, timeouts);
           Object.assign(redOf(file) ?? {}, { confirm: outcome === 'absent' ? 'untrusted' : outcome });
         }
         const confirmed = (failure: SuiteFailure): string | undefined => redOf(fileOf(failure))?.confirm;
@@ -664,7 +714,7 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
     if (regressions.length) {
       const baseKeys = new Set(baseFailures.map((failure) => failure.key));
       const redOnTarget = regressions.filter((failure) => failure.comparable && !failure.mustPass && baseKeys.has(failure.key)).map(({ label }) => label);
-      return { ok: false, reason: `${options?.files ? 'Camp suite on the failing files' : 'Full Camp suite'} found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`, failing: regressions.map(({ label }) => label), ...(redOnTarget.length ? { redOnTarget } : {}), messages: regressions.flatMap(({ label, message }) => message ? [{ label, message: message.slice(0, SUITE_RED_MESSAGE_MAX) }] : []), files: [...new Set(regressions.map(fileOf))], reds };
+      return { ok: false, reason: `${options?.files ? 'Camp suite on the failing files' : 'Full Camp suite'} found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`, failing: regressions.map(({ label }) => label), ...(redOnTarget.length ? { redOnTarget } : {}), messages: regressions.flatMap(({ label, message }) => message ? [{ label, message: message.slice(0, SUITE_RED_MESSAGE_MAX) }] : []), ...(regressions.some((failure) => failure.unowned) ? {} : { files: [...new Set(regressions.map(fileOf))] }), reds };
     }
     if (open.length) return { ok: false, unverified: true, reason: `Full Camp suite could not verify ${plan.candidate.slice(0, 8)}: whole test files ran past the time limit: ${[...new Set(open.map(fileOf))].join(', ')}`, failing: [], reds };
     if (!judged.length) return greenOnRerun(excusedCount);

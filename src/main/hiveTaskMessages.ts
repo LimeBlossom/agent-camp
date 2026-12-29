@@ -1,7 +1,8 @@
 // HiveManager: task messages (applyTaskMessage, apply*Message, patchTask, addTask).
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
+import { costKey } from './askCost';
 import { AGENT_CONFIG_ACT, type AgentBalancerState, type AgentModelEntry, type AgentPlacement, entryLabel, planAgentConfigMessage } from '../shared/modelBalance';
-import { cardAuthor, cardOwner } from '../shared/settleHandoff';
+import { cardAuthor, cardOwner, handedOffWait } from '../shared/settleHandoff';
 import { gateOwedClose } from './owedAsk';
 import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRequest, validateUnarchiveRequest } from '../shared/agentArchive';
 import { type AgentProvider, inferAgentProvider } from '../shared/agentProvider';
@@ -12,16 +13,16 @@ import { CLEAR_PIN_ACT, type ClearPinResult, validateClearPinRequest } from '../
 import type { CampSuiteEvidence } from './campMergeSuite';
 import type { CaptureResult } from './pageCapture';
 import { DEPENDS_ON_HOLD, applyDependsOnHolds, isCardBlocked, openAskSweepPlan, planAutoUnblock } from './autoUnblockDependents';
+import { holdWaiter } from '../shared/bossHold';
 import { type EngineTurns, computeWaitingOn, releaseWorkerWaitsPlan } from '../shared/waitingOn';
 import { handedOffWaitLabel } from '../shared/awaitingClose';
-import { handedOffWait } from '../shared/settleHandoff';
 import { INTERRUPT_AGENT_ACT, type InterruptResult, freezeOrder, validateInterruptRequest } from './agentInterrupt';
 import { type JobResult, appendJobResult } from '../shared/jobResults';
 import type { NudgeCard } from './todoNudge';
 import { type QueuedCampSuite, approvalPendingReason, cardBranchIntegrated, closeMergeOutcome, needsLimeApproval, resolveRepoKind } from './harnessFfMerge';
 import { RESTART_AGENT_ACT, validateRestartRequest } from './agentRestart';
 import { RESTART_CAMP_ACT, type RestartResult, validateCampRestart } from './campRestart';
-import { REVIEW_VERDICTS_ACT, findingIdsForCard, judgeableFindingIds, mayScoreReviewVerdicts, mergesOf, reviewVerdictsRequest, withVerdicts, writeReviewVerdicts } from './reviewVerdicts';
+import { REVIEW_VERDICTS_ACT, findingIdsForCard, judgeableFindingIds, mayScoreReviewVerdicts, mergesOf, reviewVerdictsRequest, withVerdicts, writeReviewVerdicts, patchVerdictsError } from './reviewVerdicts';
 import { RUN_CREDITS_CARD_ACT, validateCreditsCardRunRequest } from '../shared/creditsCardRun';
 import { RosterStore } from './roster';
 import { lastRosterRow, unarchivedRosterRow } from './rosterRestore';
@@ -35,9 +36,11 @@ import { cleanupMergedWorktree } from './approvedMerge';
 import { carryToReviewedHead } from './symptomHold';
 import { dispatcherEditRefusal } from '../shared/bossLane';
 import { hiveScratchRoot } from './workspacePaths';
+import { campToolEngine } from '../shared/campToolCall';
 import { VAULT_PASS_ACT, nextVaultPass, pendingPassFor, vaultPassBrief, vaultPassForWake, vaultPassRequest, vaultPassWakeReason } from './vaultPass';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { visualSourceForCard } from './visualSource';
+import { hiveOpportunities } from './opportunityGate';
 import {
   cardNeedsVisualVerdict,
   carriedPassNote,
@@ -57,7 +60,7 @@ import { harmFieldsOf } from '../shared/campCardBar';
 import { proposalCreateFields } from './proposalWhen';
 import { reviewerSeatIdsOf } from '../shared/reviewReport';
 import { REVIEW_CARD_TERMINAL, clearReviewerStampFor } from '../shared/reviewWait';
-import { reworkEscalateError } from '../shared/reworkEscalate';
+import { reworkEscalateError, reworkNoCodeChangeError } from '../shared/reworkEscalate';
 import { getValidProjects } from './campToolRegistry';
 import { validateProjectFocus } from './projectFocus';
 import { openCards } from '../shared/openCards';
@@ -145,20 +148,6 @@ export function baseCheckHold(this: HiveManager, sender: string, cardId?: string
 
 
 
-export function mailNetHigherHold(this: HiveManager, cardId: string, worker: string, measuredDelta = 0): void {
-  this.send({
-    to: this.registry().godId ?? 'boss',
-    act: 'inform',
-    bossKind: 'net-higher-hold',
-    subject: `Net: higher token verdict holds ${cardId}`,
-    body: measuredDelta > 0
-      ? `${worker}'s diff on ${cardId} adds +${measuredDelta} characters of prompt or tool-description text against the merge base, whatever its Token cost says, so the harness set approvalRequired and will not auto-merge it. Needs Lime's approval on the card before merge (ask_lime on_approve).`
-      : `${worker}'s Token cost on ${cardId} says net: higher, so the harness set approvalRequired and will not auto-merge it. Needs Lime's approval on the card before merge (ask_lime on_approve).`
-  }, 'harness');
-}
-
-
-
 /** The Boss's agent id; the same fallback every other site in this file uses when no god is registered. */
 export function bossId(this: HiveManager): string {
   return this.registry().godId ?? 'god';
@@ -224,7 +213,7 @@ export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, ra
   const mark = validateProjectFocus((body as { blocksMergesOf?: unknown } | null | undefined)?.blocksMergesOf, getValidProjects(this.root() ?? undefined));
   const refusal = dispatcherRefusal ?? shelved.error ?? (mark.ok ? undefined : mark.error);
   let plan: TaskPlan = refusal ? { ok: false, reason: refusal } : ledger
-    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, ...this.poolEditSources(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), archivedCard: (id) => !!this.archivedCard(id), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId), heldDoneOn: (cardId) => { this.loadPieceHeldDones(); return this.pieceHeldDones.get(cardId); } })
+    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, findOpportunity: hiveOpportunities(this.root()), ...this.poolEditSources(), cardEngineBlock: this.cardEngineBlock, poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), archivedCard: (id) => !!this.archivedCard(id), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId), heldDoneOn: (cardId) => { this.loadPieceHeldDones(); return this.pieceHeldDones.get(cardId); } })
     : { ok: false, reason: 'tasks.json is unreadable right now; send the same message again in a minute' };
   if (plan.ok && plan.kind === 'patch' && !isBoss && plan.patch.stepsDone) {
     const hold = this.baseCheckHold(sender, plan.id);
@@ -265,7 +254,36 @@ export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, ra
       }
     }
   }
+  if (plan.ok && plan.kind === 'patch' && sender !== 'harness' && plan.patch.reviewVerdicts !== undefined) {
+    const seats = reviewerSeatIdsOf(reg.agents as never);
+    const why = seats.length ? patchVerdictsError(plan.patch.reviewVerdicts, { cardId: String(plan.id), seats, findingIds: judgeableFindingIds(this.root() ?? undefined, ledger ?? [], this.store), cardExists: (id) => !!(ledger as HiveTask[] | null)?.some((t) => t?.id === id) || !!this.archivedCard(id) }) : undefined;
+    if (why) plan = { ok: false, id: plan.id, reason: why };
+  }
   return { plan, ledger, isBoss, before, dependentsBefore };
+}
+
+/** A patch's verdicts reach the verdicts file the merge review reads, before the patch's merge ask is judged. With a
+ *  reviewer on the floor they are the Boss's scope rulings: noted on the card and kept out of card.reviewVerdicts, so
+ *  the close gate still counts only the reviewer's. True when the patch carried any. */
+function recordPatchVerdicts(this: HiveManager, sender: string, patch: Record<string, unknown>, before: HiveTask | undefined): boolean {
+  const given = patch.reviewVerdicts as Record<string, unknown> | undefined;
+  const root = this.root();
+  const seats = reviewerSeatIdsOf(this.registry().agents as never);
+  if (sender === 'harness' || !given || !root) return false;
+  // Without a reviewer a close writes its own verdicts once it applies, and survives an unreadable file.
+  if (!seats.length && patch.status === 'done') return false;
+  if (!seats.length && !mayScoreReviewVerdicts(sender, this.registry().godId ?? null, (this.readLedger() ?? []) as unknown[])) return false;
+  writeReviewVerdicts(root, given, this.store);
+  if (seats.length) {
+    delete patch.reviewVerdicts;
+    for (const [id, v] of Object.entries(given)) {
+      const { card, outOfScope } = v as { card: string; outOfScope: string };
+      const notes = (patch.notes ?? (before as { notes?: unknown } | undefined)?.notes) as string | undefined;
+      patch.notes = joinNote(notes, `Boss ruled ${id} outside this card (follow-up ${card}): ${outOfScope}`) ?? notes;
+    }
+  }
+  this.appendLog({ kind: REVIEW_VERDICTS_ACT, from: sender, ok: true, findings: Object.keys(given) });
+  return true;
 }
 
 
@@ -279,16 +297,17 @@ export function reworkFromPatch(this: HiveManager, sender: string, act: TaskAct,
   if (act !== 'task-patch') return null;
   const body = typeof rawBody === 'string' ? (() => { try { return JSON.parse(rawBody) as unknown; } catch { return null; } })() : rawBody;
   if (!body || typeof body !== 'object' || !('rework' in body)) return null;
-  const { id, rework } = body as { id?: unknown; rework?: { fixes?: unknown; escalate?: unknown } | null };
+  const { id, rework } = body as { id?: unknown; rework?: { fixes?: unknown; escalate?: unknown; noCodeChange?: unknown } | null };
   const cardId = typeof id === 'string' ? id.trim() : '';
   const fixes = typeof rework?.fixes === 'string' ? rework.fixes.trim() : '';
-  const error = !cardId ? 'id is required' : !fixes ? 'rework needs fixes: the fix list the fresh session works from' : reworkEscalateError(cardId, rework?.escalate);
+  const error = !cardId ? 'id is required' : !fixes ? 'rework needs fixes: the fix list the fresh session works from' : reworkEscalateError(cardId, rework?.escalate) ?? reworkNoCodeChangeError(cardId, rework?.noCodeChange)
+    ?? ('reviewVerdicts' in body ? 'a rework does not record reviewVerdicts: send them in a patch of their own. Nothing was changed' : undefined);
   if (error) return { ok: false, id: cardId, reason: error };
   const ledger = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
   const target = ledger.find((t) => !!t && t.id === cardId);
   // An unowned pool card (a gate-decline hold released it) has no owner: address the Boss-lane rework to its author, else its hint.
   const assignee = target ? (cardOwner(target) || cardAuthor(target) || (typeof target.preferredAssignee === 'string' ? target.preferredAssignee : '')) : '';
-  return this.applyRework(sender, this.normalize({ to: assignee, act: 'inform', subject: `Rework ${cardId}`, body: fixes, rework: cardId, escalate: rework?.escalate } as Partial<HiveMessage>, sender));
+  return this.applyRework(sender, this.normalize({ to: assignee, act: 'inform', subject: `Rework ${cardId}`, body: fixes, rework: cardId, escalate: rework?.escalate, noCodeChange: rework?.noCodeChange } as Partial<HiveMessage>, sender));
 }
 
 
@@ -311,7 +330,6 @@ function applyEditSteps(this: HiveManager, progress: EditProgress, sender: strin
   const { ledger, isBoss, before, dependentsBefore } = edit;
   const closingTime = this.closingTimeSource?.() ?? false;
   const body = rawBody;
-  const newNetHigherHold = plan.ok && plan.kind === 'patch' && plan.patch.approvalRequired === true && before?.approvalRequired !== true && !isBoss;
   let applied = false;
   // Why the write refused; left unset when the card is simply gone from the ledger.
   let refusal: string | undefined;
@@ -323,6 +341,13 @@ function applyEditSteps(this: HiveManager, progress: EditProgress, sender: strin
   const closedCard: Partial<HiveTask> = { ...before, ...(plan.ok && plan.kind === 'patch' ? plan.patch as Partial<HiveTask> : {}) };
   // A Camp close whose merge did not happen leaves the card open (done means merged); other repos keep their close.
   const campClose = mergeClose && resolveRepoKind(closedCard, closeText(closedCard)) === 'Camp';
+  let ruled = false;
+  let unrecorded: string | undefined;
+  if (plan.ok && plan.kind === 'patch') {
+    try { ruled = recordPatchVerdicts.call(this, sender, plan.patch as Record<string, unknown>, before); }
+    catch (e) { unrecorded = `the merge-review verdicts could not be recorded, so nothing was changed: ${(e as Error).message}`; }
+  }
+  if (unrecorded) return { ok: false, id: plan.id, reason: unrecorded };
   const askHeld = plan.ok && plan.kind === 'patch' && this.holdMergeAskForReview(plan.patch as Record<string, unknown>, before);
   const heldQ = askHeld ? (plan.patch as { heldAsk?: { entry?: { q?: string } } }).heldAsk?.entry?.q : undefined;
   if (plan.ok) {
@@ -355,7 +380,7 @@ function applyEditSteps(this: HiveManager, progress: EditProgress, sender: strin
   if (plan.ok && plan.kind === 'patch' && applied) this.cardPatchedObserver?.(sender, String(plan.id));
   if (plan.ok && applied && plan.difficultyRaised) this.appendLog({ kind: 'claude-config-difficulty-raised', from: sender, cardId: String(plan.id), sent: plan.difficultyRaised.from, to: 'hard' });
   const heldKept = askHeld && applied && heldQ !== undefined ? askKeptOn(this.cardRecord(String(plan.id)), heldQ) : true;
-  if (askHeld && applied && plan.ok && plan.kind === 'patch') void this.driveHeldAsk(String(plan.id));
+  if ((askHeld || (ruled && before?.heldAsk)) && applied && plan.ok && plan.kind === 'patch') void this.driveHeldAsk(String(plan.id));
   if (plan.ok && plan.kind === 'patch' && applied && plan.thenIgnored) this.appendLog({ kind: 'testsready-then-ignored', from: sender, cardId: String(plan.id), sent: plan.thenIgnored.sent, kept: plan.thenIgnored.kept });
   const verdictsToWrite = plan.ok && plan.kind === 'patch' ? (plan.patch.reviewVerdicts ?? (before as { reviewVerdicts?: unknown } | undefined)?.reviewVerdicts) : undefined;
   if (plan.ok && plan.kind === 'patch' && applied && isBoss && plan.patch.status === 'done' && this.root()
@@ -370,13 +395,17 @@ function applyEditSteps(this: HiveManager, progress: EditProgress, sender: strin
       this.closeAfterMerge(sender, merged, true, true);
     }
   }
-  if (newNetHigherHold && applied) this.mailNetHigherHold(String(plan.id), sender);
   if (plan.ok && plan.kind === 'patch' && applied && isBoss && plan.patch.reviewPassed) {
     this.withdrawReviewWaitAsk(String(plan.id));
     this.replayReviewHeldDone(String(plan.id));
   }
   // A body sent as a JSON string is applied as its parsed object, so the mail and the ask check read the same fields.
   const sentBody = (() => { if (typeof body !== 'string') return body; try { return JSON.parse(body) as unknown; } catch { return undefined; } })();
+  if (plan.ok && plan.kind === 'patch' && applied && isBoss && before?.reviewPassed && before.bossTriage && holdWaiter(before.bossTriage) === 'lime'
+    && plan.patch.status !== 'done' && (sentBody as { triageResolved?: unknown } | undefined)?.triageResolved === true) {
+    // The planner lifts a Lime hold only for work Lime's approval covers: that accepted work goes to its merge.
+    this.replayReviewedDone(String(plan.id));
+  }
   if (plan.ok && plan.kind === 'patch' && applied && before) {
     // A body sent as a JSON string is applied as its parsed object, so the mail reads the same fields.
     const addition = bossAdditionMail({ ...before, ...plan.patch }, { sender, isBoss, godId: this.registry().godId ?? 'god', before }, sentBody);
@@ -757,7 +786,7 @@ export function vaultKeeperId(this: HiveManager): string | null {
 export function vaultPassStartText(this: HiveManager, agentId: string, wakeReason: string | undefined): string | null {
   if (agentId !== this.vaultKeeperId()) return null;
   const head = vaultPassForWake((this.readLedger() ?? []) as unknown[], wakeReason);
-  return head ? vaultPassBrief(head.card) : null;
+  return head ? vaultPassBrief(head.card, campToolEngine(this.registry().agents[agentId]?.provider)) : null;
 }
 
 /** Starts the keeper fresh on the oldest closed card that waits for its vault pass, when it has no live session. Returns the card id. */
@@ -766,7 +795,7 @@ export function pumpVaultPasses(this: HiveManager, o: { now?: number } = {}): st
   const root = this.root();
   if (!keeper || !root || this.isClosingActive() || this.hasLivePty(keeper)) return null;
   const now = o.now ?? Date.now();
-  const head = nextVaultPass((this.readLedger() ?? []) as unknown[], { now });
+  const head = nextVaultPass(((this.readLedger() ?? []) as unknown[]).filter((c) => !this.heldOff(c)), { now });
   if (!head) return null;
   const id = String(head.card.id);
   const attempts = (head.pass.attempts ?? 0) + 1;
@@ -1399,7 +1428,7 @@ export function blockCardWithNote(this: HiveManager, id: string, note: string, e
 /** Patch one card against the latest on-disk ledger, preserving unrelated
  *  cards and fields (notably webhook.tokenHash and Slack thread metadata). */
 /** `opts.actor` names who made a deliberate edit (the Boss, Lime): a doing card it freezes interrupts the assignee. */
-export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<HiveTask, 'id'>>, opts: { actor?: string; note?: string; refused?: (why: string) => void } = {}): boolean {
+export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<HiveTask, 'id'>>, opts: { actor?: string; note?: string; refused?: (why: string) => void; deferHandoff?: boolean } = {}): boolean {
   const refuse = (why: string): false => { opts.refused?.(why); return false; };
   // A migration holds the ledger: the patch lands after it, on whatever ledger it leaves (card 5368).
   if (this.archiveHold) { this.archiveHold.push(() => { this.patchTask(id, patch, opts); }); return true; }
@@ -1438,6 +1467,8 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   }
   // Card 798: a decline streak ends with the card: closed or done, a reopened card starts uncapped.
   if (((card.status as string) === 'closed' || card.status === 'done') && card.queueDecline) card.queueDecline = undefined;
+  // Card 4946: a rule confirmation is its worker's word, so it never passes to another; a hand-off's release keeps it.
+  if ((card.ruleHold || card.ruleChecks) && card.assignee && card.assignee !== cardAuthor(before)) { card.ruleHold = undefined; card.ruleChecks = undefined; }
   // Card 5585: the replay marker belongs to one accept; the suite count belongs to one run of the card.
   if (patch.replayedHead === undefined && (!card.reviewPassed || card.reviewPassed.head !== before.reviewPassed?.head)) card.replayedHead = undefined;
   if (patch.suiteRuns === undefined && (card.status === 'done' && before.status !== 'done' || card.status === 'todo' && before.status !== 'todo' || card.assignee !== before.assignee)) card.suiteRuns = undefined;
@@ -1473,6 +1504,10 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   const ok = this.writeTasks(saved);
   if (!ok) opts.refused?.(LEDGER_WRITE_FAILED);
   if (ok && carried) this.appendCardNote(id, carried);
+  // A mailed hold whose cost moved is a new hold for the Boss.
+  if (ok && !opts.deferHandoff && patch.tokens !== undefined && before.approvalHandoff?.key && costKey(before.tokens) !== costKey(card.tokens)) {
+    this.rerunHandoff(id);
+  }
   if (ok && queuedPass && saved[index].vaultPass === queuedPass) this.appendLog({ kind: 'vault-pass-queued', id, sha: queuedPass.sha });
   // Card 869: a review card that ends clears the reviewer stamp it left on its parent (only if the stamp is its own).
   const closedReviewOf = ok && before.reviewOf?.card && !REVIEW_CARD_TERMINAL.has(String(before.status)) && REVIEW_CARD_TERMINAL.has(String(saved[index].status)) ? before.reviewOf.card : undefined;

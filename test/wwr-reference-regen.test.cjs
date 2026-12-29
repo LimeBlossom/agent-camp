@@ -46,7 +46,7 @@ function setup(o = {}) {
       if (sub === 'cat-file') return ok();
     }
     switch (sub) {
-      case 'add': case 'commit': case 'reset': case 'fetch': return ok();
+      case 'add': case 'commit': case 'reset': case 'fetch': case 'update-ref': return ok();
       case 'diff': return { code: 1, stdout: '', stderr: '' };
       case 'rev-parse': return ok((args.includes('HEAD') ? COMMIT : 'f'.repeat(40)) + '\n');
       case 'symbolic-ref': return ok('main\n');
@@ -197,13 +197,13 @@ test('a GT tip without the tool yet is skipped quietly: no card, no stored tip',
   assert.ok(!s.calls.some((c) => c.file === 'bash'));
 });
 
-test('a rejected push puts the one commit on the fetched branch without touching the working tree, then pushes once more', async () => {
+test('a rejected push rebases onto the fetched upstream when FETCH_HEAD reads empty', async () => {
   let pushes = 0;
   const UP = '9'.repeat(40), REB = '8'.repeat(40), PARENT = '7'.repeat(40);
   const s = setup({
     responses: {
       'git push': () => (++pushes === 1 ? { code: 1, stdout: '', stderr: ' ! [rejected] main -> main (fetch first)' } : null),
-      'git rev-parse': (args) => (args.includes('FETCH_HEAD') ? { code: 0, stdout: UP, stderr: '' } : args.at(-1) === COMMIT + '^' ? { code: 0, stdout: PARENT, stderr: '' } : null),
+      'git rev-parse': (args) => (args.includes('FETCH_HEAD') ? { code: 0, stdout: '', stderr: '' } : args.at(-1).startsWith('refs/camp-merge/') ? { code: 0, stdout: UP, stderr: '' } : args.at(-1) === COMMIT + '^' ? { code: 0, stdout: PARENT, stderr: '' } : null),
       'git merge-base': () => ({ code: 0, stdout: '', stderr: '' }),
       'git merge-tree': () => ({ code: 0, stdout: 'tree123\n', stderr: '' }),
       'git log': () => ({ code: 0, stdout: 'vault: regenerate\n', stderr: '' }),

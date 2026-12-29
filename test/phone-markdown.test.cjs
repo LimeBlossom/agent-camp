@@ -47,6 +47,12 @@ test('bold, bullets, headings, fences and line breaks', () => {
   assert.equal(blocks[4].spans[0].text, '<b>raw</b>');
 });
 
+test('a fence closes only on a bare run at least as long as its opener', () => {
+  const blocks = parsePhoneMarkdown('````diff\n ```\n ```sh\n+````\n```` x\n`````  \nafter');
+  assert.deepEqual(blocks.map((b) => b.kind), ['pre', 'p']);
+  assert.equal(blocks[0].spans[0].text, ' ```\n ```sh\n+````\n```` x');
+});
+
 test('a link keeps its label only, and markup in text is never interpreted', () => {
   const blocks = parsePhoneMarkdown('[the card](/x/y.md) <img src=x onerror=alert(1)>');
   assert.deepEqual(blocks[0].spans, [

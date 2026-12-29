@@ -150,30 +150,32 @@ test('T6: an accept for a head the branch has moved past merges nothing and asks
   assert.deepEqual(f.bossMail(), []);
 });
 
-test('T7a: an accept on a card whose close needs Lime holds the merge and asks Lime, with no Boss mail', async (t) => {
+test('T7a: an accept on a card whose close needs Lime holds the merge and hands the approval to the Boss in one mail, with no Lime ask', async (t) => {
   const f = await floor(t, { card: { approvalRequired: true } });
   f.done();
   await f.waitReview();
   assert.deepEqual(f.bossMail(), [], 'the reviewer sees it before the Boss hears of it');
   f.report(f.accept());
-  await f.settled(() => Array.isArray(f.card().humanQA) && f.card().humanQA.length > 0, 'the Lime ask');
+  await f.settled(() => !!f.card().approvalHandoff?.to, 'the approval mail');
   await quiet(f);
-  assert.deepEqual(f.bossMail(), []);
+  assert.equal(f.bossMail().length, 1);
+  assert.ok(!f.card().humanQA?.length, 'Camp writes no ask');
   assert.equal(f.tip(), f.base);
   const kinds = computeWaitingOn(f.card(), f.ledger()).map((w) => w.kind);
-  assert.ok(kinds.includes('lime') && !kinds.includes('boss-triage'), 'the card waits on Lime, not the Boss: ' + kinds.join());
+  assert.ok(kinds.includes('boss-triage') && !kinds.includes('lime'), 'the card waits on the Boss: ' + kinds.join());
 });
 
-test('T7b: an accept whose Tokens net is higher goes to Lime\'s approval as an ask, with no Boss mail', async (t) => {
+test('T7b: an accept whose Tokens net is higher goes to the Boss for Lime\'s approval in one mail, with no Lime ask', async (t) => {
   const f = await floor(t);
   f.done();
   await f.waitReview();
   f.report(f.accept({ tokens: { net: 'higher', adds: 'a reviewer session per review', removes: 'nothing', payer: 'worker', reason: 'fixture' } }));
-  await f.settled(() => Array.isArray(f.card().humanQA) && f.card().humanQA.length > 0, 'the net-higher ask');
+  await f.settled(() => !!f.card().approvalHandoff?.to, 'the approval mail');
   await quiet(f);
-  assert.deepEqual(f.bossMail(), []);
+  assert.equal(f.bossMail().length, 1);
+  assert.match(JSON.stringify(f.bossMail()[0]), /a reviewer session per review/, 'the mail states the token cost');
   assert.equal(f.card().approvalRequired, true);
-  assert.equal(f.card().humanQA.at(-1).tokensAsk, true);
+  assert.ok(!f.card().humanQA?.length, 'Camp writes no ask');
   assert.equal(f.tip(), f.base);
 });
 

@@ -7,11 +7,13 @@ import { join } from 'node:path';
 import { resolveDoneCardCached } from './doneCard';
 import { isBossMailTarget } from './bossMail';
 import { GIT_NO_DIR_STATUS, PIECE_HOLD_NOTE, isAwaitedReceiptId, type HeldDone, type HiveMessage, type HiveTask, type PieceHeldDone } from './hiveTypes';
-import { SYMPTOM_CHECK_HOW, isFixCard, reviewedHead, staleShaError, symptomCheckError, type SymptomCheck } from './symptomCheck';
+import { campToolEngine, type CampToolEngine } from '../shared/campToolCall';
+import { symptomCheckHow, isFixCard, reviewedHead, staleShaError, symptomCheckError, type SymptomCheck } from './symptomCheck';
 import type { HiveManager } from './hive';
 import { GitReadPending } from './asyncGitReads';
 import { handedOffWait } from '../shared/settleHandoff';
-import { git, ownContentMerges, patchIds } from './approvedMerge';
+import { cardPatchIds, git, ownContentMerges } from './approvedMerge';
+import { cardRevs } from './cardRange';
 import { isCleanRebaseOf } from './cleanRebase';
 import { resolveRepoKind, targetBranch } from './harnessFfMerge';
 import { refOnDisk } from './gitDirs';
@@ -84,9 +86,12 @@ function samePatchCarry(hive: HiveManager, card: HiveTask, repo: string, check: 
   if (parent.status === 1) return undefined;
   if (parent.status !== 0) return unreadable(parent.stderr.trim() || `git merge-base exited ${parent.status}`);
   // Generated files count here, unlike Lime's approval: the check ran on the built binaries, so a new dll is unchecked code.
-  const was = patchIds(repo, `refs/heads/${target}..${from}`, true, true);
-  const now = patchIds(repo, `refs/heads/${target}..${head}`, true, true);
-  const edited = [from, head].map((h) => ownContentMerges(repo, `refs/heads/${target}..${h}`, true));
+  const was = cardPatchIds(repo, `refs/heads/${target}`, from, true, true);
+  const now = cardPatchIds(repo, `refs/heads/${target}`, head, true, true);
+  const edited = [from, head].map((h) => {
+    const revs = cardRevs(repo, `refs/heads/${target}`, h, git);
+    return revs ? ownContentMerges(repo, revs, true) : null;
+  });
   if (!was || !now || edited.includes(null)) return unreadable('git log or git patch-id failed');
   if (!was.length || was.length !== now.length) return undefined;
   if (was.join() === now.join()) return edited.some((own) => own?.length) ? undefined : { from };
@@ -109,7 +114,7 @@ const carryNote = (from: string, to: string): string => `harness: symptom check 
  *  Returns the card note, if a carry was recorded. */
 export function carryToReviewedHead(hive: HiveManager, card: HiveTask): string | undefined {
   const passed = card.reviewPassed;
-  if (!passed?.head || !passed.repo || !isFixCard(card as unknown as Raw) || symptomCheckError(card.symptomCheck)) return undefined;
+  if (!passed?.head || !passed.repo || !isFixCard(card as unknown as Raw) || symptomCheckError(card.symptomCheck, 'claude-repl')) return undefined;
   const check = card.symptomCheck as SymptomCheck;
   const v = card.symptomCheckVerified;
   if (v?.carriedFrom && [v.head, v.carriedFrom, ...(v.heads ?? [])].includes(passed.head)) return undefined;
@@ -154,8 +159,8 @@ function tellWorker(hive: HiveManager, cardId: string, held: PieceHeldDone, key:
   hive.send({ to: held.from, act: 'inform', subject: `Done held on ${cardId}: send a symptom check`, body: `${body}\n${PIECE_HOLD_NOTE}` }, 'harness');
 }
 
-const workerReason = (id: string, key: string, missing: boolean): string =>
-  `card ${id} fixes a reported defect, so its done is held until a symptom check proves the fix. ${key}${missing ? '' : ` ${SYMPTOM_CHECK_HOW}`}`;
+const workerReason = (id: string, key: string, missing: boolean, engine: CampToolEngine): string =>
+  `card ${id} fixes a reported defect, so its done is held until a symptom check proves the fix. ${key}${missing ? '' : ` ${symptomCheckHow(engine)}`}`;
 
 function logUnverified(hive: HiveManager, cardId: string, held: PieceHeldDone, reason: string): void {
   held.reason = reason;
@@ -217,9 +222,9 @@ export function heldReadSince(hive: HiveManager, held: PieceHeldDone, card: Hive
 
 /** Why a done on this card would be held for its symptom check right now, or undefined. Call it outside a router step's
  *  git scope: the head is then read in place, so the answer is never pending. */
-export function symptomHoldReason(hive: HiveManager, card: HiveTask): string | undefined {
+export function symptomHoldReason(hive: HiveManager, card: HiveTask, engine: CampToolEngine): string | undefined {
   if (!isFixCard(card as unknown as Raw)) return undefined;
-  const bad = symptomCheckError(card.symptomCheck);
+  const bad = symptomCheckError(card.symptomCheck, engine);
   if (bad) return bad;
   const v = verifyAtHead(hive, card);
   return v.ok ? undefined : v.reason;
@@ -256,8 +261,9 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
     this.savePieceHeldDones();
     return held;
   };
-  const bad = symptomCheckError(card.symptomCheck);
-  if (bad) { refuse(workerReason(id, bad, card.symptomCheck === undefined), { mailKey: bad }); return true; }
+  const engine = campToolEngine(reg.agents[sender]?.provider);
+  const bad = symptomCheckError(card.symptomCheck, engine);
+  if (bad) { refuse(workerReason(id, bad, card.symptomCheck === undefined, engine), { mailKey: bad }); return true; }
   let verdict: Verdict | undefined;
   // A head read still in flight holds the done with no verdict and no mail; the replay sweep reads it.
   if (this.gitPends(readSince, () => { verdict = verifyAtHead(this, card); })) {
@@ -268,7 +274,7 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
   }
   const v = verdict as Verdict;
   if (v.ok) { recordVerified(this, card, v); return false; }
-  if (v.stale) { refuse(workerReason(id, v.reason, false), { mailKey: v.reason, head: v.head }); return true; }
+  if (v.stale) { refuse(workerReason(id, v.reason, false, engine), { mailKey: v.reason, head: v.head }); return true; }
   const held = refuse(v.reason, { head: v.head });
   logUnverified(this, id, held, v.reason);
   this.savePieceHeldDones();
@@ -283,9 +289,10 @@ export function symptomPieceLanded(this: HiveManager, held: PieceHeldDone, card:
     if (head) held.known = knownFor(card, head, reason);
     answerHeldReceipt(this, held, heldAnswer(reason));
   };
-  const bad = symptomCheckError(card.symptomCheck);
+  const engine = campToolEngine(this.registry().agents[held.from]?.provider);
+  const bad = symptomCheckError(card.symptomCheck, engine);
   if (bad) {
-    const reason = workerReason(card.id, bad, card.symptomCheck === undefined);
+    const reason = workerReason(card.id, bad, card.symptomCheck === undefined, engine);
     held.reason = bad;
     delete held.readPending;
     answer(reason);
@@ -301,7 +308,7 @@ export function symptomPieceLanded(this: HiveManager, held: PieceHeldDone, card:
     sweptVerified.get(this)!.add(held.full);
     return true;
   }
-  const reason = v.stale ? workerReason(card.id, v.reason, false) : v.reason;
+  const reason = v.stale ? workerReason(card.id, v.reason, false, engine) : v.reason;
   answer(reason, v.head);
   if (v.stale) { held.reason = v.reason; tellWorker(this, card.id, held, v.reason, reason); } else logUnverified(this, card.id, held, v.reason);
   this.savePieceHeldDones();

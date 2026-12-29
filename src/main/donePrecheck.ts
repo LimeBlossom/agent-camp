@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 import { CAMP_TEMP_PREFIX, campTempDir, isOrphan, processCwds } from './campTempDir';
 import { removeTreeSync } from './removeTree';
+import { cardBaseAsync } from './cardRange';
 import { changedTests, exec, runEnv } from './redOnBase';
 import { cleanGitEnv, gitTextEnv, suiteNode } from './suiteNode';
 import {
@@ -189,8 +190,11 @@ export async function runDonePrecheck(job: PrecheckJob, opts: PrecheckOptions = 
     if (add.error) return precheckVerdict(input);
     input.rebase = await rebaseIn(wt, job.targetHead);
     if (input.rebase?.ok && job.lane === 'camp') {
-      const base = await gitRepo(job.repo, ['merge-base', job.targetHead, job.head]);
-      const changed = base.error ? null : await changedTests(job.repo, job.head, base.stdout.trim());
+      const base = await cardBaseAsync(job.repo, job.target, job.head, async (repo, args) => {
+        const r = await gitRepo(repo, args);
+        return { status: r.error ? 1 : 0, stdout: r.stdout };
+      }, job.targetHead);
+      const changed = base ? await changedTests(job.repo, job.head, base) : null;
       // A changed test that is also listed runs as a static one, so what the target already fails is not held against it.
       const own = changed?.files.filter((f) => !staticTests.includes(f)) ?? [];
       if (own.length) {

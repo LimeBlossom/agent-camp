@@ -20,6 +20,7 @@ import { useRtl } from '@/i18n/useDirection';
 import { isEffortLevel, type EffortLevel } from '@shared/effort';
 import { CardEffortLabel, CardEffortPicker } from './CardEffort';
 import { useCardFiles } from './cardFiles';
+import { AskCode } from './AskCode';
 import { OpenAskAnswer } from './OpenAskAnswer';
 import { CardRelations } from './CardRelations';
 import { CreditsCardRunControl } from './CreditsCardRunControl';
@@ -58,6 +59,8 @@ export interface HumanQA {
   askedBy?: string;
   /** "yes_no" or the option labels the ask offered. */
   answers?: 'yes_no' | string[];
+  /** A claude-config ask's diff, shown behind "Show the code" (AskCode). */
+  configChange?: { diff: string };
 }
 
 export interface HiveTask {
@@ -781,6 +784,7 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
                         <MarkdownPreview source={e.q} variant="card" />
                       </div>
                     </div>
+                    <AskCode open={e} />
                     {e.a ? (
                       <div style={{
                         display: 'flex', gap: 6, padding: '5px 7px',

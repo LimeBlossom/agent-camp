@@ -4,6 +4,7 @@ import { rosterHasAgent } from './rosterHasAgent';
 import { pressEnterUntilSubmitted, SUBMIT_CONFIRM_MS } from '../shared/promptSubmit';
 import { hiveScratchRoot } from './workspacePaths';
 import { CreditsJobBroker } from './creditsJob';
+import { LibvirtBroker, runVirsh } from './libvirtBroker';
 import { CreditsLedger, type CreditsLedgerState } from './creditsLedger';
 import { AgentSdkWorkerEngine } from './agentSdkWorker';
 import { sdkWakeRequestFor } from './bossWakeRequest';
@@ -38,6 +39,7 @@ import { providerKeyRef } from './backendKeys';
 import { SdkCostTotals } from './sdkCostTotals';
 import * as integrations from './integrations';
 import type { NudgeCard } from './todoNudge';
+import { campToolEngine } from '../shared/campToolCall';
 import { tasksOf, startPromptText, startTaskOf, ownedStartCards, type WakeTask } from '../shared/dormantWake';
 import { unityBrokerConfigDeps } from './unityBrokerConfig';
 import type { GitignoredAssets } from './unityAssetMounts';
@@ -82,7 +84,7 @@ export function installBrokers(): void {
     hiveRoot: () => hive.root(),
     agent: (id) => hive.brokerAgent(id),
     notify: (id, subject, body, opts) => {
-      hive.send({ to: id, act: 'inform', subject, body, requires_reply: false, ...(opts?.progress ? { progress: true } : {}) }, 'unity-broker');
+      hive.send({ to: id, act: 'inform', subject, body, requires_reply: false, ...(opts?.progress ? { progress: true } : {}), ...(opts?.cardId ? { cardId: opts.cardId } : {}) }, 'unity-broker');
     },
     log: (event) => hive.appendLog(event),
     card: (id) => hive.cardRecord(id),
@@ -120,6 +122,12 @@ export function installBrokers(): void {
     now: () => Date.now(),
     notifyBoss: (subject, body, opts) => { hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false, ...(opts?.digest ? { digest: true } : {}) }, 'credits-ledger'); },
     reservedFor: () => readConfig().creditsReservedFor
+  });
+  libvirtBroker = new LibvirtBroker({
+    hiveRoot: () => hive.root() ?? '',
+    allowed: (id) => hive.capabilitiesOf(id).libvirt,
+    run: runVirsh,
+    log: (event) => hive.appendLog(event)
   });
   creditsJobBroker = new CreditsJobBroker({
     hiveRoot: () => hive.root() ?? '',
@@ -240,6 +248,7 @@ export function installBrokers(): void {
     engineWait: (id, card) => sdkCardEngineWait(id, card),
     held: (id) => turnsHeld() || closingTime.isActive() || mergeOnlyHoldsAgent(id) || limitHeld(id) || control.snapshot(id).paused || control.snapshot(id).halted,
     doneHeld: (id, cardId) => hive.doneHeld(id, cardId),
+    heldOff: (cardId) => hive.heldOffId(cardId),
     costs: sdkCostTotals,
     reserveRefusal: () => creditsLedger.reserveRefusal('sdk-wake'),
     cwdOf: (id) => {
@@ -247,7 +256,7 @@ export function installBrokers(): void {
       return cwd && existsSync(cwd) ? cwd : undefined;
     },
     tasks: () => tasksOf(hive.tasks()),
-    inbox: (id) => hive.inbox(id) as never,
+    inbox: (id) => hive.wakingInbox(id) as never,
     stateVersion: (boss) => {
       const root = hive.root();
       if (!root) return '';
@@ -270,7 +279,7 @@ export function installBrokers(): void {
       const dir = join(root, 'agents', id);
       const retryNote = retry.length ? `\n\n[RETRY] Your last wake ended without sending done; finish the card ${retry.join(', ')} (send its done once it is finished, or park it with waitingOn restart, card or date once it waits on something outside you).` : '';
       return startPromptText({
-        isGod: pick.boss === true, memoryPath: join(dir, 'memory.md'), archivePath: join(dir, 'memory-archive.md'), memoryChars: 0,
+        isGod: pick.boss === true, engine: campToolEngine(hive.agentProvider(id)), memoryPath: join(dir, 'memory.md'), archivePath: join(dir, 'memory-archive.md'), memoryChars: 0,
         myTasksPath: join(dir, 'my-tasks.md'), tasksPath: join(root, 'tasks.json'), inboxDir: join(dir, 'inbox'),
         tasks: tasks.map((t) => startTaskOf(t)),
         messages: messages.map((m) => ({ ...m, id: String(m.id ?? '?') })),
@@ -408,6 +417,7 @@ export function loggedCreditsUsage(): Array<{ ts: number; costUsd: number }> {
 }
 export let creditsLedger!: CreditsLedger;
 export let creditsJobBroker!: CreditsJobBroker;
+export let libvirtBroker!: LibvirtBroker;
 export let creditsCardRunner!: CreditsCardRunner;
 // Resumed SDK sessions report cumulative cost per result row; this meter turns rows into deltas, with its
 // baselines persisted across restarts and seeded (read-only) from earlier credits-usage log rows.

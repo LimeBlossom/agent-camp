@@ -82,6 +82,7 @@ function harness(provider, confirmAt, { stale = false, foreignAt = 0 } = {}) {
       enabled: () => true,
       registry: () => ({ godId: 'god', agents: { [agentId]: { provider } } }),
       inbox: () => [{ id: 'unread-1' }],
+      wakingInbox: () => [{ id: 'unread-1' }],
       claimNudgeIds: (_agentId, ids) => ids
     },
     limitHeld: () => false,

@@ -31,6 +31,8 @@ export interface DesignReviewDeps {
   tell: (agentId: string, cardId: string, text: string, subject?: string) => void;
   notifyBoss: (subject: string, body: string) => void;
   ledger: (row: Raw) => void;
+  /** True while the card's project is switched off: the review stays pending. */
+  heldOff?: (cardId: string) => boolean;
   /** Files one follow-up card holding the findings outside this card's scope. */
   fileFollowUp: (cardId: string, findings: string[]) => { ok: boolean; cardId?: string; reason?: string };
   /** Parks the card for the Boss instead of another send-back (DESIGN_REVIEW_ROUND_CAP). */
@@ -158,7 +160,7 @@ export function createDesignReview(deps: DesignReviewDeps) {
   const running = new Set<string>();
 
   async function run(cardId: string): Promise<void> {
-    if (running.has(cardId)) return;
+    if (running.has(cardId) || deps.heldOff?.(cardId)) return;
     const c = deps.card(cardId);
     const dr = c && isRaw(c.designReview) ? (c.designReview as unknown as DesignReviewState) : undefined;
     if (!c || !dr || dr.state !== 'pending' || c.status === 'done') return;

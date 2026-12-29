@@ -15,9 +15,11 @@ export type TestsStepHoldReason = 'tip-unresolved' | 'tests-head' | 'tests-only-
  * non-test file to differ from the tests head (a tests commit may carry stubs; a gone tests head counts any non-test change).
  * A takeover moves ready.branch to ready.formerBranch, which stays the card's own: with no head named either, the HEAD of the recorded worktree is judged. Only that
  * folder's HEAD counts, never a repo's, whose HEAD is the base.
+ * `claude` is the card's ~/.claude patch, which has no commit: a non-test file in it is implement work while the branch
+ * holds no commit beyond the tests; a branch that does is judged on its commits alone.
  * A head already on the base (`targets`, or the branch of the repo's main checkout) that holds no tests commit, by sha or patch, carries nothing of this card.
  */
-export function judgeTestsStepHead(git: TestsStepGit, ready: { head?: string; branch?: string; formerBranch?: string; worktree?: string }, head: string | undefined, repos: ReadonlyArray<string | undefined>, own: (branch: string) => boolean, targets: readonly string[] = []): { held: TestsStepHoldReason | undefined; head?: string; repo?: string } {
+export function judgeTestsStepHead(git: TestsStepGit, ready: { head?: string; branch?: string; formerBranch?: string; worktree?: string }, head: string | undefined, repos: ReadonlyArray<string | undefined>, own: (branch: string) => boolean, targets: readonly string[] = [], claude: readonly string[] = []): { held: TestsStepHoldReason | undefined; head?: string; repo?: string } {
   let repo: string | undefined;
   let at: string | undefined;
   const ref = head ? head + '^{commit}' : ready.branch ? 'refs/heads/' + ready.branch : 'HEAD^{commit}';
@@ -28,7 +30,8 @@ export function judgeTestsStepHead(git: TestsStepGit, ready: { head?: string; br
   }
   if (!repo || !at) return { held: 'tip-unresolved' };
   const testsHead = ready.head && git(repo, ['rev-parse', '--verify', '-q', ready.head + '^{commit}']).status === 0 ? ready.head : undefined;
-  if (testsHead && at === testsHead) return { held: 'tests-head', head: at, repo };
+  const patched = !onlyTestFiles(claude);
+  if (testsHead && at === testsHead) return { held: patched ? undefined : 'tests-head', head: at, repo };
   // Other branches bound the card's own commits. A backup does not, nor a branch holding the head, nor a branch of this
   // card: a spare one at an older head, or a former assignee's, would hide the implement commits.
   const branches = (...filter: string[]): string[] => {
@@ -37,9 +40,10 @@ export function judgeTestsStepHead(git: TestsStepGit, ready: { head?: string; br
   };
   const recorded = [ready.branch, ready.formerBranch].filter((b): b is string => !!b);
   const others = branchesButBackups(new Set([...branches('--contains', at), ...recorded, ...branches().filter(own)]));
+  let unread = false;
   const commits = (tip: string, not: string[]): Array<{ files: string[]; patch: string }> => {
     const r = git(repo!, ['log', '--no-merges', '--format=%x00', '-p', '--no-color', '--no-ext-diff', tip, '--not', ...not, ...others]);
-    if (r.status !== 0) return [];
+    if (r.status !== 0) { unread = true; return []; }
     return r.stdout.split('\0').slice(1).map((chunk) => {
       const lines = chunk.split('\n');
       const files = lines.filter((l) => l.startsWith('diff --git ')).map((l) => l.replace(/^diff --git a\/(.*) b\/.*$/, '$1'));
@@ -57,7 +61,9 @@ export function judgeTestsStepHead(git: TestsStepGit, ready: { head?: string; br
     const bases = [...targets, checkedOut].filter((b): b is string => !!b && !recorded.includes(b) && !own(b));
     if (bases.some((b) => git(repo!, ['merge-base', '--is-ancestor', at!, 'refs/heads/' + b]).status === 0)) return { held: 'tests-only-past-head', head: at, repo };
   }
-  const nonTest = [...new Set(commits(at, testsHead ? [testsHead] : []).filter((c) => !testsPatches.has(c.patch)).flatMap((c) => c.files).filter((f) => !onlyTestFiles([f])))];
+  const fresh = commits(at, testsHead ? [testsHead] : []).filter((c) => !testsPatches.has(c.patch));
+  if (patched && !fresh.length && !unread) return { held: undefined, head: at, repo };
+  const nonTest = [...new Set(fresh.flatMap((c) => c.files).filter((f) => !onlyTestFiles([f])))];
   if (!nonTest.length) return { held: 'tests-only-past-head', head: at, repo };
   if (!testsHead) return { held: undefined, head: at, repo };
   const differ = git(repo, ['diff', '--name-only', testsHead, at, '--', ...nonTest]);

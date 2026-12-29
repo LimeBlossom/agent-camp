@@ -28,6 +28,59 @@ const normAnswer = (a: string): string =>
     .replace(/[\s`'"*_.!\p{Extended_Pictographic}\u200d\ufe0f]+$/u, '')
     .replace(/\s+/g, ' ');
 
+const COMPARATIVES = 'bigger|smaller|larger|darker|brighter|lighter|taller|shorter|longer|wider|narrower|louder|quieter|faster|slower|higher|lower|thicker|thinner|softer|sharper|warmer|cooler|closer|further|earlier';
+/** How a thing should look: "thinner", "a bit more translucent", "blue". Named words only: "could it be a bug" and "could it be user
+ *  error" ask what is true. */
+const QUALITY = String.raw`(?:(?:a (?:bit|little|touch|lot)|slightly|somewhat|much|even|way)\s+)*(?:(?:more|less)\s+(?!than\b|of\b|like\b)\p{L}+|(?:${COMPARATIVES}|dimmer|fainter|heavier|smoother|simpler|cleaner|calmer|stronger|weaker|flatter|clearer|deeper|denser|paler|bolder|translucent|transparent|see-through|red|blue|green|yellow|orange|purple|pink|white|black|gr[ae]y|brown|gold|teal)\b)`;
+const POLITE = String.raw`(?:(?:please|maybe|perhaps|possibly|also|just|instead|then)\s+)*`;
+/** Words after "make it" that say when, not how. */
+const SCHEDULE = String.raw`(?:by|before|until|till|for|to|on|at|in|today|tonight|tomorrow|next|(?:mon|tues|wednes|thurs|fri|satur|sun)day|this (?:week|weekend|month|morning|afternoon|evening|sprint|release))`;
+/** "can we make it X", "could you remove the glow", "could it be thinner", "can the smoke be made darker". */
+const CHANGE_ASK = new RegExp(String.raw`^(?:(?:so|and|but|also|maybe|actually|please|hey|hm+|then)[\s,]+)*(?:can(?:'t)?|could(?:n't)?)\s+(?:${[
+  String.raw`(?:we|you|i)\s+${POLITE}(?:${[
+    // Something must say what to make it: "make it?" and "make it by Friday?" ask about the schedule.
+    String.raw`make\s+(?:it|this|that|them|these|those|each|every|all|everything)\b(?!\s*(?:[?.!,;]|$)|\s+${SCHEDULE}\b)`,
+    // "make the glow thinner", not "make the deadline": a named thing needs how it should look.
+    String.raw`make\s+(?:the|its)(?:\s+[\p{L}-]+){1,3}?\s+${QUALITY}`,
+    String.raw`(?:have|get|try|keep)\s+(?:it|this|that|them)\s+${QUALITY}`,
+    String.raw`(?:change|add|remove|drop|delete|cut|replace|swap|rename|move(?!\s+(?:on|forward|ahead)\b)|adjust|tweak|redo|rework|revert|crop|trim|shorten|lengthen|reduce|increase|lower|raise|dim|brighten|darken|lighten|soften|sharpen|thicken|thin|widen|narrow|shrink|enlarge|fade|hide|center|align|rotate|flip|fix|tone down|get rid of)\b`
+  ].join('|')})`,
+  String.raw`(?:it|this|that|they|these|those|the(?:\s+[\p{L}-]+){1,3}?)\s+${POLITE}be\s+${POLITE}(?:(?:made\s+)?${QUALITY}|(?:removed|toned down|changed to|replaced (?:with|by)|swapped (?:with|for)|moved (?:to|up|down|left|right))\b)`
+].join('|')})`, 'u');
+/** Words that make the same opening a question about what is possible or why, not a request. */
+const NOT_A_REQUEST = /\b(?:why|how|because|later|still|ever|already|afterwards?|in (?:the )?future|make sure|or (?:is|are|does|do|did|was|will|would|should|shall))\b/;
+/** A real question opening a clause, however it is joined: "..., is it using the fluid sim". */
+const ASKS_WHETHER = /^(?:what|why|how|which|who|where|(?:is|are|am|was|were|does|did|has|have|had|will|would|can|could|should|shall|when (?:is|are|will|does|do|did))\s+(?:it|this|that|these|those|there|they|we|you|i|the)\b|do\s+(?:we|you|they|i)\b)/;
+const CLAUSE_JOIN = /[,:\u2013\u2014()]|\s-\s|\b(?:and|but|or)\b/;
+/** Where a statement can hand over to a request: CLAUSE_JOIN without "or", which offers a choice. */
+const STATEMENT_JOIN = /[,:\u2013\u2014()]|\s-\s|\b(?=(?:and|but)\b)/g;
+/** A lead that asks or doubts something is not a statement ("isn't it too bright", "not sure if it's the sim"). */
+const NOT_A_STATEMENT = /^(?:(?:so|and|but|also|hey|hm+|then)[\s,]+)*(?:what|why|how|which|who|where|when|is|are|am|was|were|do|does|did|has|have|had|will|would|can|could|should|shall)(?:n't)?\b|\b(?:if|whether|wonder(?:ing)?|not sure|any idea|know|tell me)\b/;
+
+/** The change request a sentence makes, from its start or after a statement ("it's too bright, can we ..."); else undefined. */
+function requestIn(words: string): string | undefined {
+  if (CHANGE_ASK.test(words)) return words;
+  for (const join of words.matchAll(STATEMENT_JOIN)) {
+    const rest = words.slice(join.index + join[0].length).trim();
+    if (CHANGE_ASK.test(rest)) return NOT_A_STATEMENT.test(words.slice(0, join.index)) ? undefined : rest;
+  }
+  return undefined;
+}
+
+/** True when the text asks for a change, phrased as a question ("can we make it thinner?"). Every question in it must be such a
+ *  request: one real question keeps the ask open. A shape not listed reads as a question, which the Boss answers on the open ask. */
+function asksForChange(text: string): boolean {
+  let asked = false;
+  for (const sentence of cleanAnswer(text).toLowerCase().split(/(?<=[.!?;])\s+|\n+/)) {
+    const words = sentence.replace(/^[^\p{L}\p{N}]+/u, '');
+    if (sentence.split(CLAUSE_JOIN).map((c) => c.trim()).some((c) => ASKS_WHETHER.test(c) && !CHANGE_ASK.test(c))) return false;
+    const request = requestIn(words);
+    if (request && !NOT_A_REQUEST.test(request)) asked = true;
+    else if (words.includes('?') || QUESTION_LEAD.test(words)) return false;
+  }
+  return asked;
+}
+
 /** approve: the whole answer is one APPROVE_ALLOWLIST entry. ambiguous: a hedged approve ("good but ..."), a negative or a
  *  question with more said after it, for the Boss. question: ends in '?' or opens with a QUESTION_LEAD word, never recorded
  *  as the ask's answer. change: anything else, for the worker. A conditional note ("merge, after CI passes", "lgtm (once
@@ -42,6 +95,7 @@ export function classifyApproveAnswer(a: string): ApproveClass {
   const raw = a.trim().replace(/["')\]]+$/, '');
   if (raw.includes('?') && !raw.endsWith('?')) return 'ambiguous'; // a question with more said after it is mixed
   if (!raw.endsWith('?') && NEGATED_MODAL_LEAD.test(n)) return 'change';
+  if (asksForChange(raw)) return 'change';
   if (raw.endsWith('?') || QUESTION_LEAD.test(n)) return 'question';
   return 'change';
 }
@@ -74,6 +128,29 @@ function pickedOption(labels: string[], a: string): { label: string; rest: strin
     const rest = text.slice(key.length);
     if (!LABEL_END.test(rest) || (key.toLowerCase() === 'a' && ARTICLE.test(rest))) continue;
     return { label, rest };
+  }
+  return undefined;
+}
+
+/** What may follow a label that opens a reply ending in a question: anything but more of the same word or number ("B-roll", "B's", "1.5"). */
+const AFTER_LABEL = /^(?:$|\s|[.,](?!\d)|'(?!\p{L})|-(?![\p{L}\p{N}])|[^\p{L}\p{N}\s.,'-])/u;
+/** With no punctuation after the label, these words ask about the option: "B is the smoke one?", "B or C?". */
+const ABOUT_LABEL = /^\s+(?:is|isn't|are|was|were|does|doesn't|did|has|will|would|can|could|or|vs|why|how|what|when|where|which|who)\b/i;
+
+/** The words after the option label a reply opens with, or undefined when it opens with none and so may be a question back.
+ *  Only for the question check: whether a pick approves is pickedOption's to read. */
+function wordsAfterLabel(labels: string[], a: string): string | undefined {
+  const text = cleanAnswer(a);
+  for (const label of [...labels].sort((x, y) => y.length - x.length)) {
+    const key = cleanAnswer(label);
+    if (text.slice(0, key.length).toLowerCase() !== key.toLowerCase()) continue;
+    const rest = text.slice(key.length);
+    if (!AFTER_LABEL.test(rest)) continue;
+    // A label on its own line is a pick; only words on the same line can be about the label.
+    const ownLine = /^[^\S\n]*\n/.test(rest);
+    const aboutLabel = !ownLine && (ABOUT_LABEL.test(rest) || (key.toLowerCase() === 'a' && ARTICLE.test(rest)));
+    if (aboutLabel && !asksForChange(rest)) continue;
+    return rest;
   }
   return undefined;
 }
@@ -124,18 +201,22 @@ export function hedgesApprovingPick(entry: AskOptions | undefined, a: string): b
 
 /** classifyApproveAnswer for an answer to the ask `entry`. An ask that states which of its option labels approve (ask_lime
  *  approve_answers) gives a picked label its meaning: an approving one approves, alone or with words known to leave it as it is, and
- *  with any other words is ambiguous, for the Boss; any other label never approves. An ask without `approves` reads the answer alone. */
+ *  with any other words is ambiguous, for the Boss; any other label never approves. An ask without `approves` reads the answer alone,
+ *  except that a reply opening with an option label is never a question. */
 export function classifyAskAnswer(entry: AskOptions | undefined, a: string): ApproveClass {
-  const read = classifyApproveAnswer(a);
+  const labels = [...new Set([...labelsOf(entry?.answers), ...labelsOf(entry?.approves)])];
+  const alone = classifyApproveAnswer(a);
+  const afterLabel = alone === 'question' ? wordsAfterLabel(labels, a) : undefined;
+  const read = afterLabel === undefined ? alone : asksForChange(afterLabel) ? 'change' : 'ambiguous';
   if (!Array.isArray(entry?.approves)) return read;
   const approving = new Set(labelsOf(entry.approves).map(normAnswer));
   if (approving.has(normAnswer(a))) return 'approve';
-  const labels = [...new Set([...labelsOf(entry.answers), ...labelsOf(entry.approves)])];
   const pick = pickedOption(labels, a);
   if (pick && approving.has(normAnswer(pick.label))) {
     if (pick.rest.includes('?')) return read === 'question' ? 'question' : 'ambiguous';
     return limitsPick(pick.rest, labels.filter((l) => l !== pick.label)) ? 'ambiguous' : 'approve';
   }
+  if (pick && afterLabel !== undefined) return 'change';
   if (read !== 'approve') return read;
   if (pick) return 'change';
   return approving.size ? 'approve' : 'ambiguous';

@@ -16,10 +16,11 @@ export const DATE_SORTS: readonly DateSort[] = ['newest', 'oldest'];
 export type AskSort = DateSort | 'priority';
 export const ASK_SORTS: readonly AskSort[] = ['newest', 'oldest', 'priority'];
 
-export const SORT_LABELS: Record<TasksSort, string> = {
+export const SORT_LABELS: Record<TasksSort | AskSort, string> = {
   default: 'Default',
   newest: 'Newest first',
-  oldest: 'Oldest first'
+  oldest: 'Oldest first',
+  priority: 'Priority'
 };
 
 /** The three filter groups the bar collapses. Each one is a header row until opened. */
@@ -162,12 +163,6 @@ export function compareByDate(aIso: string | undefined, bIso: string | undefined
  *  phonePage.ts embeds this function's source in the page, so its body must stay self-contained. */
 export function askSortOrDefault(stored: unknown): AskSort {
   return stored === 'oldest' || stored === 'priority' ? stored : 'newest';
-}
-
-/** The date-only ASK ME sort the phone keeps: 'priority' is desktop-only, so it falls back to newest.
- *  phonePage.ts embeds this function's source in the page, so its body must stay self-contained. */
-export function dateSortOrDefault(stored: unknown): DateSort {
-  return stored === 'oldest' ? 'oldest' : 'newest';
 }
 
 /** A copy ordered by an ISO timestamp field for newest or oldest; 'default' keeps the input order. */

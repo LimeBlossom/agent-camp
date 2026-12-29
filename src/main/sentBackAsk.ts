@@ -27,7 +27,7 @@ export function withdrawSentBackImageAsks(this: HiveManager, reviewedId: string,
       if (!closed.length) continue;
       // The sent-back card goes on through its own rework; another card waits for the Boss, so its worker does not start without the answer.
       const waits = card.id !== reviewedId && (card.status === 'todo' || card.status === 'blocked');
-      if (waits) patch.bossTriage = { at: now, reason: 'its ask was withdrawn: the image it showed was sent back' };
+      if (waits) patch.bossTriage = { at: now, reason: 'its ask was withdrawn: the image it showed was sent back', waitingOn: 'boss' };
       if (!this.patchTask(card.id, patch as Partial<Omit<HiveTask, 'id'>>)) {
         this.appendLog({ kind: 'ask-withdraw-failed', id: card.id, reviewed: reviewedId });
         continue;

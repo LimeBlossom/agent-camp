@@ -1,6 +1,8 @@
 // Card 930: a card that claims to fix a reported defect cannot close without a symptom check that shows the symptom on
 // the parent commit and not on the branch. Equivalence tests, "replay passed" and "no profile taken" are not proof.
 
+import { campToolCall, campToolEngine, type CampToolEngine } from '../shared/campToolCall';
+
 type Raw = Record<string, unknown>;
 const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -15,10 +17,10 @@ const SHA = /^[0-9a-f]{7,40}$/i;
 const SNIP_ID = /^snip-/;
 
 /** What a worker sends: one line the refusals and the worker mail share. */
-export const SYMPTOM_CHECK_HOW = 'Run the command that shows the reported symptom on the parent commit and again on your branch head, then send '
+export const symptomCheckHow = (engine: CampToolEngine): string => 'Run the command that shows the reported symptom on the parent commit and again on your branch head, then send '
   + 'symptomCheck {command, parentSha, branchSha, parentOutput, branchOutput (verbatim), branchExit, and either symptom + fixed '
   + '(words the parent and branch outputs show) or metric {name, parent, branch, better: "lower"|"higher"} for a perf symptom} '
-  + 'with patch_my_card; send no finish_card again, the held done replays itself. Equivalence tests, "replay passed" and "no profile taken" are not proof. '
+  + `with ${campToolCall('patch_my_card', engine)}; do not call ${campToolCall('finish_card', engine)} again, the held done replays itself. Equivalence tests, "replay passed" and "no profile taken" are not proof. `
   + 'If you cannot reproduce the symptom on the parent, send cannotReproduce {reason} instead.';
 
 /** A fix card: kind code, flagged bugFix, or from a snip unless the Boss typed bugFix false. Typed data only, never title words. */
@@ -62,8 +64,8 @@ const showsWord = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za
 const showsNumber = (text: string, n: number): boolean => new RegExp(`(^|[^0-9.])${escape(String(n))}([^0-9.]|\\.(?![0-9])|$)`).test(text);
 
 /** Why a symptom check does not prove the fix, or undefined when it does (parent shows the symptom, the branch does not). */
-export function symptomCheckError(check: unknown): string | undefined {
-  if (check === undefined || check === null) return `symptomCheck is missing. ${SYMPTOM_CHECK_HOW}`;
+export function symptomCheckError(check: unknown, engine: CampToolEngine): string | undefined {
+  if (check === undefined || check === null) return `symptomCheck is missing. ${symptomCheckHow(engine)}`;
   const shape = symptomCheckShapeError(check);
   if (shape) return shape;
   const c = check as SymptomCheck;
@@ -110,7 +112,8 @@ export type FixCloseError = { kind: 'symptom' | 'unverified' | 'video'; reason: 
 export function symptomCloseError(id: string, card: Raw, b: Raw): FixCloseError | undefined {
   if (!isFixCard(card, b)) return undefined;
   const check = b.symptomCheck ?? card.symptomCheck;
-  const bad = symptomCheckError(check);
+  // The closer reads this, not the worker whose engine it would be spelled for.
+  const bad = symptomCheckError(check, campToolEngine(undefined));
   if (bad) return { kind: 'symptom', reason: `card ${id} cannot be closed: it fixes a reported defect. ${bad}` };
   const head = reviewedHead(card);
   if (!head) return { kind: 'unverified', reason: `card ${id} cannot be closed: its symptomCheck is unverified, no reviewed head is recorded (infra-unknown)` };

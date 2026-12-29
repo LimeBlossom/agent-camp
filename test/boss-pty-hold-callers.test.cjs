@@ -585,6 +585,27 @@ test('a Boss start rejected by a dying host is failed, then retried on the next 
   assert.equal(ctx.useStore.getState().godStatus, 'ready');
 });
 
+test('a fresh Boss boot types no /remote-control and still types its orientation prompt', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  let spawned = false;
+  const ctx = loadUseHive(async () => { spawned = true; return { ok: true, id: 'pty-god' }; });
+  const { installSettled, submitPty, listPtys } = window.cth;
+  let unmount;
+  t.after(() => { unmount?.(); ctx.cleanup(); Object.assign(window.cth, { installSettled, submitPty, listPtys }); t.mock.timers.reset(); });
+  const typed = [];
+  Object.assign(window.cth, {
+    installSettled: async () => ({ ok: true, resumed: false }),
+    listPtys: async () => (spawned ? [{ id: 'pty-god', pid: 7, hasOutput: true }] : []),
+    submitPty: async (...args) => { typed.push(args); return { ok: true }; }
+  });
+  ctx.useStore.setState({ agents: [], godStatus: 'booting' });
+  unmount = ctx.runHook();
+  for (let i = 0; i < 60; i++) { t.mock.timers.tick(500); for (let j = 0; j < 20; j++) await flushMicrotasks(); }
+  const texts = typed.map((args) => String(args[1]));
+  assert.equal(texts.some((text) => text.startsWith('/remote-control')), false, 'the Boss gets Remote Control from its launch flag, not a typed command');
+  assert.ok(texts.length >= 1, 'the fresh Boss still gets its orientation prompt');
+});
+
 test('a Boss whose spawn was its installer is failed when the install ends without an agent', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const ctx = loadUseHive(async () => ({ ok: true, id: 'pty-god' }));

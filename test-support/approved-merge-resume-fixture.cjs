@@ -5,6 +5,8 @@
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const { BRANCH, HiveManager, TARGET, TOKENS_FIELD, floor, git } = require('./approved-merge-fixture.cjs');
+const loadTs = require('./load-ts.cjs');
+const { costMarker } = loadTs('src/main/askCost.ts');
 
 const LOG_ROWS = 500;
 const tipOf = (repos) => git('-C', repos.wt, 'rev-parse', 'HEAD');
@@ -80,13 +82,12 @@ async function acceptTip(g, repos, tokens = TOKENS_FIELD, { queued = false } = {
 }
 
 /** Lime answered the router's own "send it to a reviewer?" ask, then Camp restarted before the reviewer finished. */
-async function answeredReviewAsk(t, repos, a) {
-  const f = await floor(t, repos, { action: null, card: { humanQA: [] } });
-  // Card 596: an approvalRequired card gets the merge ask instead, so this ask reaches a net-higher card held by its cost alone.
-  f.hive.patchTask('c', { tokens: HIGHER });
-  f.hive.routeReviewWait('c', { cause: 'net-higher-hold', reason: 'the done needs your approval before merge' });
-  const ask = f.get().humanQA.at(-1);
-  assert.match(ask.q, /an accept merges through the gate/);
+async function answeredReviewAsk(t, repos, a, card = {}) {
+  const f = await floor(t, repos, { action: null, card: { humanQA: [], ...card } });
+  // Camp no longer writes this ask (card camp-merge-approvals-through-boss). One an older build wrote and Lime answered
+  // still stands, so it is seeded as that build stored it.
+  const q = `**Card: send it to a reviewer?**\n\nWhy it needs you: the done needs your approval before merge.\n\nYes sends it to a reviewer (an accept merges through the gate). No: send it back to the worker.\n\n${costMarker(HIGHER)}`;
+  f.hive.patchTask('c', { tokens: HIGHER, humanQA: [{ q, answers: ['Yes', 'No'], askedBy: 'harness', askedAt: new Date().toISOString() }] });
   // His yes opened the review, and its stamp is what tells the pool edit check that this released card is with the reviewer.
   const review = { by: 'sprig', requestedAt: new Date().toISOString(), stage: 'reviewer', round: 1, reviewCard: 'rv1', head: tipOf(repos) };
   f.hive.patchTask('c', { review, humanQA: f.get().humanQA.map((e) => ({ ...e, a, answeredAt: new Date().toISOString() })) });

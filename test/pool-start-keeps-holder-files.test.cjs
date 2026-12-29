@@ -344,8 +344,8 @@ test('a discard that fails asks again instead of looping', async (t) => {
     }
     const mails = f.bossMail();
     f.record('discard');
-    // A held index lock: no copy can be staged, so nothing may be cleared.
-    fs.writeFileSync(path.join(git(wt, 'rev-parse', '--absolute-git-dir'), 'index.lock'), '');
+    // A blocked index lock: no copy can be staged, so nothing may be cleared. A folder, since a dead git's lock file is.
+    fs.mkdirSync(path.join(git(wt, 'rev-parse', '--absolute-git-dir'), 'index.lock'));
     await assert.rejects(f.start());
     assert.ok(fs.existsSync(wt));
     assert.equal(f.card().dirtyWorktreeResolution, undefined);

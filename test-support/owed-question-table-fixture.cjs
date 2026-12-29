@@ -142,8 +142,15 @@ function existingAskCases(wanted, wantedRow = () => true) {
         // An open ask on the card holds a merge as any ask does (one notice). After needs_boss the Boss hears the
         // decision, and closing a card with no branch adds the merge path's notice, with or without a question.
         const mergeHeld = closer === 'harness merge' && where === 'held' && state === 'open';
-        const others = closer.startsWith('needs_boss') ? (closed ? 2 : 1) : mergeHeld ? 1 : 0;
+        const others = closer.startsWith('needs_boss') ? (closed ? 2 : 1) : 0;
         assert.equal(mails(f).length, (bossCloses ? 0 : owed) + others, 'no other Boss mail: ' + mails(f).map((m) => m.subject).join(' / '));
+        if (mergeHeld) {
+          // The approval hold waits behind the question (card camp-merge-approvals-through-boss) and is mailed once it is answered.
+          f.hive.patchTask(ID, { humanQA: f.card().humanQA.map((e) => ({ ...e, a: 'red', answeredAt: new Date().toISOString() })) });
+          f.hive.revalidateReviewWait(ID, 'lime-answered');
+          await quiet(f);
+          assert.deepEqual(mails(f).map((m) => m.bossKind), ['approval-hold'], 'one approval mail after the answer');
+        }
         if (closer === 'harness merge') assert.equal(f.tip() === f.base, mergeHeld, 'the branch merges');
       });
     }

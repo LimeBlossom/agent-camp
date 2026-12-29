@@ -26,6 +26,9 @@ export function classifyBossHold(card: HeldCard, cause?: BossHoldCause): BossHol
   return 'boss';
 }
 
+/** The harness's own "send it to a reviewer?" ask, by the two shapes it was written in. */
+export const isReviewerAskText = (cardId: string, q: string): boolean => /send it to a reviewer\?\*\*/.test(q) || q.startsWith(`${cardId} review wait:`);
+
 /** Who must act on a hold. 'lime' = the card waits on Lime's approval; the writer sets it on bossTriage. */
 export type BossHoldWaiter = 'lime' | 'boss';
 

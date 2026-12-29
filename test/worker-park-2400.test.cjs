@@ -17,7 +17,8 @@ const { openCards } = loadTs('src/shared/openCards.ts');
 const { dormantWakeReason } = loadTs('src/shared/dormantWake.ts');
 const { planPoolClaim, diagnosePoolNoProposal } = loadTs('src/main/poolAssignment.ts');
 const { noProgressPendingWork } = loadTs('src/main/quotaWatch.ts');
-const { TodoNudger, WAITING_CARD_LINE, cardStartRefusal, todoNudgeText } = loadTs('src/main/todoNudge.ts');
+const { TodoNudger, waitingCardLine, cardStartRefusal, todoNudgeText } = loadTs('src/main/todoNudge.ts');
+const WAITING_CARD_LINE = waitingCardLine('claude-repl');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
 const NOW = '2026-12-08T08:00:00.000Z';
@@ -261,7 +262,8 @@ const stringsIn = (v) => typeof v === 'string' ? [v] : v && typeof v === 'object
 
 // Card 2400 rework (Lime 12-08): park instructions travel only in the nudge; always-loaded text gains none.
 test('the park form rides in the nudge, not in the standing prompt or the tool schema', () => {
-  const { CORE_PROTOCOL_ESSENTIALS } = loadTs('src/main/contextPack.ts');
+  const { coreProtocolEssentials } = loadTs('src/main/contextPack.ts');
+  const CORE_PROTOCOL_ESSENTIALS = coreProtocolEssentials('claude-repl');
   const { CAMP_MCP_TOOLS } = loadTs('src/main/campTools.ts');
   const { startPromptText } = loadTs('src/shared/dormantWake.ts');
   const PARK_FORM = /"kind"\s*:\s*"(?:restart|card|date)"|waitingOn[^.]*\b(?:restart|date)\b/;

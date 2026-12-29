@@ -44,13 +44,20 @@ export function sessionAt(models: readonly ModelRun[] | undefined, commitMs: num
   });
 }
 
-/** The commit's load state and its hold key (`<session>:<sha7>`). An accepted key counts as loaded. */
-export function commitLoad(opts: { models?: readonly ModelRun[]; sha: string; commitMs: number; accepted?: readonly string[]; read?: (sid: string) => string | undefined }): { state: LoadState; key: string } {
+/** The accept key that follows a commit through a rebase. */
+export const patchKey = (id: string): string => `patch:${id}`;
+export const isPatchKey = (key: string): boolean => key.startsWith('patch:');
+
+/** The commit's load state and its hold key (`<session>:<sha7>`). An accepted key counts as loaded; an accepted patch
+ *  only stands in for a transcript that cannot be read, never for one that shows no load. */
+export function commitLoad(opts: { models?: readonly ModelRun[]; sha: string; commitMs: number; accepted?: readonly string[]; read?: (sid: string) => string | undefined; patchId?: () => string | undefined }): { state: LoadState; key: string } {
   const run = sessionAt(opts.models, opts.commitMs);
   const key = `${run?.session ?? 'none'}:${opts.sha.slice(0, 7)}`;
   if (opts.accepted?.includes(key)) return { state: true, key };
   const text = run?.session ? (opts.read ?? readClaudeTranscript)(run.session) : undefined;
-  return { state: loadState(opts.commitMs, text === undefined ? undefined : skillLoadTimes(text)), key };
+  const state = loadState(opts.commitMs, text === undefined ? undefined : skillLoadTimes(text));
+  const patch = state === 'unknown' ? opts.patchId?.() : undefined;
+  return { state: patch && opts.accepted?.includes(patchKey(patch)) ? true : state, key };
 }
 
 /** ~/.claude/projects/<dir>/<sid>.jsonl, or undefined (an Antigravity or Codex session, a missing file). */

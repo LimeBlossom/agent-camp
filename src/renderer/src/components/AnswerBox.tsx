@@ -15,7 +15,7 @@ export function AnswerBox({ value, onChange, onSend, onCancel, busy, placeholder
   sendLabel: string;
   busyLabel: string;
   autoFocus?: boolean;
-  /** Send with an empty box (Reopen's reason is optional). */
+  /** Send with an empty box, for a reason or note that is optional. */
   allowEmpty?: boolean;
   children?: ReactNode;
 }) {

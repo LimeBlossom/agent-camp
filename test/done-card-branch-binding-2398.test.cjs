@@ -217,9 +217,10 @@ test('through the outbox: the live done is held on card A, names the binding, an
   assert.equal(b.status, 'todo', 'card B is not auto-blocked');
   assert.equal(b.review, undefined, 'card B gets no review request');
   assert.equal(b.notes, 'backlog');
-  const done = hive.inbox('god-1').find((m) => m.act === 'done');
-  assert.ok(done, 'the Boss gets the done');
-  assert.equal(done.cardId, A, 'the harness stamps card A on the done');
+  const mine = hive.inbox('god-1').filter((m) => m.cardId === A);
+  assert.equal(mine.length, 1, 'one mail holds the done and the reason it is held');
+  const done = mine[0];
+  assert.match(done.body, /Done from /, 'the done rides in it');
   assert.match(done.body, new RegExp(`Auto-merge held for ${A_BRANCH} on card ${A} \\(bound by the card the done names\\): approval pending`));
   assert.ok(!done.body.includes(B_BRANCH), 'card B\'s branch is nowhere in the held text');
   assert.equal(git('-C', repo, 'rev-parse', 'master'), before, 'nothing merged');

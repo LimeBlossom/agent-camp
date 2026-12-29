@@ -47,7 +47,7 @@ function page(states, { storage, answer } = {}) {
     createElement: (tag) => new Node(tag.toUpperCase()),
     createTextNode: text,
     getElementById: (id) => byId[id],
-    querySelectorAll: (sel) => body.all((n) => sel[0] === '.' ? n.className.split(' ')[0] === sel.slice(1) : n.tagName === (sel === 'nav button' ? 'BUTTON' : sel.toUpperCase())),
+    querySelectorAll: (sel) => sel === 'nav button' ? nav.children : body.all((n) => sel[0] === '.' ? n.className.split(' ')[0] === sel.slice(1) : n.tagName === sel.toUpperCase()),
     addEventListener() {},
   };
   const ctx = {

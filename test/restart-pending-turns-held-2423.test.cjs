@@ -26,6 +26,7 @@ const { TodoNudger, openCards, todoNudgeText } = loadTs('src/main/todoNudge.ts')
 const { planPoolClaim, settlePoolPass, PoolStallMail, PoolStallWatch, StartInFlightWatch, workerOnlyWaitsOnLime } = loadTs('src/main/poolAssignment.ts');
 const { poolWakeRefusal, poolWorkerOnHold, poolWorkerHoldWhy } = loadTs('src/main/poolWakeRetry.ts');
 const { rosterIdsOf, mailWakesAgent } = loadTs('src/shared/dormantWake.ts');
+const { campToolEngine } = loadTs('src/shared/campToolCall.ts');
 const { queuedPoolCard } = loadTs('src/shared/poolCard.ts');
 const { batchConfig } = loadTs('src/shared/smallLane.ts');
 const { workerNeeds } = loadTs('src/shared/cardNeeds.ts');
@@ -222,7 +223,8 @@ function nudgeRig(t) {
     ...h.scope,
     logStallRung: (id, rung) => s.rungs.push(`${id}:${rung}`),
     tasksOf: (all) => all,
-    hive: { tasks: () => cards, root: () => '/hive', appendLog: (r) => s.logs.push(r.kind), registry: () => ({ agents: { grookey: { provider: 'claude' } } }) },
+    hive: { tasks: () => cards, root: () => '/hive', appendLog: (r) => s.logs.push(r.kind), registry: () => ({ agents: { grookey: { provider: 'claude' } } }), agentProvider: () => 'claude', heldOff: () => false, wakingInbox: () => s.inboxMail ?? [] },
+    campToolEngine,
     ptyForAgent: () => 'pty-1',
     nudgeWorker: async (pty, id, ids) => { s.inbox.push(...ids); return true; },
     deliverStallNudge,
@@ -351,7 +353,7 @@ function poolRig(t) {
   const scope = {
     ...h.scope, turnsHeld,
     hive: {
-      root: () => '/hive', reclaimUnavailablePoolCards: () => {}, liftDirtyWaits: async () => {}, liftBranchHeldWaits: async () => {}, settleStalePassedReviews: async () => {}, tasks: () => [card], inbox: () => [],
+      root: () => '/hive', reclaimUnavailablePoolCards: () => {}, liftDirtyWaits: async () => {}, liftBranchHeldWaits: async () => {}, liftLowDiskWaits: async () => {}, settleStalePassedReviews: async () => {}, tasks: () => [card], inbox: () => [], wakingInbox: () => [], heldOff: () => false,
       registry: () => ({ godId: 'boss', agents: { grookey: { id: 'grookey', role: 'Senior Software Developer', dormant: true } } }),
       claimPoolTask: (c, assignee) => { s.claims.push(`${c.id}->${assignee}`); return true; },
       cloneRefusalHeld: off, appendLog: (r) => s.logs.push(r.kind)
@@ -359,7 +361,7 @@ function poolRig(t) {
     readConfig: () => ({ poolAssignment: { workers: { grookey: { kinds: ['code'], projects: ['PokeCamp'] } } } }),
     poolStallWatch: new PoolStallWatch(), poolStallMail: new PoolStallMail(), poolStartWatch: new StartInFlightWatch(() => {}),
     tasksOf: (all) => all, queuedPoolCard, workerNeeds, batchConfig, workerOnlyWaitsOnLime, mailWakesAgent, poolWorkerOnHold, poolWorkerHoldWhy, publishPoolIdle: () => {}, poolQuotaReason: () => undefined, agySignedOut: () => false, spentReason: () => ({ code: 'quota' }),
-    planPoolClaim, settlePoolPass,
+    planPoolClaim, settlePoolPass, ...loadTs('src/main/poolAssignment.ts'), ...loadTs('src/shared/poolProjects.ts'), projectNames: () => undefined,
     poolWakeRetry: { prune: () => {}, isHeld: off },
     roster: { read: () => ({ agents: [], restorable: [{ id: 'grookey' }] }) },
     limitRosterAgents: () => ({ dormant: [{ id: 'grookey' }], live: [] }),
@@ -378,7 +380,7 @@ function poolRig(t) {
     candidateFor: () => ({ blocked: false, engine: 'claude' }), isExhausted: off, exclusionFor: () => off, engineFor: () => 'claude',
     noteTasksChanged: () => {}, engineWindows: () => ({ claude: [] }), claudePacerVerdict: () => ({ hold: false }), claudePacerHeld: false,
     nextOpenCard: () => ({ ...card, assignee: 'grookey', claimId: 'claim-1' }), rosterIdsOf, isOpenAsk, poolWakeRefusal,
-    notInPool: () => [], warnedNotInPool: new Set(), mergeOnlyOn: () => false
+    notInPool: () => [], warnedNotInPool: new Set(), mergeOnlyOn: () => false, mailCampBoss: () => {}
   };
   const fns = liftMain(['function runPoolPass(', 'function poolWakeError('], ['runPoolPass', 'poolWakeError'], scope);
   return { ...h, s, scope, ...fns };
@@ -631,4 +633,38 @@ test('3: a worker that goes idle under the hold is drained, and the shutdown fir
   assert.deepEqual(fired, []);
   assert.equal(sw.check(work(['grookey', 'bulbasaur', 'charmander'])), true);
   assert.deepEqual(fired, ['shutdown']);
+});
+
+/** The pool pass with its Boss mail collected. */
+function mailedRig(t, engine) {
+  const r = setEngineRig(t, engine);
+  const mails = [];
+  r.scope.mailCampBoss = (_subject, body) => mails.push(body);
+  return { ...r, mails };
+}
+
+test('a set engine every fitting worker is refused reaches the Boss; one that is only out does not', (t) => {
+  const r = mailedRig(t);
+  r.state.down = true;
+  r.runPoolPass();
+  assert.deepEqual(r.mails, []);
+  Object.assign(r.state, { down: false, refusal: 'agy is not installed' });
+  r.runPoolPass();
+  assert.match(r.mails[0], /set to engine antigravity\/gemini-4-neon-medium, which no worker that fits them may run/);
+});
+
+test('a card only a keep-running or rosterless worker fits reaches the Boss', (t) => {
+  for (const rows of [[{ id: 'grookey', keepRunning: true }], [{ id: 'someone-else' }]]) {
+    const r = mailedRig(t);
+    Object.assign(r.scope, { roster: { read: () => ({ agents: [], restorable: rows }) }, limitRosterAgents: () => ({ dormant: rows, live: [] }) });
+    r.runPoolPass();
+    assert.match(r.mails[0], /only pinned, keep-running or rosterless workers can take/);
+  }
+});
+
+test('a card every fitting worker refused to start reaches the Boss', (t) => {
+  const r = mailedRig(t);
+  r.scope.jailRefusals = { held: () => true };
+  r.runPoolPass();
+  assert.match(r.mails[0], /every worker that fits them has refused to start/);
 });

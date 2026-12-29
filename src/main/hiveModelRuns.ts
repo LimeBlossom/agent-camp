@@ -11,6 +11,7 @@ import { FOCUS_BACKFILL_TAIL_BYTES, type HiveMessage, type HiveTask } from './hi
 import type { HiveManager } from './hive';
 import type { MergeNotice } from './hiveTypes';
 import { dropSentBackWork } from './sentBackWork';
+import { needsNoCommit } from './mergeReview';
 import { cardOwner, handedOffInRun } from '../shared/settleHandoff';
 
 
@@ -234,7 +235,7 @@ export function recordLandedFindings(this: HiveManager, fresh: ReadonlyArray<{ i
 
 /** Blocking findings on a merged card still in review go back to its worker on the same card, with the findings in
  *  its brief, through the same rework path as a pre-merge review; the Boss judges them "fixed" at close. */
-export function sendBackForLandedFindings(this: HiveManager, card: HiveTask, blocking: ReadonlyArray<{ id: string; text: string }>): boolean {
+export function sendBackForLandedFindings(this: HiveManager, card: HiveTask, blocking: ReadonlyArray<{ id: string; text: string; noCodeChange?: true }>): boolean {
   const worker = cardOwner(card);
   if (!worker && card.assignment !== 'pool') return false;
   const merges = mergesOf(card as unknown as Record<string, unknown>);
@@ -245,7 +246,7 @@ export function sendBackForLandedFindings(this: HiveManager, card: HiveTask, blo
   const subject = `Rework ${card.id}: blocking merge review findings`;
   const body = `The merge review of this card's merged commit found blocking issue(s). Fix them on this card's branch and hand it back; the Boss judges each "fixed" at close:\n${blocking.map((f) => `${f.id}: ${f.text}`).join('\n')}`;
   const mailed = card.bossExceptions?.length ?? 0;
-  const out = this.applyRework('harness', { id: 'merge-review', from: 'harness', to: worker, act: 'request', subject, body, rework: card.id, escalate: false, timestamp: new Date().toISOString() } as unknown as HiveMessage);
+  const out = this.applyRework('harness', { id: 'merge-review', from: 'harness', to: worker, act: 'request', subject, body, rework: card.id, escalate: false, ...(needsNoCommit(blocking) ? { noCodeChange: true } : {}), timestamp: new Date().toISOString() } as unknown as HiveMessage);
   if (!out.ok) {
     // The merge the findings are on stands for the head.
     this.mailRefusedSendBack(card.id, mailed, merges.at(-1)?.sha ?? '', blocking.map((f) => `${f.id}: ${f.text}`), out.reason);

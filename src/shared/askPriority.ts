@@ -1,8 +1,8 @@
 import { priorityLevel } from './taskPriority';
 
 /** Card 658: the computed priority of an open ASK ME entry. Derived at read time from card data, never stored,
- *  so it cannot go stale. Inputs: timing (how soon the answer is needed), importance (card priority, merge
- *  asks weigh more) and cards blocked. The age of the ask is NOT an input (Lime, 12-21). */
+ *  so it cannot go stale. Inputs: timing (how soon the answer is needed), importance (card priority)
+ *  and cards blocked. A merge ask only wins a tie inside its level. The age of the ask is NOT an input (Lime, 12-21). */
 
 export const ASK_TIMING_MAX = 40;
 /** Days out at or beyond which a date adds nothing. */
@@ -15,8 +15,6 @@ const TIMING_TIERS: readonly { days: number; points: number }[] = [
   { days: ASK_TIMING_HORIZON_DAYS, points: 6 },
 ];
 const IMPORTANCE: Record<string, number> = { next: 40, high: 30, medium: 20, low: 10 };
-/** A merge or approval ask holds finished work. */
-export const ASK_MERGE_BONUS = 15;
 export const ASK_BLOCKED_PER_CARD = 6;
 export const ASK_BLOCKED_MAX = 36;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -98,7 +96,7 @@ export function askPriority(card: AskCard, openAsk: AskEntry | undefined, tasks:
   const dueMs = dates.length ? Math.min(...dates) : null;
   const timing = timingFor(dueMs, nowMs);
   const level = priorityLevel(card.priority);
-  const importance = IMPORTANCE[level] + (merge ? ASK_MERGE_BONUS : 0);
+  const importance = IMPORTANCE[level];
   const blocked = Math.min(ASK_BLOCKED_MAX, ASK_BLOCKED_PER_CARD * (1 + deps.length));
   const parts: string[] = [];
   if (dueMs !== null) {
@@ -111,14 +109,18 @@ export function askPriority(card: AskCard, openAsk: AskEntry | undefined, tasks:
   return { score: timing + importance + blocked, timing, importance, blocked, dependents: deps.length, merge, dueMs, breakdown: parts.join(' · ') };
 }
 
-/** Highest score first; ties newest askedAt first, asks with no date last. A copy; the input is untouched. */
+/** Highest score first. Ties: higher priority level, then merge asks (they hold finished work), then newest askedAt, asks with
+ *  no date last. The level comes before the merge so a merge ask never passes a card of a higher level. A copy; the input is untouched. */
 export function sortAsksByPriority<T extends AskCard>(cards: readonly T[], tasks: readonly AskCard[], nowMs: number, getOpenAsk: (c: T) => AskEntry | undefined): T[] {
   const keyed = cards.map((c) => {
     const ask = getOpenAsk(c);
-    return { c, score: askPriority(c, ask, tasks, nowMs).score, at: ms(ask?.askedAt) };
+    const { score, importance, merge } = askPriority(c, ask, tasks, nowMs);
+    return { c, score, importance, merge, at: ms(ask?.askedAt) };
   });
   keyed.sort((x, y) => {
     if (y.score !== x.score) return y.score - x.score;
+    if (y.importance !== x.importance) return y.importance - x.importance;
+    if (y.merge !== x.merge) return y.merge ? 1 : -1;
     if (x.at === null && y.at === null) return 0;
     if (x.at === null) return 1;
     if (y.at === null) return -1;

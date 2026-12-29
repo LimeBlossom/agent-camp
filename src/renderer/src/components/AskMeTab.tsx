@@ -13,6 +13,7 @@ import { cardNickname } from '@shared/cardNickname';
 import { linkCardIds, siblingRoots } from '@/markdown/mdLinks';
 import { useRtl } from '@/i18n/useDirection';
 import { useCardFiles } from './cardFiles';
+import { AskCode } from './AskCode';
 import { OlderAskAnswer, OpenAskAnswer } from './OpenAskAnswer';
 import { UnsentReplies } from './UnsentReplies';
 import { CardRelations } from './CardRelations';
@@ -397,6 +398,7 @@ export function AskMeTab() {
                     <div style={{ fontSize: 11, color: 'var(--cth-ink-500)', marginBottom: 2 }}>{askedWhen(open.askedAt)}</div>
                   )}
                   <MarkdownPreview source={linkCardIds(open.q, tasks.map((x) => x.id))} variant="card" roots={[...rootsFor(t), ...siblingRoots(rootsFor(t), open.q)]} onOpenFile={openFile} onOpenCard={openTaskDetail} />
+                  <AskCode open={open} />
                   {open !== openQuestion(t) && <OlderAskAnswer task={t} open={open} onAnswered={answered} />}
                 </div>
               ))}

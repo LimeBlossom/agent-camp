@@ -14,7 +14,8 @@ import { inGateScope } from './agentScope';
 import { execGateJob, NO_BUILD_SERVERS } from './gateJob';
 import { campTempDirAsync } from './campTempDir';
 import { currentGateCpuWeight, RUN_FOLDER_KIND, sweepRunFolders, timedLane, type GateLaneRow } from './gtGateLane';
-import { errorText, judgeCore, laneResults, outputTail, voidedRunError } from './gtLaneOutput';
+import type { ExecInGroupError } from './jobDeadline';
+import { errorText, judgeCore, laneError, laneResults, outputTail, voidedRunError } from './gtLaneOutput';
 import { seedGateVendorFiles } from './gtGateSeed';
 import type { GitignoredAssets } from './unityAssetMounts';
 import type { HeldLibrary } from './sharedLibrary';
@@ -508,6 +509,31 @@ function defaultGtSnapshotRunner(onLane?: GtSuiteOptions['onLane']): NonNullable
   };
 }
 
+/** Builds the Core projects of one commit in the repo's gate worktree, with no tests and no Unity, and returns the compile
+ *  errors. Rejects when it left no verdict. */
+export async function runGtCoreCheck(repo: string, commit: string, signal?: AbortSignal): Promise<string[]> {
+  const noUnity = () => Promise.reject(new Error('the Core build needs no Unity'));
+  return (await runGtSnapshot(repo, commit, { runEditMode: noUnity, scratchRoot: snapshotScratchRoot }, signal, 'core-build')).compileErrors;
+}
+
+/** The compile errors of a `dotnet build`. A build that was stopped, or that failed with no compile error, rejects. A
+ *  build that reached its own exit leaves output later builds can trust, so it clears the unfinished mark. */
+async function buildCore(tree: string, unfinished: string, timeoutMs: number, signal: AbortSignal | undefined): Promise<string[]> {
+  const dotnet = inGateScope('dotnet', ['build', join(tree, GT_CORE_PROJECT), '-nologo', '-v', 'q'], currentGateCpuWeight());
+  try {
+    await execGateJob(dotnet, { cwd: tree, env: { ...process.env, ...NO_BUILD_SERVERS }, signal, timeoutMs, maxBuffer: OUTPUT_MAX_BUFFER });
+  } catch (error) {
+    const failed = error as ExecInGroupError;
+    if (failed.aborted || typeof failed.code !== 'number') throw error;
+    await rm(unfinished, { force: true });
+    const errors = unityCompileErrors(`${failed.stdout}\n${failed.stderr}`);
+    if (errors.length) return errors;
+    throw laneError('the Core build failed with no compile error', failed.message, [['dotnet stdout', failed.stdout ?? ''], ['dotnet stderr', failed.stderr ?? '']]);
+  }
+  await rm(unfinished, { force: true });
+  return [];
+}
+
 const gateTreeQueues = new Map<string, Promise<unknown>>();
 
 /** Present in a gate root while a Core build there has no verdict yet; a run that was killed leaves it behind. */
@@ -530,9 +556,9 @@ export const gtGateRoot = (scratchRoot: string, repo: string): string =>
 
 /** Run the WWR gate on one committed snapshot, leaving the live checkout alone. Each repo has one persistent gate
  *  worktree under the scratch root: every snapshot checks its head out there, so Unity imports the Library once and
- *  later runs reuse it. The Library is copied only when the gate worktree is first made, or when it holds a link instead of
- *  a Library of its own (a full copy when the scratch root is on another disk). Snapshots of one repo run one at a time. */
-export function runGtSnapshot(repo: string, head: string, deps: GtSnapshotDeps, signal?: AbortSignal, lanes: GtLanes = 'all'): Promise<GtSnapshotRun> {
+ *  later runs reuse it. The Library is copied only when a run that may need Unity finds none of its own there, never for a
+ *  'core-build' (a full copy when the scratch root is on another disk). Snapshots of one repo run one at a time. */
+export function runGtSnapshot(repo: string, head: string, deps: GtSnapshotDeps, signal?: AbortSignal, lanes: GtLanes | 'core-build' = 'all'): Promise<GtSnapshotRun> {
   const gateRoot = gtGateRoot(deps.scratchRoot ?? tmpdir(), repo);
   const run = (gateTreeQueues.get(gateRoot) ?? Promise.resolve()).catch(() => undefined).then(() => gtSnapshotInTree(repo, head, gateRoot, deps, signal, lanes));
   gateTreeQueues.set(gateRoot, run);
@@ -540,18 +566,23 @@ export function runGtSnapshot(repo: string, head: string, deps: GtSnapshotDeps, 
   return run;
 }
 
-/** Gives the gate worktree a Library folder of its own. The trailing /. copies what a symlinked source points to, not the link. */
-async function copyGateLibrary(repo: string, tree: string, deps: GtSnapshotDeps, signal: AbortSignal | undefined): Promise<void> {
+/** Gives the gate worktree a Library folder of its own. The copy lands beside the tree and is renamed in, so one that was
+ *  stopped part way is never read. The trailing /. copies what a symlinked source points to, not the link. */
+async function copyGateLibrary(repo: string, gateRoot: string, deps: GtSnapshotDeps, signal: AbortSignal | undefined): Promise<void> {
   const held = deps.holdQuietLibrary?.(repo) ?? null;
   try {
     const source = held?.library ?? join(repo, 'Library');
-    if (existsSync(source)) await exec('cp', ['-a', '--reflink=auto', `${source}/.`, join(tree, 'Library')], { signal });
+    if (!existsSync(source)) return;
+    const copying = join(gateRoot, 'library-copying');
+    await removeTree(copying);
+    await exec('cp', ['-a', '--reflink=auto', `${source}/.`, copying], { signal });
+    await rename(copying, join(gateRoot, 'tree', 'Library'));
   } finally {
     held?.release();
   }
 }
 
-async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, deps: GtSnapshotDeps, signal: AbortSignal | undefined, lanes: GtLanes): Promise<GtSnapshotRun> {
+async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, deps: GtSnapshotDeps, signal: AbortSignal | undefined, lanes: GtLanes | 'core-build'): Promise<GtSnapshotRun> {
   if (signal?.aborted) throw new Error('the gate was cancelled');
   const tree = join(gateRoot, 'tree');
   const git = (cwd: string, args: string[]): Promise<unknown> => exec('git', ['-C', cwd, ...args], { env: cleanGitEnv(), signal, maxBuffer: OUTPUT_MAX_BUFFER });
@@ -561,18 +592,16 @@ async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, de
   try {
     if (existsSync(join(tree, '.git'))) {
       // Asked before git clean, which removes a link the repo's "Library/" ignore line does not match.
-      const linked = lstatSync(join(tree, 'Library'), { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
-      if (linked) await unlink(join(tree, 'Library'));
+      if (lstatSync(join(tree, 'Library'), { throwIfNoEntry: false })?.isSymbolicLink()) await unlink(join(tree, 'Library'));
       await git(tree, ['checkout', '--force', '--detach', head]);
       // Files an earlier head's run left untracked; ignored folders (Library) stay.
       await git(tree, ['clean', '-fd']);
-      if (linked) await copyGateLibrary(repo, tree, deps, signal);
     } else {
       await removeTree(tree);
       await git(repo, ['worktree', 'prune']);
       await git(repo, ['worktree', 'add', '--detach', tree, head]);
-      await copyGateLibrary(repo, tree, deps, signal);
     }
+    if (lanes !== 'core-build' && !existsSync(join(tree, 'Library'))) await copyGateLibrary(repo, gateRoot, deps, signal);
   } finally {
     checkedOut();
   }
@@ -594,6 +623,10 @@ async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, de
   const scratch = await campTempDirAsync(RUN_FOLDER_KIND, gateRoot);
   try {
     await writeFile(unfinished, head);
+    if (lanes === 'core-build') {
+      const compileErrors = await buildCore(tree, unfinished, deps.coreTimeoutMs ?? CORE_TIMEOUT_MS, signal);
+      return { compileErrors, core: { tests: 0, failed: 0, failures: [] }, editMode: null };
+    }
     const trx = join(scratch, 'core.trx');
     const cpuWeight = currentGateCpuWeight();
     // The console logger names each test as it finishes: all a run stopped part way leaves, as its TRX is written at the end.

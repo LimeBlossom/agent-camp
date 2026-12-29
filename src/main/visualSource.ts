@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs';
 import { replayAuthor } from '../shared/settleHandoff';
 import { approvalSourceOf } from './bossHoldRouting';
-import { cardMergeBranch } from './harnessFfMergeRepo';
+import { cardMergeBranch, mergeRoster } from './harnessFfMergeRepo';
 import { projectEntry } from './projects';
 import type { VisualMergeSource } from './visualVerdict';
 import type { HiveTask } from './hiveTypes';
@@ -27,7 +27,7 @@ export function visualSourceForCard(mgr: HiveManager, card: HiveTask, hint?: Vis
   const target = hint?.target ?? (proj?.ok ? proj.entry.base ?? undefined : undefined) ?? recorded?.target;
   let branch = hint?.branch ?? reviewedBranch(mgr, card);
   if (!branch && repo && existsSync(repo)) {
-    const roster = Object.entries(mgr.registry().agents ?? {}).map(([id, a]) => ({ id, name: a.name }));
+    const roster = mergeRoster(mgr.registry().agents);
     branch = cardMergeBranch(repo, card, card.review?.done, replayAuthor(card), roster, target ?? '') ?? undefined;
   }
   if (recorded && (!branch || branch === recorded.branch)) return recorded;

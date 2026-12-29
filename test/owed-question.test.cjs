@@ -49,11 +49,14 @@ test('an approved merge ask does not stand in for the owed question', async (t) 
   f.done({ owedQuestion: OWED });
   await f.waitReview();
   f.report(f.accept());
-  await f.settled(() => f.card().humanQA?.length, 'the merge ask');
+  // Camp writes no ask (card camp-merge-approvals-through-boss): the hold goes to the Boss, who asks with on_approve.
+  await f.settled(() => f.card().approvalHandoff?.to, 'the approval hand-off');
+  await quiet(f);
+  const { type, repo, worktree, branch, target, head } = f.card().approvalHandoff.source;
+  f.hive.applyTaskMessage('god-1', 'task-patch', { id: ID, humanQAAppend: { q: 'Merge the roof work?' }, approveAction: { type, repo, worktree, branch, target, head } });
   await quiet(f);
   const [merge] = f.card().humanQA;
-  assert.match(merge.q, /approve the merge\?/);
-  const reply = f.card().approveAction ? 'good' : 'yes';
+  const reply = 'good';
   f.hive.patchTask(ID, { humanQA: [{ ...merge, a: reply, answeredAt: new Date().toISOString() }] });
   f.hive.routeHumanAnswer(ID, merge.q, reply);
   await quiet(f);
@@ -61,7 +64,7 @@ test('an approved merge ask does not stand in for the owed question', async (t) 
   await f.settled(() => f.tip() !== f.base && (f.card().status === 'done' || f.card().askHold), 'the merge, then the hold');
   await quiet(f);
   assert.equal(f.card().approveAction, undefined);
-  await assertHeld(f);
+  await assertHeld(f, { approval: 1 });
 });
 
 // The Boss words its own merge ask, and a mark sent in the body is not one Camp set.
@@ -138,7 +141,7 @@ async function assertBossCloses(f) {
   assert.equal(f.card().status, 'done');
 }
 
-async function assertHeld(f) {
+async function assertHeld(f, { approval = 0 } = {}) {
   assert.notEqual(f.card().status, 'done', 'the card stays open');
   assert.equal(f.card().askHold, true);
   // Finished work must not be claimable again, even once its review and merge marks are gone.
@@ -146,7 +149,9 @@ async function assertHeld(f) {
   const mail = owedMail(f);
   assert.equal(mail.length, 1, 'the Boss is mailed once');
   // The Boss's own refused patch is answered; nothing else about the card may reach it.
-  const others = f.bossMail().filter((m) => !m.subject.startsWith('task-patch refused'));
+  const sent = f.bossMail().filter((m) => !m.subject.startsWith('task-patch refused'));
+  assert.equal(sent.filter((m) => m.bossKind === 'approval-hold').length, approval, 'approval mails');
+  const others = sent.filter((m) => m.bossKind !== 'approval-hold');
   assert.deepEqual(others.map((m) => m.subject), mail.map((m) => m.subject), 'the hold sends no other mail');
   assert.equal(mail[0].bossKind, 'owed-question');
   for (const s of [ID, 'red', 'blue']) assert.ok(mail[0].body.includes(s), 'the mail names ' + s);

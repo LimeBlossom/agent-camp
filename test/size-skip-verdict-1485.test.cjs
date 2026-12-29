@@ -71,6 +71,7 @@ test('card checks refuse escalation, escalationHistory, sentBackHead, owed findi
     escalation: [{ escalation: { reason: 'too hard' } }],
     escalationHistory: [{ escalationHistory: [{ reason: 'too hard', at: '2026-12-12T00:00:00Z' }] }],
     sentBackHead: [{ sentBackHead: 'a'.repeat(40) }],
+    sentBackNoCodeChange: [{ sentBackHead: { head: 'a'.repeat(40), at: '2026-12-12T00:00:00Z', by: 'god', noCodeChange: true } }],
     owed: [{}, { owed: 1 }],
     reviewBy: [{ review: { by: 'sprig', requestedAt: '2026-12-12T00:00:00Z' } }],
     limeApproval: [{}, { limeApproval: true }],

@@ -8,6 +8,8 @@ export interface PoolCard extends OpenCard {
   claimId?: unknown;
   claimedAt?: unknown;
   claimStartedAt?: unknown;
+  baseCheck?: { by?: unknown };
+  testsReady?: { then?: unknown };
   project?: unknown;
   kind?: unknown;
   lane?: unknown;
@@ -24,8 +26,10 @@ export interface PoolCard extends OpenCard {
   supersededBy?: unknown;
 }
 
-export type PoolKind = 'code' | 'research' | 'neural-net';
-const generic = (kind: unknown): kind is PoolKind => kind === 'code' || kind === 'research' || kind === 'neural-net';
+export const POOL_KINDS = ['code', 'research', 'neural-net'] as const;
+export type PoolKind = typeof POOL_KINDS[number];
+const generic = (kind: unknown): kind is PoolKind => (POOL_KINDS as readonly unknown[]).includes(kind);
+export { generic as isPoolKind };
 
 /** A step with no kind is the default 'work' step and counts as code, like a card with no kind. */
 export const stepKind = (step: { kind?: unknown }): unknown => step.kind ?? 'code';
@@ -116,13 +120,17 @@ export function poolNeeds(card: PoolCard): string[] {
 /** A card held for the question it owes Lime (askHold) is finished work and waits the same way.
  *  A card whose done waits on the Boss or Lime is not pool work: every automatic pool path leaves it on its assignee
  *  with its wait (card 2428). The waits are a Boss review (card.review, kept after an auto-merge until the Boss closes
- *  the card), the Camp merge gate (card.verifying), a merge ask (card.approveAction) and a Boss hold that keeps the
+ *  the card), the Camp merge gate (card.verifying), a merge ask (card.approveAction, or card.heldAsk) and a Boss hold that keeps the
  *  done (bossTriage.done; a quiet-hold park keeps none, so it stays its worker's). merges[] alone does not
  *  count: it keeps every earlier round's merge, so a card sent back after a merge (a rework or a Boss todo/doing patch
  *  clears review) or a later step of a multi-step card is ordinary work again. */
-export function doneAwaitsBoss(card: { review?: unknown; verifying?: unknown; approveAction?: unknown; askHold?: unknown; bossTriage?: unknown }): boolean {
+export function doneAwaitsBoss(card: { assignee?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; heldAsk?: unknown; askHold?: unknown; bossTriage?: unknown }): boolean {
   const hold = card.bossTriage as { done?: unknown } | undefined;
-  return !!card.review || !!card.verifying || !!card.approveAction || !!card.askHold || !!hold?.done;
+  // A held merge ask (card 3961) on a card nobody has waits like a released one, so the pool leaves it alone. An
+  // assigned card stays its worker's (the ask goes up after their done), and a fix round sent back is pool work.
+  const held = card.heldAsk as { fixing?: unknown } | undefined;
+  const askHeld = !!held && !held.fixing && !card.assignee;
+  return !!card.review || !!card.verifying || !!card.approveAction || askHeld || !!card.askHold || !!hold?.done;
 }
 
 export function queuedPoolCard(card: PoolCard): boolean {

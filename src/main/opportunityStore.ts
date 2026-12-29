@@ -7,8 +7,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
-  applyOpportunityChange, campProblems, emptyOpportunityState, localDay, opportunityViews, parseOpportunityState, settleSteps, withIds,
-  type CampProblem, type OpportunityChange, type OpportunityState, type OpportunityView
+  applyOpportunityChange, campProblems, deadlineText, emptyOpportunityState, localDay, opportunityViews, parseOpportunityState, settleSteps, withIds,
+  type CampProblem, type Opportunity, type OpportunityChange, type OpportunityState, type OpportunityView
 } from '../shared/opportunities';
 
 export const OPPORTUNITIES_FILE = 'opportunities.json';
@@ -54,6 +54,24 @@ export function queuedChanges(hiveRoot: string): Array<{ file: string; queued: Q
   });
 }
 
+/** The state as it will be once the queue is applied. */
+function pendingState(hiveRoot: string, cards: unknown[]): OpportunityState {
+  // Listed before the file is read: a change main applies in between is then in both, never in neither.
+  const queue = queuedChanges(hiveRoot);
+  let state = readOpportunities(hiveRoot);
+  for (const { queued } of queue) {
+    if (!queued) continue;
+    const r = applyOpportunityChange(state, queued.change, queued.create, { now: new Date(queued.queuedAt), by: queued.by, cards, newId });
+    if (r.ok) state = r.state;
+  }
+  return state;
+}
+
+/** Finds an opportunity by id, one still waiting in the queue included. Throws when the hive cannot be read. */
+export function findOpportunity(hiveRoot: string, id: string): Opportunity | undefined {
+  return pendingState(hiveRoot, readCards(hiveRoot)).opportunities.find((o) => o.id === id);
+}
+
 let seq = 0;
 
 /** Checks a change against the state as it will be once the queue is applied, then queues it. */
@@ -62,12 +80,7 @@ export function queueOpportunityChange(
 ): { ok: true; summary: string } | { ok: false; error: string } {
   if (!hiveRoot || !fs.existsSync(hiveRoot)) return { ok: false, error: `hive root not found: ${hiveRoot || '(HIVE_ROOT unset)'}` };
   const cards = readCards(hiveRoot);
-  let state = readOpportunities(hiveRoot);
-  for (const { queued } of queuedChanges(hiveRoot)) {
-    if (!queued) continue;
-    const r = applyOpportunityChange(state, queued.change, queued.create, { now: new Date(queued.queuedAt), by: queued.by, cards, newId });
-    if (r.ok) state = r.state;
-  }
+  const state = pendingState(hiveRoot, cards);
   const create = !args.id;
   const change = withIds(args, state, newId);
   const r = applyOpportunityChange(state, change, create, { now, by, cards, newId });
@@ -83,7 +96,7 @@ export function queueOpportunityChange(
 
 function summarize(v: OpportunityView): string {
   const steps = v.steps.map((s) => `  ${s.id} [${s.done ? 'done' : s.holder}] ${s.title}, by ${s.due}${s.cardId ? ` (card ${s.cardId})` : ''}`);
-  return [`${v.id} ${v.title}, closes ${v.closes} (${v.phase === 'open' ? v.risk : v.phase})`, ...steps].join('\n');
+  return [`${v.id} ${v.title}, ${deadlineText(v)} (${v.phase === 'open' ? v.risk : v.phase})`, ...steps].join('\n');
 }
 
 export interface OpportunityDeps {
@@ -167,6 +180,6 @@ const PROBLEM_FIX: Partial<Record<NonNullable<CampProblem['step']['problem']>, s
 
 function problemMail(problems: readonly CampProblem[]): { act: 'request'; subject: string; body: string } {
   const lines = problems.map(({ opportunity: o, step: s }) =>
-    `- ${o.title} (${o.id}), closes ${o.closes}: step ${s.id} "${s.title}", due ${s.due}${s.cardId ? `, card ${s.cardId}` : ''}. ${PROBLEM_FIX[s.problem!] ?? ''}`);
+    `- ${o.title} (${o.id}), ${deadlineText(o)}: step ${s.id} "${s.title}", due ${s.due}${s.cardId ? `, card ${s.cardId}` : ''}. ${PROBLEM_FIX[s.problem!] ?? ''}`);
   return { act: 'request', subject: `Opportunity steps need you: ${[...new Set(problems.map((p) => p.opportunity.title))].join(', ')}`, body: `An opportunity is lost for good once it closes.\n${lines.join('\n')}` };
 }

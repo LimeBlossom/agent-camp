@@ -14,7 +14,6 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'md-claude-fence-scratch-'));
 process.env.MD_HIVE_SCRATCH_ROOT = scratchRoot;
 const { HiveManager } = loadTs('src/main/hive.ts');
-const { jailPlan } = loadTs('src/main/agentJail.ts');
 const { mergeBranch } = loadTs('src/main/campTools.ts');
 const { resolveRepoKind } = loadTs('src/main/harnessFfMerge.ts');
 
@@ -67,99 +66,28 @@ function makeFixture(t) {
   return { root, home, hiveRoot, claudeConfig, projRepo, runtimeDir };
 }
 
-test('card fenced to ~/.claude paths gets a writable claude-config worktree while /home stays read-only', async (t) => {
-  const { home, hiveRoot, claudeConfig, runtimeDir } = makeFixture(t);
-  const hive = new HiveManager(() => home);
-  await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home });
-  await hive.ensureAgent({ id: 'a1', name: 'Alpha', provider: 'claude', cwd: path.join(home, 'a1') });
-
-  fs.writeFileSync(path.join(hiveRoot, 'tasks.json'), JSON.stringify({
-    tasks: [{
-      id: 'card-claude-1',
-      title: 'Fix boss-askme-guard',
-      status: 'doing',
-      project: 'PokeCamp',
-      assignee: 'a1',
-      fence: ['~/.claude/hooks/boss-askme-guard.py']
-    }]
-  }));
-
-  const ctx = await hive.workerContext(hive.registry().agents.a1, hiveRoot, false);
-  const commonDir = fs.realpathSync(git(ctx.cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-  assert.equal(commonDir, fs.realpathSync(path.join(claudeConfig, '.git')),
-    'worker worktree should belong to the claude-config repo, not PokeCamp');
-  assert.equal(ctx.branch, 'alpha/card-claude-1');
-
-  const agentDir = path.join(hiveRoot, 'agents', 'a1');
-  fs.mkdirSync(agentDir, { recursive: true });
-  fs.mkdirSync(path.join(scratchRoot, 'a1'), { recursive: true });
-  const jp = jailPlan({
-    provider: 'claude',
-    agentId: 'a1',
-    home,
-    agentDir,
-    hiveRoot,
-    scratchRoot,
-    cwd: ctx.cwd,
-    extraWritable: [],
-    runtimeDirs: [runtimeDir],
-    mainTrees: []
-  });
-  assert.equal(jp.ok, true);
-  assert.ok(jp.plan.writable.some((w) => fs.realpathSync(ctx.cwd).startsWith(w)), 'worktree is writable');
-  assert.ok(jp.plan.writable.includes(fs.realpathSync(path.join(claudeConfig, '.git'))), 'claude-config .git is writable');
-  assert.ok(!jp.plan.writable.includes(fs.realpathSync(home)), '/home must stay read-only');
-  assert.ok(!jp.plan.writable.includes(fs.realpathSync(claudeConfig)), '~/.claude root must stay read-only');
-});
-
-test('mergeBranch merges a ~/.claude-fenced branch onto claude-config main and enforces normalized fence', async (t) => {
+test('claude-config merge: no branch merge reaches main', async (t) => {
   const { home, hiveRoot, claudeConfig } = makeFixture(t);
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home });
-  await hive.ensureAgent({ id: 'a1', name: 'Alpha', provider: 'claude', cwd: path.join(home, 'a1') });
+  const wt = path.join(scratchRoot, 'a1', 'by-hand');
+  fs.mkdirSync(path.dirname(wt), { recursive: true });
+  git(claudeConfig, 'worktree', 'add', '-q', '-b', 'alpha/card', wt);
+  fs.writeFileSync(path.join(wt, 'hooks/boss-askme-guard.py'), '# guard v2\n');
+  git(wt, 'commit', '-qam', 'fix guard');
+  const head = git(claudeConfig, 'rev-parse', 'main');
 
+  const cards = { 'in-the-fence': ['~/.claude/hooks/boss-askme-guard.py'], 'no-fence': undefined };
   fs.writeFileSync(path.join(hiveRoot, 'tasks.json'), JSON.stringify({
-    tasks: [{
-      id: 'card-claude-merge',
-      title: 'Fix boss-askme-guard',
-      status: 'doing',
-      project: 'PokeCamp',
-      assignee: 'a1',
-      fence: ['~/.claude/hooks/boss-askme-guard.py']
-    }]
+    tasks: Object.entries(cards).map(([id, fence]) => ({ id, title: id, status: 'doing', project: 'PokeCamp', assignee: 'a1', ...(fence ? { fence } : {}) }))
   }));
-
-  const ctx = await hive.workerContext(hive.registry().agents.a1, hiveRoot, false);
-  fs.writeFileSync(path.join(ctx.cwd, 'hooks/boss-askme-guard.py'), '# guard v2\n');
-  git(ctx.cwd, 'add', 'hooks/boss-askme-guard.py');
-  git(ctx.cwd, 'commit', '-m', 'fix guard');
-
-  const okRes = mergeBranch({
-    repo: claudeConfig,
-    worktree: ctx.cwd,
-    branch: ctx.branch,
-    target: 'main',
-    cardId: 'card-claude-merge',
-    hiveRoot
-  });
-  assert.equal(okRes.ok, true, `expected merge to succeed, got: ${okRes.error}`);
-  assert.equal(fs.readFileSync(path.join(claudeConfig, 'hooks/boss-askme-guard.py'), 'utf8'), '# guard v2\n');
-
-  // Out-of-fence edit must still be refused.
-  fs.writeFileSync(path.join(ctx.cwd, 'skills/other.md'), '# outside\n');
-  git(ctx.cwd, 'add', 'skills/other.md');
-  git(ctx.cwd, 'commit', '-m', 'outside fence');
-
-  const badRes = mergeBranch({
-    repo: claudeConfig,
-    worktree: ctx.cwd,
-    branch: ctx.branch,
-    target: 'main',
-    cardId: 'card-claude-merge',
-    hiveRoot
-  });
-  assert.equal(badRes.ok, false);
-  assert.deepEqual(badRes.offendingPaths, ['skills/other.md']);
+  for (const cardId of Object.keys(cards)) {
+    const res = mergeBranch({ repo: claudeConfig, worktree: wt, branch: 'alpha/card', target: 'main', cardId, hiveRoot });
+    assert.equal(res.ok, false, cardId);
+    assert.match(String(res.error), /~\/\.claude|claude-config/, cardId);
+    assert.equal(git(claudeConfig, 'rev-parse', 'main'), head, cardId);
+  }
+  assert.equal(fs.readFileSync(path.join(claudeConfig, 'hooks/boss-askme-guard.py'), 'utf8'), '# guard v1\n');
 });
 
 test('mixed fence or non-claude fence stays on the project repo and resolveRepoKind skips claude-config cards', async (t) => {

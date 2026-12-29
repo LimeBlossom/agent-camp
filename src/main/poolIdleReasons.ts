@@ -1,6 +1,7 @@
 /** The window's idle reasons, read off diagnosePoolNoProposal so they cannot disagree with the pool stall log. */
 import { diagnosePoolNoProposal, poolStallCauses, readyPoolCards, refusedPoolCount, workerFitsCard, type PoolState, type PoolWorker, type PoolWorkerDiagnosis } from './poolAssignment';
 import { poolNeeds, queuedPoolCard, type PoolCard } from '../shared/poolCard';
+import { takesProject } from '../shared/poolProjects';
 import type { IdleReason, IdleReasonCode, PoolIdleReport } from '../shared/poolIdle';
 
 export interface PoolIdleInput {
@@ -17,7 +18,7 @@ function mismatch(w: PoolWorker, d: PoolWorkerDiagnosis, ready: readonly PoolCar
   if (d.blockers.includes('needsMismatch')) {
     const counts = new Map<string, number>();
     for (const c of ready) {
-      if (!w.projects.includes(c.project as string)) continue;
+      if (!takesProject(w.projects, c.project as string)) continue;
       const missing = poolNeeds(c).find((n) => !w.needs?.includes(n));
       if (missing) counts.set(missing, (counts.get(missing) ?? 0) + 1);
     }
@@ -69,7 +70,7 @@ export function poolIdleReport(cards: readonly PoolCard[], state: PoolState, inp
     all.push({ id: d.id, reason, fits });
   });
 
-  const waiting = ready.length + refusedPoolCount(cards, !!state.mergeOnly);
+  const waiting = ready.length + refusedPoolCount(cards, !!state.mergeOnly, state.switchedOff);
   if (!waiting || input.claimed || starting || !all.length) return { workers };
   // A worker that could take a waiting card is why it is not being picked up, busy or not.
   const able = all.filter((o) => o.fits);

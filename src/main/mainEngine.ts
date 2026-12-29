@@ -1,4 +1,5 @@
 // Engine choice, agent picker, restarter and model switcher (split out of index.ts by card 4500)
+import { checkpointWaits } from './projectSwitches';
 import { ipcMain } from './electronBridge';
 import type { WaitEngine } from '../shared/waitingOn';
 import { capturePage } from './pageCapture';
@@ -22,7 +23,7 @@ import { NoProgressWatch, NO_PROGRESS_MS, BossStallGate, AgyTrustWatch, campHeld
 import { StallLadder, type LadderNudge, type QuietHold, createStallNudgeHandler } from './stallLadder';
 import { fleetHoldReason } from './fleetEngine';
 import { AgyRefusalTerminal } from './agyRefusalTerminal';
-import { cardEngineSkip, hardStepEntry, hardStepEntryHasRoom } from './tierPick';
+import { cardEngineNote, cardEngineSkip, hardStepEntry, hardStepEntryHasRoom } from './tierPick';
 import { type Tier, type AgentWalk, resolveAgentWalk, artWalkSettings, parseModelTiers, agentTierOf, CARD_ENGINE_WAIT, HARD_MODEL_WAIT, isTier, TIERS, needsTierMigration, withTopTier, planTierMigration, walkMayFallToClaude, cardWalkFields } from '../shared/modelTiers';
 import { parseReservations } from '../shared/reservations';
 import { ReservationExpiryNotices } from './reservationExpiry';
@@ -36,7 +37,7 @@ import { branchChangedFiles } from './approvedMerge';
 import { redAtHead } from './redOnBase';
 import { createCheckpointMail } from './restartGuard';
 import { createAgentPicker, claudeFallback, restartResumeEntry, resumeEntryOnTier } from './agentPick';
-import { parseModelEntry } from '../shared/modelEntry';
+import { cardEngineEntry, parseModelEntry } from '../shared/modelEntry';
 import { createStepBoundary } from './stepBoundary';
 import { type CurrentStep, type StepsCard, reservedPinError, currentStep } from '../shared/cardSteps';
 import { isSonnetOrBelow, noSonnetWork, sonnetRefusal, type NoSonnetWork } from '../shared/noSonnet';
@@ -157,7 +158,7 @@ function sonnetPickRefusal(agentId: string, e: AgentModelEntry): string | null {
 /** An agent's tier walk for a fresh start (shared/modelTiers.ts): its card's difficulty
  *  (the Boss ignores it) and kind, the camp reservations, and what it cannot run. Without
  *  `forCard` it is the normal-card walk fleet.json and the Edit Agent modal show. */
-export function agentWalk(a: { id: string; isGod: boolean; tier: Tier }, nowMs: number, forCard = true, card: (StepsCard & { project?: unknown }) | undefined = forCard ? sessionCard(a.id) : undefined): AgentWalk {
+export function agentWalk(a: { id: string; isGod: boolean; tier: Tier }, nowMs: number, forCard = true, card: (StepsCard & { project?: unknown; engine?: unknown }) | undefined = forCard ? sessionCard(a.id) : undefined): AgentWalk {
   const cfg = readConfig();
   const step = card ? currentStep(card) : null;
   // The card's difficulty and escalation both shape a worker's walk; the Boss ignores both.
@@ -168,7 +169,9 @@ export function agentWalk(a: { id: string; isGod: boolean; tier: Tier }, nowMs: 
     return { tiers: [a.tier], walk: [], excluded: [{ entry: LOCAL_ENTRY, tier: a.tier, reason: 'retired local-only trial; choose a supported engine explicitly' }], notes: [], reservedAway: [] };
   }
   const escalation = onCard ? forCardOf(a.id)?.escalation : undefined;
+  const cardEngine = onCard ? cardEngineEntry(card) : null;
   const walk = resolveAgentWalk({
+    ...(cardEngine ? { cardEngine } : {}),
     tiers: parseModelTiers(cfg.modelTiers),
     agentTier: a.tier,
     isGod: a.isGod,
@@ -321,7 +324,7 @@ export function installEngine(): void {
     exclusion: (id, e) => exclusionFor(id, isGodAgent(id))(e),
     now: () => Date.now(),
     nextCard: (id) => sessionCard(id),
-    noteCard: (cardId, note) => hive.appendCardNote(cardId, note),
+    noteCard: noteCardOnce,
     walk: (id, _step, card, req) => {
       const view = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === id);
       const cfg = readConfig();
@@ -518,6 +521,8 @@ export function installEngine(): void {
       freshRestart: (id, reason, opts) => holdForRestart(id, modelSwitcher.freshRestart(id, reason, opts))
     },
     turnsHeld: () => turnsHeld(),
+    heldOff: (cardId) => hive.heldOffId(cardId),
+    waits: checkpointWaits(() => hive.root()),
     ledger: (event) => { try { hive.appendLog(event as Parameters<typeof hive.appendLog>[0]); } catch { /* log unavailable */ } }
   });
   hive.setTestsReadyObserver((sender, cardId, ready) => testsCheckpoint.observe(sender, cardId, ready));
@@ -609,6 +614,7 @@ export function installEngine(): void {
       return true;
     },
     startFresh: async (id, model, cardId) => {
+      if (hive.heldOffId(cardId)) return { error: `${cardId} is in a project that is switched off` };
       const v = switchAgentView(id);
       if (!v) return false;
       if (!sameEntry(v.current, model)) modelSwitcher.restartOn(id, model);
@@ -857,6 +863,12 @@ export function engineSetOnCard(agentId: string, card?: SetEngineCard): AgentMod
   return parsed?.ok ? parsed.entry : undefined;
 }
 
+/** Writes `note` unless the card already carries it: a hold is checked again on every beat and after a restart. */
+export function noteCardOnce(cardId: string, note: string): void {
+  const notes = (hive.cardRecord(cardId) as { notes?: unknown } | null)?.notes;
+  if (!JSON.stringify(notes ?? '').includes(JSON.stringify(note).slice(1, -1))) hive.appendCardNote(cardId, note);
+}
+
 /** Whether a dormant agent waits for its card's set engine or may start on it; null when the tier walk decides.
  *  Uses the picker's own checks: a looser one here releases the hold and the start is refused again on every beat. */
 export function dormantCardEngine(agentId: string, walk: AgentWalk, exhaustion: ExhaustionMap, nowMs: number, card?: SetEngineCard): 'wait' | 'ready' | null {
@@ -867,6 +879,12 @@ export function dormantCardEngine(agentId: string, walk: AgentWalk, exhaustion: 
     cardEngineRefusal: exclusionFor(agentId, false)(engine) ?? undefined,
     candidateOf: (e) => ({ ...candidateFor(e, agentId), blocked: !pinUsable(agentId, false, e, nowMs, exhaustion) })
   }, engine);
+  if (skip?.why === 'refused') {
+    // A held agent is never picked, so the hold says why itself. A queued pool card may still go to another worker.
+    const held = (card ?? sessionCard(agentId)) as { id?: string; assignee?: string } | undefined;
+    const note = cardEngineNote(skip, '');
+    try { if (note && held?.id && held.assignee === agentId) noteCardOnce(held.id, note); } catch (e) { console.error(`[card-engine] could not note ${held?.id}:`, e); }
+  }
   return !skip ? 'ready' : skip.waits ? 'wait' : null;
 }
 
@@ -1021,7 +1039,7 @@ export function stallWorkOf(agentId: string, tasks: ReturnType<typeof tasksOf>, 
   const sdkEnrolled = (): boolean => (readConfig().agentSdkAgents ?? []).includes(agentId);
   const open = openCards(agentId, tasks as unknown as NudgeCard[]);
   const work = stallWorkFor({
-    agentId, paused: onHold || closingTime.isActive() || (switchingHeld(agentId) && !sdkEnrolled()), tasks, inbox: hive.inbox(agentId), now,
+    agentId, paused: onHold || closingTime.isActive() || (switchingHeld(agentId) && !sdkEnrolled()), tasks, inbox: hive.wakingInbox(agentId), now,
     // As on the fleet row, the roster's limit wait says nothing about a headless wake that is running now.
     limitWait: agentSdkScheduler.isRunning(agentId) ? undefined : limitWaits.get(agentId),
     waitingOnRun: unityBroker.waitingCardIds(agentId), campHeld: campHeldCardIds(agentId, tasks, hive, checkpointRestarts.has(agentId)),

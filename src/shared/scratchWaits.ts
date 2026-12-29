@@ -6,6 +6,9 @@ export interface ScratchWaitSettings {
   finishedHours?: number;
   /** Hours before any Unity checkout loses its Library/, Temp/ and obj/. */
   unityCacheHours?: number;
+  /** Folders outside the scratch root whose Unity checkouts get the same cache clean-up, each absolute or `~/…`.
+   *  Not the home folder or a parent of it. An empty list turns it off (unityCacheRoots in main/scratchReclaim.ts). */
+  unityCacheRoots?: string[];
 }
 
 export interface ScratchWaits { finishedMs: number; unityCacheMs: number }

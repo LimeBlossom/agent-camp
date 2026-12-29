@@ -24,7 +24,7 @@ test('a red-then-green gate run hands the failure message to onSuiteFlake as one
   const red = { key: JSON.stringify([FILE, ['x']]), label: `${FILE}: x`, comparable: true, mustPass: false, message: 'ENOTEMPTY:\n  rmdir .git' };
   await runCampMergeSuite({ repo: '/r', candidate: 'cand', base: 'base' }, {
     runSnapshot: async () => run([red]),
-    rerunFiles: async () => run([]),
+    rerunFiles: async () => ({ ...run([]), passed: [red.key] }),
     onSuiteFlake: (flake) => flakes.push(flake)
   });
   assert.deepEqual(flakes.map((f) => f.message), ['ENOTEMPTY: rmdir .git']);

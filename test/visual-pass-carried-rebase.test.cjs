@@ -150,7 +150,9 @@ test('a rebase with the same ordered patches carries the PASS to the new head an
   assert.notEqual(headB, repo.headA);
   const f = setupFloor(t, repo);
   assert.equal(routeHold(f, repo, headB), true);
-  assert.equal(f.card().humanQA?.length, 1, 'the merge ask goes to Lime');
+  assert.ok(!f.card().humanQA?.length, 'Camp writes Lime no ask');
+  const mails = fs.readdirSync(path.join(f.hiveDir, 'agents', 'boss', 'inbox')).filter((n) => n.startsWith('approval-hold-'));
+  assert.equal(mails.length, 1, 'the approval goes to the Boss');
   assertCarried(f, repo.headA, headB);
 });
 

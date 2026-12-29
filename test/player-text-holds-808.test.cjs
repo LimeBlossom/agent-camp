@@ -34,8 +34,7 @@ const brief = '# c1: menu visuals\nMake the title screen look good.';
 const card = { id: 'c1', title: 'menu visuals', description: 'Make the title screen look good.', status: 'doing', assignee: 'w1' };
 const done = { sender: 'w1', msg: { id: 'm' }, initial: { repo: CSD, branch: 'b', head: 'h1', target: 'main', testLine: '', cardId: 'c1' } };
 const loadHold = { keys: ['s1:aaaaaaa'], head: 'h1', done };
-const askHold = { strings: ['A thawing puzzle'], head: 'h1', q: 'PLAYER TEXT: c1 adds wording', askedAt: 't', done };
-const openQA = { q: askHold.q, askedAt: 't' };
+const askHold = { strings: ['A thawing puzzle'], head: 'h1', done };
 // --- the gate on a fake HiveManager ---
 function floor(cards) {
   const ledger = cards.map((c) => ({ ...c }));
@@ -53,7 +52,8 @@ function floor(cards) {
   };
   f.sweepPlayerTextHolds = (gap) => gate.sweepPlayerTextHolds.call(f, gap);
   f.hold = (rev, msg = { id: 'm1' }) => gate.holdPlayerText.call(f, 'w1', 'god', msg, { repo: CSD, branch: 'b', head: 'h1', target: 'main', testLine: '', cardId: 'c1' }, 'h1', { blocking: [], ...rev });
-  f.answer = (a) => gate.answerPlayerTextHold.call(f, ledger.find((x) => x.id === 'c1'), ledger[0].playerTextHold.q, a);
+  f.answerPlayerTextHold = (c, v) => gate.answerPlayerTextHold.call(f, c, v);
+  f.answer = (a) => { ledger[0].playerTextHold.answer = a; return f.sweepPlayerTextHolds(0); };
   return f;
 }
 
@@ -76,7 +76,7 @@ const INFRA = async () => ({ ok: false, stdout: 'credit balance is too low (bill
 const input = (head, state) => ({ repo: CSD, branch: 'b', head, base: 'base', card: brief, writing: writing(state) });
 
 // --- gap 1: the holds go with the card ---
-for (const [name, hold] of [['load hold', { writingLoadHold: loadHold }], ['ask hold', { playerTextHold: askHold, humanQA: [openQA] }], ['redrive', { playerTextRedrive: done }]]) {
+for (const [name, hold] of [['load hold', { writingLoadHold: loadHold }], ['ask hold', { playerTextHold: askHold }], ['redrive', { playerTextRedrive: done }]]) {
   test(`closing a card drops its ${name}`, async () => {
     const f = floor([{ ...card, status: 'done', ...hold }]);
     await f.sweepPlayerTextHolds(0);
@@ -174,4 +174,46 @@ test('infra + accepted unknown load: the gate does not hold, so the infra hold b
   const f = floor([{ ...card, writingLoadAccepted: ['s1:aaaaaaa'] }]);
   assert.equal(f.hold(r), false);
   assert.equal(f.bossHolds.length, 0);
+});
+
+// --- a stop between saving a hold and mailing it ---
+const stop = () => { throw new Error('stopped'); };
+const ASK = { blocking: [], textAsk: ['A thawing puzzle'] };
+const LOAD = { blocking: [], unknownLoads: ['s1:aaaaaaa'] };
+
+for (const [name, rev] of [['wording', ASK], ['load', LOAD]]) {
+  test(`a ${name} hold saved before a stop is mailed once by the sweep`, async () => {
+    const f = floor([card]);
+    const mail = f.holdForBoss;
+    f.holdForBoss = stop;
+    assert.throws(() => gate.holdPlayerText.call(f, 'w1', 'god', done.msg, done.initial, 'h1', rev));
+    f.holdForBoss = mail;
+    await f.sweepPlayerTextHolds(0);
+    await f.sweepPlayerTextHolds(0);
+    assert.equal(f.bossHolds.length, 1);
+  });
+}
+
+test('the same done sent again after a stop mails the hold once', () => {
+  const f = floor([card]);
+  const mail = f.holdForBoss;
+  f.holdForBoss = stop;
+  assert.throws(() => gate.holdPlayerText.call(f, 'w1', 'god', done.msg, done.initial, 'h1', ASK));
+  f.holdForBoss = mail;
+  assert.equal(gate.holdPlayerText.call(f, 'w1', 'god', done.msg, done.initial, 'h1', ASK), true);
+  assert.equal(gate.holdPlayerText.call(f, 'w1', 'god', done.msg, done.initial, 'h1', ASK), true);
+  assert.equal(f.bossHolds.length, 1);
+});
+
+test('a hold on an approved merge saved before a stop reaches the Boss as that merge, with no new ask', async () => {
+  const approveAction = { type: 'merge', repo: CSD, worktree: CSD, branch: 'b', target: 'main', head: 'h1', q: 'Merge?' };
+  const f = floor([{ ...card, approveAction, humanQA: [{ q: 'Merge?', a: 'Approve', answeredAt: '2026-12-23T16:00:00.000Z' }] }]);
+  const sent = [];
+  f.mailBossAnswer = (...a) => sent.push(a);
+  assert.throws(() => gate.holdPlayerText.call(f, 'w1', 'god', undefined, { branch: 'b', cardId: 'c1' }, 'h1', ASK, 'h1', stop));
+  await f.sweepPlayerTextHolds(0);
+  await f.sweepPlayerTextHolds(0);
+  assert.equal(f.bossHolds.length, 0);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0][3], /Lime approved b, but the merge is held/);
 });

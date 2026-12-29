@@ -1,4 +1,5 @@
 // Types, constants and small pure helpers of the Hive (split out of hive.ts by card 4500).
+import { redactSecrets } from '../shared/redactSecrets';
 import type { AgentMcp } from '../shared/agentMcp';
 import type { BossMailKind } from '../shared/bossLane';
 import type { CardHarm } from '../shared/campCardBar';
@@ -90,9 +91,15 @@ export interface HiveMessage {
   cardId?: string;
   /** How the harness bound a done it stamped with `cardId` (the worker typed none), for the held-merge mail (card 2398). */
   cardBoundBy?: 'named' | 'wake' | 'sole';
+  /** Set by the harness while routing a done: the Boss's approval mail carried it, so it is not delivered on its own. */
+  inApprovalMail?: boolean;
+  /** What the merge said about holding this done; rides with it in that approval mail. */
+  heldNote?: string;
   /** A harness copy of an accepted done (outbox review-accepted-<card>.json, written by replayReviewedDone). It is bound to
    *  the card it names and never re-bound to the session's card (card 3093). */
   replay?: true;
+  /** Set in memory by holdBeforeReview: the done goes to a review next, so a replay's changes since its accept hold nothing. */
+  beforeReview?: true;
   /** Harness-set on its own send-backs: the head judged, recorded when the card itself names none. */
   reworkHead?: string;
   /** A card-proposals mail's typed proposal file name: what create_card takes as fromProposal. */
@@ -107,6 +114,8 @@ export interface HiveMessage {
   /** Required with `rework`: false for a fix list, {reason} when the model could not handle
    *  the problem (puts a hard card on the top tier). Refused when missing or malformed. */
   escalate?: ReworkEscalate;
+  /** With `rework`: the send-back asks for no code change, so the next done may name the same head. */
+  noCodeChange?: boolean;
   /** Closing time generation during which this shutdown order was delivered. */
   closingGeneration?: number;
   /** Harness mail the recipient must act on now: the Boss inbox batch treats it as
@@ -129,6 +138,9 @@ export interface HiveMessage {
 
 /** One question→answer exchange with the human, recorded ON the task card so
  *  the decision trail stays with the work it unblocked. */
+/** A hold written whose Boss mail has not gone out: what the sweep needs to send it after a stop. `approved`: the held
+ *  merge is one Lime already approved, so the mail must not ask for a new yes. */
+export interface UntoldHold { why: string; sender: string; approved?: boolean; initial: { repo?: string; branch: string; head?: string; cardId?: string; target?: string; worktree?: string } }
 /** Card 827: what re-drives a done held at the merge gate (the merge review and merge run again with these). */
 export interface PlayerTextDone { sender: string; msg: HiveMessage; initial: { repo: string; branch: string; head: string; target: string; testLine: string; cardId?: string; worktree?: string } }
 export type HeldBranch = { repo?: string; branch?: string; worktree?: string; target?: string };
@@ -141,11 +153,13 @@ export function heldWork(wait: Partial<ReviewWait> | undefined, head: string | u
 /** A card's review wait (card 858): by names who acts next, 'lime' (an open ASK ME) or a reviewer agent holding an open
  *  review card of it. ROUTE_PENDING (reviewWaitRoute.ts) is a planner's hand-off the router settles in the same pass. */
 export interface ReviewWait {
+  /** The cause of an approval hand-off that waits for an open question to be answered. */
+  handoff?: string;
   by: string;
   requestedAt: string;
   head?: string;
   round?: number;
-  stage?: 'merge-review' | 'reviewer' | 'no-reviewer';
+  stage?: 'merge-review' | 'reviewer' | 'no-reviewer' | 'boss-held';
   reviewCard?: string;
   done?: { from: string; subject: string; body: string };
   /** The branch a hold passed in. A re-open passes the head alone and reads it from here. */
@@ -160,8 +174,30 @@ export interface ReviewWait {
   testsReadyOnly?: boolean;
 }
 
+/** Card 650: a claude-config ask's binding. Lime's approval of the shown diff applies it (claudeConfigApply.ts). */
+export interface ConfigChange {
+  /** Camp's own diff of base against tree, as Lime reads it. The worker's patch is not kept. */
+  diff: string;
+  base: string;
+  tree: string;
+  why: string;
+  /** Camp's hash of base, tree and diff when the question was asked: the question shows only their summary. */
+  digest?: string;
+  /** The reviewed commit of the card's own claudeChange this ask is about; unset on an ask the Boss wrote. */
+  head?: string;
+  state?: 'applying' | 'committed' | 'pushed' | 'refused' | 'declined';
+  commit?: string;
+  files?: string[];
+  reason?: string;
+  tries?: number;
+  told?: boolean;
+  stuckTold?: boolean;
+}
+
 export interface HumanQA {
   q: string;
+  /** Card 650: set only on a claude-config ask (ask_lime on_approve {type: "claude-config"}), written by the Boss. */
+  configChange?: ConfigChange;
   a?: string;
   askedAt?: string;
   answeredAt?: string;
@@ -182,6 +218,9 @@ export interface HumanQA {
   owedAsk?: boolean;
   /** Option labels (of `answers`) that approve the merge, the net-higher cost or the picture shown: ask_lime approve_answers. [] when none does; unset on an ask that never said. */
   approves?: string[];
+  /** The opportunity it is about, or why none applies (opportunityGate.ts). */
+  opportunity?: string;
+  noOpportunity?: string;
 }
 
 export interface HiveTask {
@@ -203,6 +242,8 @@ export interface HiveTask {
   preferredUntil?: string;
   /** Card 3523: the worker a hand-off released this card from (settleHandoff rule e); the author for a later close. */
   releasedBy?: string;
+  /** A weekly hot file review (card camp-weekly-hot-file-check): read-only; reportedAt is set only by its worker's done. */
+  hotFile?: { file: string; reportedAt?: string; start?: import('./readOnlyCheckouts').StartState };
   claimId?: string;
   claimedAt?: string;
   claimStartedAt?: string;
@@ -357,14 +398,15 @@ export interface HiveTask {
    *  merge gate made that head (unityCaptureLimit.ts). Harness-written, never an input. */
   gateLookOwed?: GateLook;
   /** Card 3961: a merge ask held off ASK ME until its head has a merge review with no unresolved blocking finding. */
-  heldAsk?: { entry: HumanQA; action: ApproveAction; since: string; blockedHead?: string; failedHead?: string; sentBackMark?: string };
-  /** Card 827: the done held at the merge gate while Lime rules on wording the card did not ask for (keep or cut). */
-  playerTextHold?: { strings: string[]; head: string; q: string; askedAt: string; owner?: string; done?: PlayerTextDone };
-  /** Card 827: strings Lime kept, and strings she cut; both outlive a reassign, since Lime ruled on the words. */
+  heldAsk?: { entry: HumanQA; action: ApproveAction; since: string; blockedHead?: string; failedHead?: string; sentBackMark?: string; fixing?: boolean };
+  /** Card 827: the done held at the merge gate while the Boss rules on wording the card did not ask for. `answer` is his
+   *  playerTextAnswer; `q` is only on a hold from when Camp asked Lime itself, until the sweep withdraws that question. */
+  playerTextHold?: { strings: string[]; head: string; owner?: string; done?: PlayerTextDone; answer?: 'keep' | 'cut'; q?: string; untold?: UntoldHold };
+  /** Card 827: strings kept and strings cut; both outlive a reassign, since the ruling was on the words. */
   playerTextApproved?: string[];
   playerTextCut?: string[];
   /** Card 827: commits whose game-writing load could not be read, held for the Boss's writingLoadAccept. */
-  writingLoadHold?: { keys: string[]; head: string; owner?: string; done?: PlayerTextDone };
+  writingLoadHold?: { keys: string[]; head: string; owner?: string; done?: PlayerTextDone; untold?: UntoldHold };
   /** Card 827: hold keys (session:sha7) the Boss accepted as loaded. */
   writingLoadAccepted?: string[];
   /** Card 827: a held done to drive through the merge review again (set by keep or an accept; the sweep runs it). */
@@ -373,14 +415,25 @@ export interface HiveTask {
   reviewPassed?: ReviewPassed;
   /** Harness-owned: the ~/.claude change the worker's done proposed (hiveClaudeChange.ts). */
   claudeChange?: import('./claudeProposal').ClaudeChange;
+  /** The agent whose scratch folder holds the card's newest ~/.claude copy (claudeCopy.ts). */
+  claudeCopyBy?: string;
   /** Card 930: a fix card's proof (symptomCheck.ts), the head the harness verified it at, and a worker's cannot-reproduce note. */
   symptomCheck?: import('./symptomCheck').SymptomCheck;
   symptomCheckVerified?: { head: string; at: string; carriedFrom?: string; heads?: string[] };
   cannotReproduce?: { reason: string };
+  /** Card 4946: what the merge gate last held this card on (harness-written), and the rules its assignee confirmed (ruleCheck.ts). */
+  ruleHold?: import('./ruleCheck').CardRuleHold;
+  ruleChecks?: import('./ruleCheck').RuleConfirmation[];
   /** Card 5567: a landed passed review closed this card; its worktree closeout is still owed (retried each pool pass). */
   passedReviewCloseout?: PassedReviewCloseout;
   /** Set by the Boss when the branch needs Lime's approval before integration. */
   approvalRequired?: boolean;
+  /** An approval hold handed to the Boss. No source means cleared: `cycle` alone keeps an old mail from counting again.
+   *  `key` and `to` say which head (or document) and cost was mailed to which seat; `listedAt` when it was listed after a compaction.
+   *  `deferred`: someone else has the card, so the hold waits with the facts its mail will need.
+   *  `released`: approvalRequired was taken off after the hold was made, so only a new need for a yes mails it again.
+   *  `passed` and `asked`: the passed review and approval ask heads it was recorded beside; a newer one replaces its source. */
+  approvalHandoff?: { source?: Record<string, unknown>; assignee?: string; key?: string; to?: string; cycle: number; listedAt?: string; reason?: string; failed?: string; measured?: number; deferred?: boolean; released?: boolean; passed?: string; asked?: string; author?: string };
   /** Boss-set: the worker must answer unprompted, so Camp starts it with no exploration findings. */
   blind?: boolean;
   /** When a patch last set approvalRequired true; limeApproval lifts only holds set before its answeredAt (card 2190). */
@@ -395,8 +448,9 @@ export interface HiveTask {
   /** Card 798: the gate's decline streak on one branch, which caps the job's priority jump (nextCampSuiteJob). */
   queueDecline?: QueueDecline;
   /** Harness-owned: the head of the work the Boss or a reviewer last sent back (card 2450). A done at this head or an
-   *  ancestor of it is refused, not merged: the worker has sent no new commits since. */
-  sentBackHead?: { head: string; at: string; by: string; /** Lime only missed the evidence: a newer visual PASS lets this head back (limeFailedAsk.ts). */ evidenceOnly?: true; /** Heads merged or accepted by the send-back (sentBackWork.ts). */ known?: string[]; /** The ~/.claude files (ClaudeChange.files, '' for none) sent back with this head. */ claude?: string[]; /** The other ~/.claude files a review accepted with this head since. */ claudeAccepted?: string };
+   *  ancestor of it is refused, not merged: the worker has sent no new commits since. With noCodeChange, a done written
+   *  after the send-back at exactly this head goes to review; nothing merges there until a new accept, which clears this. */
+  sentBackHead?: { head: string; at: string; by: string; noCodeChange?: true; /** Lime only missed the evidence: a newer visual PASS lets this head back (limeFailedAsk.ts). */ evidenceOnly?: true; /** Heads merged or accepted by the send-back (sentBackWork.ts). */ known?: string[]; /** The ~/.claude files (ClaudeChange.files, '' for none) sent back with this head. */ claude?: string[]; /** The other ~/.claude files a review accepted with this head since. */ claudeAccepted?: string };
   /** Harness-owned: the worker's done for this card is held at the Camp merge gate. While set the card is a typed wait
    *  (shared/waitingOn.ts), so it is not the worker's current card. */
   verifying?: { branch: string; since: string };
@@ -420,10 +474,12 @@ export interface HiveTask {
   dirtyWorktreeKept?: Array<{ path: string; head: string; hash: string }>;
   /** Set when a live agent's worktree holds this card's branch and refused its start: a typed wait until that agent is gone, at rest off this card, or off the branch; with runsOnly (the claimant's own card folder), until no Unity run is queued or running there (liftBranchHeldWaits). */
   branchHeldWait?: { holder: string; path: string; branch: string; since: string; runsOnly?: boolean };
+  /** Set when a start needed a new Unity checkout while the drive was low: a typed wait liftLowDiskWaits ends. */
+  lowDiskWait?: { repo: string; holder: string; freeGb: number; limitGb: number; since: string };
   /** Steps a worker finished with stepDone (taskPatch.ts); a tests step finishes with testsReady instead. */
   stepsDone?: Array<{ step: number; title: string; kind?: WorkKind; summary: string; by: string; at: string }>;
   /** Harness-owned: the tests-to-implementation checkpoint on this card (testsCheckpoint.ts). */
-  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string; outcome?: 'restart' | 'no-restart'; /** The testsReady head it settled for: another head is unsettled (card 1183-2). */ head?: string; /** The assignee it settled for: a reassigned card is unsettled for the new assignee (card 1183). */ assignee?: string };
+  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string; outcome?: 'restart' | 'no-restart' | 'test-fix'; /** The testsReady head it settled for: another head is unsettled (card 1183-2). */ head?: string; /** The assignee it settled for: a reassigned card is unsettled for the new assignee (card 1183). */ assignee?: string };
   /** Short board project name ("WWR", "PokeCamp"); campTools VALID_PROJECTS. */
   project?: string;
   /** Files saved with the card, e.g. a hotkey snip's PNG, context and logs (snipCard.ts). */
@@ -447,6 +503,8 @@ export interface AgentMeta {
   isAssistant?: boolean;
   /** Spawned for direct assignment only: never enrolled in poolAssignment.workers. */
   directAssignOnly?: boolean;
+  /** Set on a worker a Boss spawn request created: ephemeral, so its pool enrollment is quiet (no notice). */
+  spawnRequest?: true;
   /** Pichu, the Boss's dispatcher lane (shared/bossLane.ts). Created by Camp, never pooled. */
   isDispatcher?: boolean;
 }
@@ -532,6 +590,8 @@ export interface WorkerContext {
   prior?: PriorAssignee;
   /** The card's branches whose commits are on neither `branch` nor the base. */
   otherBranches?: string[];
+  /** What the start line says about a ~/.claude copy: an earlier worker's unsent copy, or Lime's no. */
+  copyNote?: string;
   /** null when context-manifest.json could not be read: the worker runs on the core alone. */
   layer: KindLayer | null;
   /** Every user skill name, for Claude's skillOverrides. */
@@ -782,48 +842,7 @@ export function takeHandoff(agentDir: string): string | null {
   return text.trim() ? text : null;
 }
 
-/**
- * Strip secret-shaped substrings out of free text before it leaves the main
- * process (the handoff note redacts through it): a message body can quote a key,
- * paste a token, or echo a credential. The renderer holds ZERO redaction policy.
- *
- * Deliberately CONSERVATIVE: it matches known credential SHAPES (provider key
- * prefixes, JWTs, PEM private keys, bearer tokens) and sensitive key=value /
- * key: value assignments, then replaces the secret with `[redacted]`. It does
- * NOT blanket-redact on entropy, so operator-meaningful content the briefing
- * needs — git SHAs, agent ids, file paths, ordinary prose — survives intact.
- * Over-redaction (e.g. a non-secret `apikey:openai` ref) is acceptable; leaking
- * a real secret is not.
- *
- */
-export function redactSecrets(text: unknown): string {
-  if (typeof text !== 'string' || !text) return typeof text === 'string' ? text : '';
-  let s = text;
-  // 1. PEM private-key blocks (RSA/EC/OPENSSH/PGP — header through footer).
-  s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[redacted]');
-  // 2. JSON Web Tokens — three base64url segments separated by dots.
-  s = s.replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g, '[redacted]');
-  // 3. Known credential prefixes: OpenAI/Anthropic (sk-, sk-ant-), Slack
-  //    (xoxb/xoxp/xoxa/xoxr/xoxs-, xapp-), GitHub (ghp_/gho_/ghu_/ghs_/ghr_,
-  //    github_pat_), AWS access-key ids (AKIA…), Google API keys (AIza…).
-  s = s.replace(
-    /(?:sk-(?:ant-)?[A-Za-z0-9_-]{16,}|xox[bpaors]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|gh[posru]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,})/g,
-    '[redacted]'
-  );
-  // 4. Bearer tokens — keep the label, drop the credential.
-  s = s.replace(/\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [redacted]');
-  // 5. Sensitive key = value / key: value — keep the key name, drop the value.
-  //    An optional namespace prefix (aws_, gcp_, …) is folded into the captured
-  //    key so a LABELED secret survives the \b boundary: `aws_secret_access_key`
-  //    is all word chars, so a bare `\b(secret)\b` never sees it. Listing
-  //    secret_access_key / private_key alone is not enough — the prefix run is
-  //    what lets `aws_secret_access_key=…` (no AKIA shape on the value) redact.
-  s = s.replace(
-    /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?access[_-]?key|secret|token|password|passwd|pwd|access[_-]?token|refresh[_-]?token|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret|auth[_-]?token|bot[_-]?token|private[_-]?key))(\s*[:=]\s*)(["']?)[^\s"',}]{6,}\3/gi,
-    (_m, k) => `${k}=[redacted]`
-  );
-  return s;
-}
+export { redactSecrets };
 
 // ─── HiveManager ────────────────────────────────────────────────────────────
 
@@ -918,7 +937,7 @@ export interface MergeNotice { repo: string; branch: string; target: string; hea
 
 /** How a held done's missing piece reads in the card note the Boss sees (Boss note 12-07: tell the Boss of a held done). */
 
-export const PIECE_LABEL: Record<PieceHeldDone['piece'], string> = { tokens: 'typed tokens', testsReady: 'testsReady', typecheck: 'a commit that typechecks', typecheckRun: 'a typecheck run that finishes (the harness re-runs it)', symptomCheck: 'a symptom check' };
+export const PIECE_LABEL: Record<PieceHeldDone['piece'], string> = { tokens: 'typed tokens', testsReady: 'testsReady', typecheck: 'a commit that typechecks', typecheckRun: 'a typecheck run that finishes (the harness re-runs it)', symptomCheck: 'a symptom check', ruleCheck: 'the recorded rules its diff touches' };
 export const PIECE_HOLD_NOTE = 'Your done is held, not lost: the harness replays it itself when this lands, so send only this and no done again.';
 /** A done kept for the Boss's review of its head (card 2182): the card id it was held on. */
 export type ReviewHeldDone = HeldDone & { cardId: string };

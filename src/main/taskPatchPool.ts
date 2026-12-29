@@ -1,5 +1,6 @@
 /** Card 921: pool rules, red-on-base reopen and park planning; split out of taskPatch.ts, moves only. */
 
+import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
 import { isPinCard } from '../shared/smallLane';
 import { isCoverageCard, type StepsCard } from '../shared/cardSteps';
 import { headOnBranch, git as approvedGit } from './approvedMerge';
@@ -193,11 +194,11 @@ function pinReopen(card: { id: unknown }, run: RedOnBaseResult): RedOnBaseReopen
 }
 
 /** Card 2033: the refusal for a worker's testsReady whose new or changed tests all pass on the merge base's src. */
-export function notCatchingBugReason(run: RedOnBaseResult): string {
+export function notCatchingBugReason(run: RedOnBaseResult, engine: CampToolEngine): string {
   const reason = `testsReady refused: these tests do not catch the bug. Every new or changed test file (${run.files.join(', ')}) passes against the merge base's src, so none of them fails without your fix. Write a test that fails on the base, then send testsReady again. Run output (tail):\n${run.output}`;
   const landed = run.landed?.length ? `\nCommits on the base already name this card (${run.landed.join(', ')}): its fix may have landed while you worked. If so, do not rewrite the tests: send done saying "landed at ${run.landed[0]}" (the sha that landed it), and the harness routes it to the Boss as a close-as-landed, with no merge.` : '';
   if (!run.testsOnly) return `${reason}${landed}`;
-  return `${reason}${landed}\nYour diff changes only test files, so a pasted run is accepted in its place: send testsReady again with its evidence set to the run of these tests against the old code (failing, or hung and killed), or with your fix reverted, as text: finish_card's evidence field, or testsReady.evidence in a task patch.\nIf the red was a broken test and the product code is correct, send testsReady with "kind": "${TEST_FIX_KIND}" and "evidence" set to the new test's run against a mutation of the code it guards: the harness then checks that the old test fails on the base instead.`;
+  return `${reason}${landed}\nYour diff changes only test files, so a pasted run is accepted in its place: send testsReady again with its evidence set to the run of these tests against the old code (failing, or hung and killed), or with your fix reverted, as text: ${campToolCall('finish_card', engine)}'s evidence field, or testsReady.evidence in a task patch.\nIf the red was a broken test and the product code is correct, mail the Boss to turn the tests step off.`;
 }
 
 /** Card 912: testsReady declared at a head whose new tests already pass: name the red commit, or say to split the commit. */
@@ -227,16 +228,28 @@ function testFixNotRedReason(run: RedOnBaseResult): string {
   return `testsReady refused: a "${TEST_FIX_KIND}" testsReady says the old test was broken, but on the merge base ${old}, so there is no red old test to fix. Send an ordinary testsReady whose tests fail on the base, or change the stale test file the card is about.`;
 }
 
+/** Card task-20261228191334-819: the tests commit is the whole fix. A testsReady (still the card's, naming no uncovered step)
+ *  on a tests-only diff whose base run showed the old test red and the branch's tests not red: nothing is left to implement.
+ *  No kind is needed (the run derives it), except that a pin or coverage card's tests are never a fix. */
+export function testFixConfirmed(card: { testsReady?: unknown; lane?: unknown; kind?: unknown; steps?: unknown }, head: string, run: RedOnBaseResult | null): boolean {
+  const ready = card.testsReady;
+  if (!run || !isRaw(ready) || ready.head !== head || ready.then !== 'implement') return false;
+  if (ready.kind !== TEST_FIX_KIND && (isPinCard(card) || isCoverageCard(card as StepsCard))) return false;
+  if (Array.isArray(ready.uncovered) && ready.uncovered.length) return false;
+  return run.testsOnly && run.oldRed === true && !run.red;
+}
+
 /** Card 2033: the harness's reopen of a testsReady the base run refused: testsReady cleared (the tests step is open again) plus the reason for the worker. Null when the run is red or could not run, or the card moved on (done, or its testsReady is no longer `head`). Card 2060: a tests-only card's green run is accepted when its testsReady carries the worker's pasted evidence. */
-export function redOnBaseReopen(card: { id: unknown; status?: unknown; testsReady?: unknown; lane?: unknown; kind?: unknown; steps?: unknown }, head: string, run: RedOnBaseResult | null): RedOnBaseReopen | null {
+export function redOnBaseReopen(card: { id: unknown; status?: unknown; testsReady?: unknown; lane?: unknown; kind?: unknown; steps?: unknown }, head: string, run: RedOnBaseResult | null, engine: CampToolEngine): RedOnBaseReopen | null {
   if (!run || card.status === 'done') return null;
   const ready = card.testsReady;
   if (!isRaw(ready) || ready.head !== head) return null;
   if (isPinCard(card)) return pinReopen(card, run);
   if (isCoverageCard(card as StepsCard)) return run.red ? coverageRedReopen(card, run) : null;
   if (run.red) return run.greenAtHead ? greenAtHeadReopen(card, run.greenAtHead.redCommit) : null;
+  // oldRed is set only by a test-fix run, asked for or derived.
+  if (run.testsOnly && run.oldRed === true) return null;
   if (ready.kind === TEST_FIX_KIND && run.testsOnly) {
-    if (run.oldRed === true) return null;
     return {
       subject: `testsReady refused on ${String(card.id)}: the old test does not fail on the merge base`,
       dropReason: 'the old test passes on the merge base, so the test-fix testsReady was refused, and the harness could not clear it',
@@ -249,7 +262,7 @@ export function redOnBaseReopen(card: { id: unknown; status?: unknown; testsRead
     subject: `testsReady refused on ${String(card.id)}: these tests do not catch the bug`,
     dropReason: 'the tests pass on the merge base, so testsReady was refused, and the harness could not clear it',
     body: { id: String(card.id), testsReady: null, notesAppend: `testsReady cleared by the harness: these tests do not catch the bug (${run.files.join(', ')} pass on the merge base); the tests step is open again` },
-    reason: notCatchingBugReason(run),
+    reason: notCatchingBugReason(run, engine),
   };
 }
 

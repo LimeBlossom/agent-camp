@@ -1,12 +1,15 @@
 import { spawn } from 'node:child_process';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { loadavg } from 'node:os';
 import { join } from 'node:path';
-import { formatLeftovers, scanLeftovers, triageLeftovers, type ScanRoot } from './leftovers';
-import { SCRATCH_SCAN_DEPTH, formatReclaim, reclaimUnityCaches, runReclaim, runScratchHolding, vaultCitedScratchPaths, type CacheReport, type HoldingReport, type ReclaimReport } from './scratchReclaim';
+import { formatLeftovers, formatSessionWorktrees, scanLeftovers, triageLeftovers, type ScanRoot } from './leftovers';
+import { SCRATCH_SCAN_DEPTH, formatReclaim, reclaimUnityCaches, runReclaim, runScratchHolding, splitSessionLeftovers, unityCacheRoots, vaultCitedScratchPaths, type CacheReport, type HoldingReport, type ReclaimReport } from './scratchReclaim';
+import { heldWorkPaths } from './projectSwitches';
 import { agentStamp } from './agentTime';
 import { sweepTmpWorktrees } from './tmpWorktreeSweep';
 import { scratchWaits, type ScratchWaitSettings } from '../shared/scratchWaits';
+import { freeGbOf, lowDiskSettings, shortCacheWaits, type LowDiskSettings } from '../shared/lowDisk';
+import { freeBytesOn } from './lowDiskGuard';
 import { obsidianVaults } from './workspacePaths';
 import { formatStrayFiles, scanStrayFiles } from './strayFiles';
 
@@ -16,11 +19,15 @@ import { formatStrayFiles, scanStrayFiles } from './strayFiles';
 // where the jail proxy and every timer live (card 2421).
 
 export const STRAY_BASELINE_FILE = 'stray-baseline.json';
+/** In the hive root: every session worktree the sweep report's one line counts. */
+export const SESSION_WORKTREES_FILE = 'session-worktrees.md';
 
 /** A scan that has not finished by then is killed, and the standup says so in place of its section. */
 export const STANDUP_SCAN_TIMEOUT_MS = 15 * 60_000;
 
-export interface StandupScanInput { hiveRoot: string; registeredRepos: string[]; scratchRoot: string; home: string; strayDirs: string[]; scratchCleanup?: ScratchWaitSettings }
+export interface StandupScanInput { hiveRoot: string; registeredRepos: string[]; scratchRoot: string; home: string; strayDirs: string[]; scratchCleanup?: ScratchWaitSettings; lowDisk?: LowDiskSettings;
+  /** The low-disk guard's pass: the Unity cache step alone, with the short wait. */
+  cachesOnly?: boolean }
 /** `leftovers` is the tail section, `head` the scratch clean-up report, `cleanup` whether the tail lists something to act on now.
  *  `killed` is the standup problem line for a scan that was killed (killedProblem), null for one that finished. */
 export interface StandupScanResult { leftovers: string | null; cleanup: boolean; head: string | null; killed: string | null }
@@ -33,7 +40,7 @@ async function readJson<T>(p: string, fallback: T): Promise<T> {
 }
 
 /** Runs the whole scan in this process; the child calls it. Reads registry.json and tasks.json itself. */
-export async function scanForStandup(input: StandupScanInput, log: (row: LogRow) => void, progress: (p: StandupScanProgress) => void = () => {}): Promise<StandupScanResult> {
+export async function scanForStandup(input: StandupScanInput, log: (row: LogRow) => void, progress: (p: StandupScanProgress) => void = () => {}, readFree?: () => number): Promise<StandupScanResult> {
   const { hiveRoot, registeredRepos: registered, scratchRoot: scratch, home } = input;
   const registry = await readJson<{ agents?: Record<string, { name?: string; cwd?: string }> }>(join(hiveRoot, 'registry.json'), { agents: {} });
   const ledger = await readJson<{ tasks?: unknown[] }>(join(hiveRoot, 'tasks.json'), { tasks: [] });
@@ -46,6 +53,10 @@ export async function scanForStandup(input: StandupScanInput, log: (row: LogRow)
   try { copiesSinceMs = (await stat(hiveRoot)).birthtimeMs || undefined; } catch { /* lists every copy */ }
   const roots: ScanRoot[] = [...registered, join(home, 'src'), { path: scratch, depth: SCRATCH_SCAN_DEPTH }];
   const waits = scratchWaits(input.scratchCleanup);
+  const low = lowDiskSettings(input.lowDisk);
+  const freeGb = low.enabled ? freeGbOf(readFree ?? (() => freeBytesOn(scratch))) : null;
+  const cacheWaits = input.cachesOnly || (freeGb !== null && freeGb < low.cacheBelowGb) ? shortCacheWaits(input.scratchCleanup, low) : waits;
+  const sessionRoots = unityCacheRoots(input.scratchCleanup?.unityCacheRoots, home);
   let safeLeftovers = 0;
   const skipped: string[] = [];
   let caches: CacheReport | null = null;
@@ -66,25 +77,43 @@ export async function scanForStandup(input: StandupScanInput, log: (row: LogRow)
     at('freeing Unity caches');
     const citedFirst = readCited('Unity cache clean-up');
     try {
-      caches = citedFirst && await reclaimUnityCaches({ scratchRoot: scratch, hiveRoot, agents, cited: citedFirst, dryRun: false, nowMs: Date.now(), waits, log, onChange: (r) => { caches = r; send(); } });
+      caches = citedFirst && await reclaimUnityCaches({ scratchRoot: scratch, extraRoots: sessionRoots, hiveRoot, agents, cited: citedFirst, dryRun: false, nowMs: Date.now(), waits: cacheWaits, log, onChange: (r) => { caches = r; send(); } });
     } catch (e) {
       console.error('[standup] Unity cache clean-up', e);
       skipped.push(`Unity cache clean-up failed: ${String((e as Error).message ?? e)}.`);
     }
+    if (input.cachesOnly) return { head: headNow(), tail: null };
     const list = await scanLeftovers(roots, agentNames, { copiesSinceMs, tasks, agents, onPhase: at });
     const nowMs = Date.now();
     at('removing finished worktrees');
     // Read again: a note written during a long scan may cite a path the steps below would remove.
-    const cited = readCited('Finished worktree and idle scratch clean-up');
+    const vaultCited = readCited('Finished worktree and idle scratch clean-up');
+    const cited = vaultCited && [...vaultCited, ...heldWorkPaths(hiveRoot, tasks, scratch)];
     reclaim = cited && await runReclaim(list, { scratchRoot: scratch, hiveRoot, agents, tasks, cited, dryRun: false, nowMs, waits, log, onChange: (r) => { reclaim = r; send(); } });
     at('holding idle scratch');
     holding = cited && await runScratchHolding({ scratchRoot: scratch, hiveRoot, agentIds, agents, tasks, cited, dryRun: false, nowMs, log, onChange: (r) => { holding = r; send(); } });
     const removed = new Set([...(reclaim?.removed ?? []), ...(reclaim?.archived ?? [])].map((r) => r.path));
-    const rest = list.filter((l) => !removed.has(l.path));
-    safeLeftovers = triageLeftovers(rest, nowMs, waits.finishedMs).safe.length;
-    return { head: headNow(), tail: formatLeftovers(rest, home, nowMs, waits.finishedMs) };
+    let rest = list.filter((l) => !removed.has(l.path));
+    let sessionLine: string | null = null;
+    let sessionSafe = 0;
+    at('checking session worktrees');
+    try {
+      const { others, sessions } = await splitSessionLeftovers(sessionRoots, rest, agentNames, { copiesSinceMs, tasks, agents });
+      rest = others;
+      const file = join(hiveRoot, SESSION_WORKTREES_FILE);
+      const report = formatSessionWorktrees(sessions, home, file, nowMs, waits.finishedMs);
+      await writeFile(file, report.full);
+      sessionLine = report.line;
+      sessionSafe = triageLeftovers(sessions, nowMs, waits.finishedMs).safe.length;
+    } catch (e) {
+      console.error('[standup] session worktrees', e);
+      skipped.push(`Session worktree report failed: ${String((e as Error).message ?? e)}.`);
+    }
+    safeLeftovers = triageLeftovers(rest, nowMs, waits.finishedMs).safe.length + sessionSafe;
+    return { head: headNow(), tail: [formatLeftovers(rest, home, nowMs, waits.finishedMs), sessionLine].filter(Boolean).join('\n') || null };
   };
   const leftovers = cleanUp().catch((e) => { console.error('[standup] leftover scan', e); return { head: headNow(), tail: null }; });
+  if (input.cachesOnly) return { leftovers: null, cleanup: false, head: (await leftovers).head, killed: null };
   try { sweepTmpWorktrees({ log }); } catch (e) { console.error('[standup] tmp worktree sweep', e); }
   const baselineFile = join(hiveRoot, STRAY_BASELINE_FILE);
   const strays = scanStrayFiles(input.strayDirs, baselineFile, agentNames)
@@ -104,9 +133,23 @@ export function killedProblem(step: string, afterMs: number, atMs: number): stri
 /** Forks `script` (the standupScanChild build entry) as plain node and relays its log rows to `log`.
  *  A child killed by a signal or by STANDUP_SCAN_TIMEOUT_MS logs `standup-scan-killed` and resolves with `killed`
  *  set and the clean-up report it had reached as `head`. Rejects when the child cannot start or exits on its own without a result. */
-export function runStandupScanOffMain(
-  input: StandupScanInput, log: (row: LogRow) => void, opts: { script: string; execPath?: string; timeoutMs?: number }
-): Promise<StandupScanResult> {
+type ScanOptions = { script: string; execPath?: string; timeoutMs?: number };
+/** The scan child running now. One at a time: two would delete the same caches. */
+let scanning: Promise<unknown> | null = null;
+
+/** Waits for a running scan child, or with ifBusy 'skip' resolves null instead. */
+export function runStandupScanOffMain(input: StandupScanInput, log: (row: LogRow) => void, opts: ScanOptions & { ifBusy: 'skip' }): Promise<StandupScanResult | null>;
+export function runStandupScanOffMain(input: StandupScanInput, log: (row: LogRow) => void, opts: ScanOptions): Promise<StandupScanResult>;
+export async function runStandupScanOffMain(input: StandupScanInput, log: (row: LogRow) => void, opts: ScanOptions & { ifBusy?: 'skip' }): Promise<StandupScanResult | null> {
+  if (scanning && opts.ifBusy === 'skip') return null;
+  while (scanning) await scanning;
+  const run = forkScan(input, log, opts);
+  const slot = run.then(() => {}, () => {}).then(() => { scanning = null; });
+  scanning = slot;
+  return run;
+}
+
+function forkScan(input: StandupScanInput, log: (row: LogRow) => void, opts: ScanOptions): Promise<StandupScanResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(opts.execPath ?? process.execPath, [opts.script, JSON.stringify(input)], {
       stdio: ['ignore', 'ignore', 'inherit', 'ipc'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }

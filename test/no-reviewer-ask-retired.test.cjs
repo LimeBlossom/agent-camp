@@ -96,6 +96,18 @@ test('the Boss gets one mail, not two, when a held merge finds no reviewer', asy
   assert.equal(f.card('c1').review.stage, 'no-reviewer');
 });
 
+test('a refused merge that also needs a yes is not offered for a hand merge', async (t) => {
+  const f = await floor(t, [{ id: 'c1', assignee: 'w1', approvalRequired: true }]);
+  f.reviewerOff(true);
+  f.hive.holdForBoss('w1', 'god', { branch: 'w1/c1', cardId: 'c1' }, 'not merged', 'merge refused');
+  await f.hive.flushWrites();
+  const mail = f.hive.inbox('god').filter((m) => /c1/.test(m.subject));
+  assert.equal(mail.length, 1, JSON.stringify(mail.map((m) => m.subject)));
+  assert.match(mail[0].body, /No reviewer is live/);
+  assert.doesNotMatch(mail[0].body, /or merge it by hand/);
+  assert.match(mail[0].body, /do not merge it by hand before Lime's yes/);
+});
+
 const HELD = { repo: '/nowhere/repo', branch: 'w1/c1', target: 'main', worktree: '/nowhere/wt' };
 const HEAD = 'abcdef1234567890abcdef1234567890abcdef12';
 const branchOf = (f) => {
@@ -198,8 +210,9 @@ test('asks that do need Lime stay open', async (t) => {
   assert.equal(f.card('both').status, 'blocked');
 });
 
-test('a cut with no worker on record names the pool, not an empty worker', () => {
-  const hive = { patchTask: () => true, appendLog: () => {}, applyRework: () => ({ ok: true }) };
-  const line = answerPlayerTextHold.call(hive, { id: 'c1', playerTextHold: { q: 'Q', strings: ['x'] } }, 'Q', 'cut');
-  assert.match(line, /sent back to the pool\.$/);
+test('a cut with no worker on record still goes back for rework', () => {
+  const reworks = [];
+  const hive = { patchTask: () => true, appendLog: () => {}, applyRework: (_from, msg) => { reworks.push(msg); return { ok: true }; } };
+  answerPlayerTextHold.call(hive, { id: 'c1', playerTextHold: { strings: ['x'] } }, 'cut');
+  assert.deepEqual(reworks.map((m) => [m.rework, m.to]), [['c1', '']]);
 });

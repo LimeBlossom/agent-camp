@@ -140,6 +140,9 @@ export const BOSS_UNREAD_STALE_SEC = 60 * 60;
 export const AWAITING_MERGE_FRESH_MS = 60 * 60_000;
 
 export interface StandupProblemOptions {
+  /** Cards of a project that is off, and agents whose only mail is about them: neither is the Boss's problem. */
+  heldOff?: (card: unknown) => boolean;
+  mailHeld?: (agentId: string) => boolean;
   /** When the card's latest done reached the Boss (ms), from log.jsonl; undefined when none is on record. */
   lastDoneToBossAt?: (cardId: string) => number | undefined;
 }
@@ -191,11 +194,11 @@ export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec =
     const refused = a.jailRefused as { error?: unknown } | null | undefined;
     if (refused && typeof refused.error === 'string') { out.push(`${a.id as string}: sandbox refused spawn: ${refused.error}`); continue; }
     if (typeof a.breaker === 'string' && a.breaker !== 'healthy') out.push(`${a.id as string}: breaker ${a.breaker}${heldNote(a)}`);
-    else if (typeof a.inboxBacklog === 'number' && a.inboxBacklog > 0 && quiet(a)) out.push(`${a.id as string}: ${a.inboxBacklog} unread, quiet ${Math.round((a.lastActiveSecAgo as number) / 60)} min${heldNote(a)}`);
+    else if (typeof a.inboxBacklog === 'number' && a.inboxBacklog > 0 && quiet(a) && !opts.mailHeld?.(a.id as string)) out.push(`${a.id as string}: ${a.inboxBacklog} unread, quiet ${Math.round((a.lastActiveSecAgo as number) / 60)} min${heldNote(a)}`);
   }
   const stalledSeen = new Set<string>();
   for (const t of tasks) {
-    if (t.backloggedAt) continue;
+    if (t.backloggedAt || opts.heldOff?.(t)) continue;
     if (t.status !== 'done' && inReview(t) && !reviewMerged(t)) {
       if (latestHumanQAOpen(t)) continue;
       const doneAt = opts.lastDoneToBossAt?.(t.id as string);
@@ -236,7 +239,7 @@ export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec =
 
 /** Agents with an open doing/todo card and no session activity for `stallSec`, mapped
  *  to that card's id (a doing card wins over a todo one). Dormant, held (by hand or at a usage limit) and Boss rows never count. */
-export function stalledAgents(fleetRaw: unknown, tasksRaw: unknown, stallSec = STANDUP_STALL_SEC, now = Date.now()): Map<string, string> {
+export function stalledAgents(fleetRaw: unknown, tasksRaw: unknown, stallSec = STANDUP_STALL_SEC, now = Date.now(), heldOff?: (card: unknown) => boolean): Map<string, string> {
   const fleet = fleetRaw && typeof fleetRaw === 'object' && Array.isArray((fleetRaw as { agents?: unknown }).agents)
     ? (fleetRaw as { agents: FleetRow[] }).agents.filter((a) => a && typeof a.id === 'string') : [];
   const tasks = tasksRaw && typeof tasksRaw === 'object' && Array.isArray((tasksRaw as { tasks?: unknown }).tasks)
@@ -244,7 +247,7 @@ export function stalledAgents(fleetRaw: unknown, tasksRaw: unknown, stallSec = S
   const out = new Map<string, string>();
   for (const a of fleet) {
     if (a.isGod || a.dormant || a.onHold || typeof a.lastActiveSecAgo !== 'number' || a.lastActiveSecAgo <= stallSec || fleetLimitHold(a, now)) continue;
-    const mine = tasks.filter((t) => t && typeof t.id === 'string' && t.assignee === a.id && !t.backloggedAt && !isCardBlocked(t, tasks) && (t.status === 'doing' || t.status === 'todo'));
+    const mine = tasks.filter((t) => t && typeof t.id === 'string' && t.assignee === a.id && !t.backloggedAt && !heldOff?.(t) && !isCardBlocked(t, tasks) && (t.status === 'doing' || t.status === 'todo'));
     const card = mine.find((t) => t.status === 'doing') ?? mine[0];
     if (card) out.set(a.id as string, card.id as string);
   }

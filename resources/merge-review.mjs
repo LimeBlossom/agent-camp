@@ -24,6 +24,7 @@ const systemPrompt = 'You are a careful code reviewer. You can only read files (
   'For each: file:line, what breaks, how to reproduce. Number findings, most severe first. Say plainly if you find nothing. Be concise. ' +
   'End your answer with ONE fenced json block, exactly this shape: {"findings":[{"severity":"blocking","text":"file:line what breaks"}]}. ' +
   'severity is required on every finding: "blocking" (a correctness bug, a crash, data loss, or a test that does not test what it claims) or "non-blocking" (cosmetic, docs, minor coverage). ' +
+  'Add "noCodeChange": true to a blocking finding that needs no commit to settle (evidence, a card or brief fix). ' +
   'With nothing to report, emit {"findings":[]}.';
 const FINDINGS_SCHEMA = { type: 'object', additionalProperties: false, required: ['findings'], properties: { findings: { type: 'array', items: {
   type: 'object', additionalProperties: false, required: ['severity', 'text'],
@@ -31,7 +32,9 @@ const FINDINGS_SCHEMA = { type: 'object', additionalProperties: false, required:
     // Card 3437: a design review tags each finding's scope (see designReviewPrompt); a merge review leaves it out.
     scope: { enum: ['fix', 'new', 'outside'] },
     // A design review's blocking finding names the state and the wrong outcome; one without it is dropped as a nit.
-    scenario: { type: 'string' } } } } } };
+    scenario: { type: 'string' },
+    // A blocking finding settled without a commit, so its send-back lets the next done stay at the same head.
+    noCodeChange: { type: 'boolean' } } } } } };
 const diffPrompt = 'Review the change in .merge-review/COMMIT.diff. The working directory contains only changed files present at the merged head. ' +
   '.merge-review/CHANGED_FILES.txt lists changed paths, including deleted paths that have no file to read. ' +
   'Read every available changed file for context, then output your findings and a one-line verdict. ' +

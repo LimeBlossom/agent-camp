@@ -14,7 +14,7 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { askLime } = loadTs('src/main/campTools.ts');
-const { approvalAskBody } = loadTs('src/main/bossHoldRouting.ts');
+const { costMarker } = loadTs('src/main/askCost.ts');
 
 const ID = 'task-20261221132824-648';
 const TITLE = 'Grookey trims the wake prompt';
@@ -38,78 +38,64 @@ async function floor(t, extra = {}) {
     assert.ok(hive.patchTask(ID, p.patch));
   };
   const route = () => hive.routeReviewWait(ID, { cause: 'net-higher-hold', reason: 'net-higher tokens or measured prompt growth' });
-  return { hive, card, open, bossAsk, route };
+  const mails = () => hive.inbox('god').filter((m) => m.bossKind === 'approval-hold');
+  return { hive, card, open, bossAsk, route, mails };
 }
 
-test('the review-wait ask opens with a bold question naming the work, never the card id', async (t) => {
-  const { card, open, route } = await floor(t);
-  assert.equal(route(), 'lime');
-  const q = open()[0].q;
-  assert.ok(q.startsWith('**'), q);
-  assert.ok(q.includes(TITLE), 'names the work');
-  assert.ok(!q.startsWith(ID), 'never starts with the card id');
-  assert.match(q, /one extra wake per ask \+120/, 'states the cost from card.tokens');
-  assert.match(q, /\byes\b[^\n]*\b(send|route|review)/i, 'states what yes does');
-  assert.equal(card().review.by, 'lime');
+/** A harness ask as Camp posted it before the hand-off: it is still open on live ledgers. */
+const oldAsk = (tokens = TOKENS) => ({ q: `**${TITLE}: send it to a reviewer?**\n\nWhy it needs you: held.\n\nAnswer yes to send it to a reviewer.\n\n${costMarker(tokens)}`, answers: ['Yes', 'No'], askedAt: NOW, askedBy: 'harness' });
+const waiting = { humanQA: [oldAsk()], review: { by: 'lime', requestedAt: NOW, asks: 1 } };
+
+
+test('a review wait held for Lime goes to the Boss with the cost, and writes him no ask', async (t) => {
+  const { card, open, route, mails } = await floor(t);
+  assert.equal(route(), 'boss');
+  assert.equal(open().length, 0);
+  assert.equal(card().bossTriage?.waitingOn, 'boss');
+  assert.equal(mails().length, 1);
+  assert.match(mails()[0].body, /one extra wake per ask \+120/, 'states the cost from card.tokens');
 });
 
-test('the approval ask carries the same cost line', () => {
-  const body = approvalAskBody({ id: ID, title: TITLE, tokens: TOKENS }, { reason: 'net-higher tokens', netHigher: true });
-  assert.ok(body.humanQAAppend.q.startsWith('**'));
-  assert.match(body.humanQAAppend.q, /one extra wake per ask \+120/);
-});
-
-test('a cost change rewrites the open harness ask; an unchanged cost keeps one ask', async (t) => {
-  const { hive, card, open, route } = await floor(t);
+test('a cost change mails the Boss again; an unchanged cost mails once', async (t) => {
+  const { hive, open, route, mails } = await floor(t);
   route();
   route();
-  assert.equal(open().length, 1, 'unchanged cost: still one open ask');
+  assert.equal(mails().length, 1, 'unchanged cost: one mail');
   hive.patchTask(ID, { tokens: GROWN });
   route();
-  assert.equal(open().length, 1);
-  assert.match(open()[0].q, /two extra wakes per ask \+900/);
-  assert.ok(!/\+120/.test(open()[0].q));
-  const old = card().humanQA.find((e) => /\+120/.test(e.q));
-  assert.ok(old.dismissedAt, 'the old ask is dismissed');
+  assert.equal(mails().length, 2);
+  assert.ok(mails().some((m) => /two extra wakes per ask \+900/.test(m.body)));
+  assert.equal(open().length, 0);
 });
 
-test('a Boss ask over the harness ask lands; a later router pass leaves it untouched', async (t) => {
-  const { hive, card, open, bossAsk, route } = await floor(t);
+test('a Boss ask after the hand-off is left untouched by a later router pass', async (t) => {
+  const { open, bossAsk, route } = await floor(t);
   route();
   bossAsk('**Ship the wake trim anyway?**');
-  assert.equal(open().length, 1);
-  assert.equal(open()[0].q, '**Ship the wake trim anyway?**');
-  assert.ok(card().humanQA.find((e) => /review wait|costKey/.test(e.q)).dismissedAt, 'the harness ask is dismissed');
-  hive.patchTask(ID, { tokens: GROWN });
   route();
-  assert.equal(open().length, 1, 'no harness ask is written over the Boss ask');
-  assert.equal(open()[0].q, '**Ship the wake trim anyway?**');
+  assert.deepEqual(open().map((e) => e.q), ['**Ship the wake trim anyway?**']);
 });
 
-test('withdraw dismisses the new-format ask and a legacy id-prefixed ask', async (t) => {
-  const a = await floor(t);
-  a.route();
+test('withdraw dismisses an old cost-marked ask and a legacy id-prefixed ask', async (t) => {
+  const a = await floor(t, waiting);
   a.hive.clearReviewWait(ID);
-  assert.equal(a.open().length, 0, 'new-format ask withdrawn');
+  assert.equal(a.open().length, 0, 'cost-marked ask withdrawn');
   const b = await floor(t, { humanQA: [{ q: `${ID} review wait: old reason\n\nAnswer yes to send it to a reviewer`, answers: ['Yes', 'No'], askedAt: NOW }], review: { by: 'lime', requestedAt: NOW, asks: 1 } });
   b.hive.clearReviewWait(ID);
   assert.equal(b.open().length, 0, 'legacy ask withdrawn');
 });
 
-test('a Yes on an ask whose cost changed is not routed as yes; the ask is refreshed', async (t) => {
-  const { hive, card, open, route } = await floor(t);
-  route();
+test('a Yes on an old ask whose cost changed is not routed as yes; the Boss gets the card', async (t) => {
+  const { hive, card, open, mails } = await floor(t, waiting);
   hive.patchTask(ID, { tokens: GROWN, humanQA: card().humanQA.map((e) => ({ ...e, a: 'Yes', answeredAt: '2026-12-21T15:30:00.000Z' })) });
   hive.revalidateReviewWait(ID, 'lime-answered');
   assert.notEqual(card().review?.cause, 'lime-answered');
-  assert.equal(open().length, 1, 'a fresh ask with the new cost is open');
-  assert.match(open()[0].q, /\+900/);
+  assert.equal(open().length, 0, 'no fresh ask from Camp');
+  assert.ok(mails().some((m) => /\+900/.test(m.body)));
 });
 
-test('Yes/No labels stay so a plain yes still routes (card 656)', async (t) => {
-  const { hive, card, route } = await floor(t);
-  route();
-  assert.deepEqual(card().humanQA[0].answers, ['Yes', 'No']);
+test('a plain yes on an old Yes/No ask still routes (card 656)', async (t) => {
+  const { hive, card } = await floor(t, waiting);
   hive.patchTask(ID, { humanQA: card().humanQA.map((e) => ({ ...e, a: 'Yes', answeredAt: '2026-12-21T15:30:00.000Z' })) });
   assert.notEqual(hive.revalidateReviewWait(ID, 'lime-answered'), 'kept');
 });
@@ -130,8 +116,7 @@ test('a Boss append on a superseded card is refused with a reason (plan and ask 
 });
 
 test('a Boss append over an open harness ask lands through the task-patch path and dismisses it', async (t) => {
-  const { hive, card, open, route } = await floor(t);
-  route();
+  const { hive, card, open } = await floor(t, waiting);
   const r = hive.applyTaskMessage('god', 'task-patch', { id: ID, humanQAAppend: { q: '**Ship the title screen anyway?**', answers: ['Yes', 'No'] } });
   assert.equal(r.ok, true, r.reason);
   assert.equal(open().length, 1);
@@ -161,63 +146,29 @@ test('a task-patch sent as a JSON string whose ask the ledger did not keep is ok
   assert.equal((card().humanQA ?? []).length, before);
 });
 
-test('first-time creation: no open ask yet, the helper writes one with a costKey marker', async (t) => {
-  const { open, route } = await floor(t);
+test('first-time hand-off writes no ask and no costKey marker', async (t) => {
+  const { card, route } = await floor(t);
   route();
-  assert.match(open()[0].q, /costKey:/);
+  assert.doesNotMatch(JSON.stringify(card().humanQA ?? []), /costKey:/);
 });
 
-test('refresh skips when the human answered before it ran', async (t) => {
-  const a = await floor(t);
-  a.route();
-  a.hive.patchTask(ID, { humanQA: a.card().humanQA.map((e) => ({ ...e, a: 'No', answeredAt: NOW })), tokens: GROWN });
-  assert.equal(a.hive.refreshReviewWaitAsk(ID).wrote, false);
-  assert.equal(a.open().length, 0);
-});
+for (const [name, patch] of [
+  ['the human answered', { humanQA: [{ ...oldAsk(), a: 'No', answeredAt: NOW }] }],
+  ['the card closed', { status: 'done' }],
+  ['the card is no longer waiting on lime', { review: undefined }]
+]) {
+  test('a cost change writes no ask after ' + name, async (t) => {
+    const { hive, card, open, route } = await floor(t, waiting);
+    hive.patchTask(ID, { ...patch, tokens: GROWN });
+    const before = (card().humanQA ?? []).length;
+    route();
+    assert.equal((card().humanQA ?? []).length, before);
+    assert.ok(open().length <= 1, 'the old ask is not rewritten');
+  });
+}
 
-test('refresh skips when the ask was withdrawn on a closed card', async (t) => {
-  const b = await floor(t);
-  b.route();
-  b.hive.patchTask(ID, { status: 'done', tokens: GROWN });
-  b.hive.clearReviewWait(ID);
-  assert.equal(b.hive.refreshReviewWaitAsk(ID).wrote, false);
-  assert.equal(b.open().length, 0);
-});
-
-test('refresh skips when the card is no longer waiting on lime', async (t) => {
-  const c = await floor(t);
-  c.route();
-  c.hive.patchTask(ID, { review: undefined, tokens: GROWN });
-  assert.equal(c.hive.refreshReviewWaitAsk(ID).wrote, false);
-  assert.equal(c.open().length, 1, 'the old ask is not rewritten');
-});
-
-test('refresh leaves a Boss ask appended after the snapshot', async (t) => {
-  const d = await floor(t);
+test('a card tokens adds holding $$ and $& stays literal in the Boss mail', async (t) => {
+  const d = await floor(t, { tokens: { ...TOKENS, adds: 'saves $$5 $&' } });
   d.route();
-  d.bossAsk('**Ship the wake trim anyway?**');
-  d.hive.patchTask(ID, { tokens: GROWN });
-  assert.equal(d.hive.refreshReviewWaitAsk(ID).wrote, false);
-  assert.equal(d.open().length, 1);
-  assert.equal(d.open()[0].q, '**Ship the wake trim anyway?**');
-});
-
-test('refresh with an unchanged costKey writes nothing', async (t) => {
-  const e = await floor(t);
-  e.route();
-  assert.equal(e.hive.refreshReviewWaitAsk(ID).wrote, false, 'unchanged costKey: no write');
-  assert.equal(e.open().length, 1);
-});
-
-test('a card tokens adds holding $$ and $& stays literal in the ask text and costKey', async (t) => {
-  const { askCostKey, costKey } = loadTs('src/main/askCost.ts');
-  const tokens = { ...TOKENS, adds: 'saves $$5 $&' };
-  const d = await floor(t, { tokens });
-  d.route();
-  const q = d.open()[0].q;
-  assert.ok(q.includes('saves $$5 $&'), q);
-  assert.equal(askCostKey(q), costKey(tokens));
-  d.hive.patchTask(ID, { tokens: { ...tokens, adds: 'saves $$6 $&' } });
-  assert.equal(d.hive.refreshReviewWaitAsk(ID).wrote, true);
-  assert.ok(d.open()[0].q.includes('saves $$6 $&'), d.open()[0].q);
+  assert.ok(d.mails()[0].body.includes('saves $$5 $&'), d.mails()[0].body);
 });

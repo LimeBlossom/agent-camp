@@ -85,6 +85,7 @@ test('renderer honors parked result and preserves queued-message/draft guards', 
 
 test('setCardPatchGate card-start-refused guarantees fresh-session close on idle even after prior close refusals', () => {
   const { TodoNudger, openCards, cardStartRefusal } = loadTs('src/main/todoNudge.ts');
+  const { campToolEngine } = loadTs('src/shared/campToolCall.ts');
   const source = indexSource();
   const start = source.indexOf('hive.setCardPatchGate(');
   const snippet = source.slice(start, source.indexOf('\n});', start) + 4);
@@ -122,12 +123,15 @@ test('setCardPatchGate card-start-refused guarantees fresh-session close on idle
     hive: {
       setCardPatchGate: (fn) => { gate = fn; },
       offerCards: (_id, cards) => ({ cards }),
-      appendLog: (entry) => logs.push(entry)
+      heldOff: () => false,
+      appendLog: (entry) => logs.push(entry),
+      agentProvider: () => 'claude'
     },
     todoNudgeFacts: facts,
     todoNudger,
     openCards,
     cardStartRefusal,
+    campToolEngine,
     tasksOf: (l) => l,
     restartPendingRefusal, restartPending: restartPendingOff,
     mergeOnlyOn: () => false

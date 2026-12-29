@@ -48,6 +48,7 @@ const gatedMerge = (msg) => handleHarnessFfMerge('w1', msg, helperCards, {
   // the review gate. This stub has no tree to render, so nothing is measured and the card's approvalRequired holds the merge.
   git: (repo, args) => {
     if (args[0] === 'rev-parse' && args.includes(`refs/heads/${branch}^{commit}`)) return { status: 0, stdout: '837b2374b837b2374b837b2374b837b2374b837b\n', stderr: '' };
+    if (args[0] === 'for-each-ref') return { status: 0, stdout: '', stderr: '' }; // the target follows no upstream
     if (args[0] === 'merge-base' && args[2] === `refs/heads/${branch}`) return { status: 0, stdout: 'b45e0a1c2d3e4f5061728394a5b6c7d8e9f0a1b2\n', stderr: '' };
     if (args[0] === 'ls-tree' || args[0] === 'diff') return { status: 128, stdout: '', stderr: 'fatal: not a tree object' };
     return assert.fail(`unexpected git call in ${repo}: ${args.join(' ')}`);

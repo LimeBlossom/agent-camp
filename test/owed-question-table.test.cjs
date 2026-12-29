@@ -5,3 +5,4 @@
 const { existingAskCases } = require('../test-support/owed-question-table-fixture.cjs');
 
 existingAskCases((closer) => closer !== 'harness merge');
+existingAskCases((closer) => closer !== 'harness merge');

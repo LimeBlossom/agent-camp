@@ -3,6 +3,7 @@
 // head and sender, until the merge closes the card or a revoke drops it. Nothing is stored on the card, so a restart
 // re-measures.
 
+import { cardBase } from './cardRange';
 import { needsLimeApproval } from './harnessFfMerge';
 import { branchOnlyRecorded } from './harnessFfMergeRepo';
 import { owedFindingsOf } from './reviewVerdicts';
@@ -48,10 +49,7 @@ function measure(this: HiveManager, card: HiveTask, msg: HiveMessage): Measured 
   if (branchOnlyRecorded(card, msg, info.branch)) return { fail: 'only an earlier done names the branch' };
   const { repo, branch, head, target } = info;
   const read: SizeSkipRead = this.sizeSkipDeps.read ?? ((_k, run) => run());
-  const base = read('merge-base', () => {
-    const r = this.gitRead(repo, ['merge-base', target, head]);
-    return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : undefined;
-  });
+  const base = read('merge-base', () => cardBase(repo, target, head, (cwd, args) => this.gitRead(cwd, args)) ?? undefined);
   if (!base) return { fail: 'the merge-base read failed' };
   const text = read('diff', () => {
     const r = this.gitRead(repo, ['diff', '--numstat', '--summary', '--no-renames', base, head]);

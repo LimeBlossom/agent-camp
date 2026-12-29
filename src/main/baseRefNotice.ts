@@ -1,6 +1,8 @@
 /** Card 3986: the worker jail pins every project's base ref read-only, so git's own refusal (a lock or rename
  *  error on refs/heads/<base>) says nothing about why. This turns that refusal into a line naming the route. */
 
+import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
+
 const REF_ERROR = /cannot (?:lock|update|delete) ref|update_ref failed|failed to update ref|unable to (?:create|write|update|delete|append)|could not delete|Read-only file system|Device or resource busy|Permission denied/i;
 
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -31,9 +33,9 @@ export function refusedBases(output: unknown, bases: readonly string[]): string[
 }
 
 /** The context line for a worker whose git write to a base was refused, or null. */
-export function baseRefNotice(output: unknown, bases: readonly string[]): string | null {
+export function baseRefNotice(output: unknown, bases: readonly string[], engine: CampToolEngine): string | null {
   const hit = refusedBases(output, bases);
   if (!hit.length) return null;
   const names = hit.map((b) => `\`${b}\``).join(', ');
-  return `The worker sandbox keeps ${names} read-only: Camp's merge tool advances a project's base after the gate passes, and nothing inside the sandbox can. Commit on your own card branch and call finish_card; do not retry the base update.`;
+  return `The worker sandbox keeps ${names} read-only: Camp's merge tool advances a project's base after the gate passes, and nothing inside the sandbox can. Commit on your own card branch and call ${campToolCall('finish_card', engine)}; do not retry the base update.`;
 }

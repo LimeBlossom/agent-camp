@@ -30,6 +30,7 @@
 
 import { classifyHook } from './workerWake';
 import { taskPatchHowTo } from './taskPatch';
+import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
 import { inReview } from './mergeNote';
 import { isCompactionCommand } from '../shared/providerAutomation';
 import { openCards, sortOpenCards } from '../shared/openCards';
@@ -104,6 +105,8 @@ export interface TodoNudgeFacts {
   heldCards?: NudgeCard[];
   /** May be closed and woken fresh: not keep-running, not a spawn-request worker. */
   canClose?: boolean;
+  /** The agent's testsReady is being checked: no close and no nudge until the checkpoint has run. */
+  awaitingCheck?: boolean;
   /** The session's card left the agent and the next one starts in another folder (hive.sessionStranded). */
   stranded?: boolean;
   /** Opted-in resident worker: stays on one PTY across idle and card boundaries. */
@@ -174,7 +177,7 @@ export function cardSetKey(cards: readonly NudgeCard[]): string {
 
 /** A card left waiting in todo or doing keeps its worker nudged, and a doing one stops the restart onto the next card.
  *  A park (task-patch waitingOn, card 2400) takes it out of the worker's open cards until the wait ends. */
-export const WAITING_CARD_LINE = 'If a card cannot move until something outside you happens, do not leave it todo or doing: park it, and the harness brings it back when the wait ends. With patch_my_card park the card: for a Camp restart {"id":"<card-id>","waitingOn":{"kind":"restart","why":"<what the restart brings>"}}; for another card use "kind":"card" with "id" naming that card; for a date use "kind":"date" with "until" an ISO time that names its zone (2026-12-09T15:00:00Z). If it waits on a pick from Lime, message boss the decision in one or two sentences instead, so it reaches the ASK ME board. The harness then moves you to your next card.';
+export const waitingCardLine = (engine: CampToolEngine): string => `If a card cannot move until something outside you happens, do not leave it todo or doing: park it, and the harness brings it back when the wait ends. With ${campToolCall('patch_my_card', engine)} park the card: for a Camp restart {"id":"<card-id>","waitingOn":{"kind":"restart","why":"<what the restart brings>"}}; for another card use "kind":"card" with "id" naming that card; for a date use "kind":"date" with "until" an ISO time that names its zone (2026-12-09T15:00:00Z). If it waits on a pick from Lime, message boss the decision in one or two sentences instead, so it reaches the ASK ME board. The harness then moves you to your next card.`;
 
 /** Card 2401: a refusal the worker cannot get past goes to the Boss instead of waiting for the next nudge. */
 export const HARNESS_REFUSED_LINE = 'If the harness refuses something your instructions told you to do, or you cannot move a card and nothing you do will change that, message boss with what you tried and the refusal instead of waiting for the next nudge.';
@@ -184,9 +187,9 @@ export const NEXT_CARD_CLAIM = 'Once you finish or park a card, end your turn: e
 export const CARD_START_CLAIM = 'Setting that next card to "doing" yourself is refused.';
 
 /** The refusal of a card start that needs a fresh session. A doing card the worker keeps would stop that restart for good, so it is named. */
-export function cardStartRefusal(cardId: string, doing: readonly string[]): string {
+export function cardStartRefusal(cardId: string, doing: readonly string[], engine: CampToolEngine): string {
   const hold = doing.length
-    ? ` The harness cannot restart you while you hold cards in doing: ${doing.map((id) => `\`${id}\``).join(', ')}. For each: call finish_card if it is finished, or park it with patch_my_card waitingOn {"kind":"restart","why":"<what the restart brings>"} (or "kind":"card" with "id", or "kind":"date" with "until"); if it waits on Lime, message boss the decision. Then end your turn.`
+    ? ` The harness cannot restart you while you hold cards in doing: ${doing.map((id) => `\`${id}\``).join(', ')}. For each: call ${campToolCall('finish_card', engine)} if it is finished, or park it with ${campToolCall('patch_my_card', engine)} waitingOn {"kind":"restart","why":"<what the restart brings>"} (or "kind":"card" with "id", or "kind":"date" with "until"); if it waits on Lime, message boss the decision. Then end your turn.`
     : ' End your turn.';
   return `${cardId} starts in a fresh session. Do not work on it here.${hold} The harness closes this session and starts you fresh on ${cardId}. If you are reading this in that fresh session, ignore it.`;
 }
@@ -201,8 +204,9 @@ const clip = (s: string | undefined, n: number): string => {
 export function todoNudgeText(
   cards: readonly NudgeCard[],
   outboxDir: string,
-  opts?: { resident?: boolean; workdir?: string; branch?: string; branchNote?: string; lostSend?: string }
+  opts: { engine: CampToolEngine; resident?: boolean; workdir?: string; branch?: string; branchNote?: string; lostSend?: string }
 ): string {
+  const engine = opts?.engine;
   const list = cards.slice(0, MAX_LISTED).map((c) => `- \`${c.id}\` (${c.status}): ${clip(c.title, 120)}`);
   if (cards.length > MAX_LISTED) list.push(`- and ${cards.length - MAX_LISTED} more in your my-tasks.md.`);
   const workspaceLine = opts?.workdir
@@ -218,11 +222,11 @@ export function todoNudgeText(
     ...workspaceLine,
     ...(opts?.branchNote ? [opts.branchNote] : []),
     'Start the first one now (continue it if it is "doing"); set a card to "doing" when you start it.',
-    WAITING_CARD_LINE,
+    waitingCardLine(engine),
     HARNESS_REFUSED_LINE,
-    'If a card is finished, call finish_card (do not set status "blocked"; the harness runs merge review, then merges it).',
+    `If a card is finished, call ${campToolCall('finish_card', engine)} (do not set status "blocked"; the harness runs merge review, then merges it).`,
     sessionLine,
-    taskPatchHowTo(),
+    taskPatchHowTo(engine),
   ].join('\n');
 }
 
@@ -230,6 +234,7 @@ export async function deliverResidentTodoNudge(deps: {
   agentId: string;
   cards: readonly NudgeCard[];
   outboxDir: string;
+  engine: CampToolEngine;
   prepareCard: () => Promise<{ ok: boolean; cwd?: string; branch?: string; branchNote?: string; error?: string }>;
   isAliveAndIdle: () => boolean;
   jailAllowsCwd?: (cwd: string) => boolean;
@@ -244,6 +249,7 @@ export async function deliverResidentTodoNudge(deps: {
     return false;
   }
   const text = todoNudgeText(deps.cards, deps.outboxDir, {
+    engine: deps.engine,
     resident: true,
     workdir: prep.cwd,
     branch: prep.branch,
@@ -563,7 +569,7 @@ export class TodoNudger {
   }
 
   shouldClose(agentId: string, f = this.deps.facts(agentId)): boolean {
-    if (f.resident) return false;
+    if (f.resident || f.awaitingCheck) return false;
     return this.startingNew(agentId, f) || this.finished(agentId, f);
   }
 
@@ -675,6 +681,8 @@ export class TodoNudger {
   private check(agentId: string, closeOnly: boolean): void {
     const f = this.facts(agentId);
     if (!f.eligible) return;
+    // The check's end sends no turn event of its own, so look again.
+    if (f.awaitingCheck) { this.scheduleNudgeRetry(agentId); return; }
     const closeAllowed = !f.resident && !!f.canClose && !!this.deps.close;
     const startingNew = this.startingNew(agentId, f);
     const closeDue = !f.resident && (startingNew || this.finished(agentId, f));

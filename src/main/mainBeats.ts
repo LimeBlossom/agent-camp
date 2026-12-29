@@ -50,8 +50,8 @@ export const STANDUP_MARK_KV_KEY = 'missions.opsStandup.lastDelivered';
 export function sendOpsStandup(m: ScheduledMission): void {
   const hiveRoot = hive.root();
   if (!hiveRoot) { sendOpsStandupWith(m, null, false, null); return; }
-  const { registeredRepos = [], scratchCleanup } = readConfig();
-  const input = { hiveRoot, registeredRepos, scratchRoot: hiveScratchRoot(), home: homedir(), strayDirs: strayWatchDirs(), scratchCleanup };
+  const { registeredRepos = [], scratchCleanup, lowDisk } = readConfig();
+  const input = { hiveRoot, registeredRepos, scratchRoot: hiveScratchRoot(), home: homedir(), strayDirs: strayWatchDirs(), scratchCleanup, lowDisk };
   const log = (e: Record<string, unknown>): void => { try { hive.appendLog(e); } catch { /* best-effort */ } };
   void runStandupScanOffMain(input, log, { script: join(__dirname, 'standupScanChild.js') }).then(
     (r) => sendOpsStandupWith(m, r.leftovers, r.cleanup, r.head, r.killed),
@@ -97,7 +97,7 @@ export function sendOpsStandupWith(m: ScheduledMission, leftovers: string | null
     exhausted: () => Object.keys(exhaustedEngines()),
     problems: () => [
       ...(killed ? [killed] : []),
-      ...standupProblems(hive.fleet(), hive.tasks(), liveTimings().stallAfterMs / 1000, Date.now(), unityBroker.activeRuns(), { lastDoneToBossAt: (id) => doneAt.get(id) })
+      ...standupProblems(hive.fleet(), hive.tasks(), liveTimings().stallAfterMs / 1000, Date.now(), unityBroker.activeRuns(), { lastDoneToBossAt: (id) => doneAt.get(id), heldOff: (c) => hive.heldOff(c), mailHeld: (id) => !hive.wakingInbox(id).length && hive.inbox(id).length > 0 })
     ],
     // Card 2396: the sweep is the harness's; on a quiet floor runOpsStandup sends a report the Boss has not had as one digest line.
     ...standupSweepDeps({ label: m.label, godId, head, leftovers, cleanup, send: (msg) => hive.send(msg, 'scheduler') }),

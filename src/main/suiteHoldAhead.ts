@@ -9,6 +9,7 @@ import { tipOf } from './hiveSuiteLanding';
 import type { HiveManager } from './hive';
 import type { HiveMessage, HiveTask } from './hiveTypes';
 import { symptomHoldReason } from './symptomHold';
+import { campToolEngine } from '../shared/campToolCall';
 
 type SuiteJob = HiveManager['campSuiteJobs'][number];
 export type HoldAheadStage = 'before-run' | 'batch' | 'after-rebase';
@@ -29,12 +30,14 @@ export async function holdAheadReason(hive: HiveManager, job: SuiteJob): Promise
   try {
     const card = hive.cardRecord(cardId) as HiveTask | null;
     if (!card || card.status === 'done') return undefined;
-    const godId = hive.registry().godId ?? 'god';
+    const { agents, godId: boss } = hive.registry();
+    const godId = boss ?? 'god';
+    const engine = campToolEngine(agents[agentId ?? card.assignee ?? '']?.provider);
     const ledger = hive.readLedger() ?? [];
     const probe = { act: 'done', to: godId, subject: '', cardId };
-    const untested = agentId ? doneTestsReadyRefusal(agentId, probe, ledger, (to) => isBossMailTarget(to, godId), []) : undefined;
+    const untested = agentId ? doneTestsReadyRefusal(agentId, probe, ledger, (to) => isBossMailTarget(to, godId), [], engine) : undefined;
     const unread = agentId && card.reworkUnread?.for === agentId ? `card ${cardId}: ${card.reworkUnread.by} sent it back and this session has not read that` : undefined;
-    const held = unread ?? untested?.reason ?? symptomHoldReason(hive, card);
+    const held = unread ?? untested?.reason ?? symptomHoldReason(hive, card, engine);
     const sender = agentId ?? card.assignee;
     if (held || !job.repo || !sender) return held;
     const merge = await hive.ffMergeOffMain(sender, queuedDone(hive, full, cardId, sender), ledger, false, undefined, true);

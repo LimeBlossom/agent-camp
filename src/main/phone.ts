@@ -12,6 +12,7 @@
 import { reviewWaitView } from '../shared/reviewWait';
 import { resultsFeed } from '../shared/resultsFeed';
 import { cardColumnsOf } from '../shared/waitingOn';
+import { askPriority, sortAsksByPriority } from '../shared/askPriority';
 import { awaitingCloseCounts } from '../shared/awaitingClose';
 import { isCardOrigin, type CardOrigin } from '../shared/cardOrigin';
 import { cardRelationLines } from '../shared/cardRelations';
@@ -31,6 +32,7 @@ import type { MergeProgressSnapshot } from '../shared/mergeProgress';
 import type { RestartPendingKind, RestartPendingState } from './restartPending';
 import { brandTitle } from './themePacks';
 import type { ProjectFocusState } from './projectFocus';
+import type { ProjectSwitchState } from '../shared/projectSwitches';
 import { DEFAULT_TASKS_VIEW, POOL_ASSIGNEE, loadTasksView, viewTasks, waitingOn, type TasksView, type WaitingOn } from '../shared/tasksFilter';
 import { priorityError, priorityLevel, readPriority, type TaskPriority } from '../shared/taskPriority';
 import { shownDifficulty } from '../shared/difficulty';
@@ -67,7 +69,7 @@ interface PublishedAgent {
   model?: string | null; liveModel?: string | null; usage7dLine?: string;
   character?: string; cwd?: string; recentAssistantText?: string; recentTextTs?: number;
 }
-interface QA { q?: string; a?: string; askedAt?: string; answeredAt?: string; dismissedAt?: string; secret?: string }
+interface QA { q?: string; a?: string; askedAt?: string; answeredAt?: string; dismissedAt?: string; secret?: string; configChange?: { diff: string } }
 
 /** What a secret ask's card entry records in place of the value. */
 const SECRET_SAVED = 'Saved';
@@ -165,6 +167,9 @@ export interface PhoneDeps {
   projectFocus?: () => ProjectFocusState | null;
   /** Changes the focus the way the desktop title bar does (null clears it). */
   setProjectFocus?: (project: unknown) => { ok: boolean; error?: string };
+  /** The on/off switch per project, and one change to it, as the desktop title bar makes. */
+  projectSwitches?: () => ProjectSwitchState | null;
+  setProjectSwitch?: (change: unknown) => { ok: boolean; error?: string };
   /** Live and surviving orphaned background jobs per agent (card 2282 + card 2339). */
   agentJobs?: () => Record<string, AgentJob[]>;
   /** Latest runaway-guard kill notice for an agent, if any (card 2339). */
@@ -321,6 +326,10 @@ function realProject(deps: PhoneDeps, t: { project?: unknown }): string {
   return !real?.length || real.includes(t.project) ? t.project : '';
 }
 
+/** The diff to offer behind "Show the code"; an older ask already has it in the question. */
+const askCode = (e: { q?: unknown; configChange?: { diff: string } }): { code?: string } =>
+  e.configChange && !String(e.q).includes(e.configChange.diff.trimEnd()) ? { code: e.configChange.diff } : {};
+
 export function phoneSnapshot(deps: PhoneDeps, build: string, view: TasksView = DEFAULT_TASKS_VIEW) {
   const st = deps.state() as { agents?: PublishedAgent[]; restorableAgents?: PublishedAgent[] } | null;
   const tasks = taskList(deps.tasks());
@@ -391,14 +400,21 @@ export function phoneSnapshot(deps: PhoneDeps, build: string, view: TasksView = 
     .filter((a) => !a.isGod && !agents.some((l) => l.id === a.id))
     .map((a) => ({ id: a.id, name: a.name }));
   // Every open ask, oldest first within a card, each with its own askedAt.
-  const asks = tasks
-    .filter((t) => t.status !== 'done' && !isBacklogged(t))
+  const waitingCards = tasks.filter((t) => t.status !== 'done' && !isBacklogged(t) && openQuestion(t));
+  // Card 658's order and score, computed here over the whole board (the blocked count needs it). The order
+  // goes beside the rows, not in them, so a card that moves keeps its node on the page.
+  const nowMs = Date.now();
+  const askOrder = sortAsksByPriority(waitingCards, tasks, nowMs, openQuestion).map((t) => t.id);
+  const asks = waitingCards
     .flatMap((t) => {
+      const { score, breakdown } = askPriority(t, openQuestion(t), tasks, nowMs);
       const relations = cardRelationLines(t, tasks);
       const difficulty = shownDifficulty(t);
       return openQuestions(t).map((e) => ({
-        id: t.id, title: t.title ?? '', assignee: t.assignee ?? '', project: realProject(deps, t), q: e.q as string, askedAt: e.askedAt,
+        id: t.id, title: t.title ?? '', assignee: t.assignee ?? '', project: realProject(deps, t), q: e.q as string, askedAt: e.askedAt, prio: { score, breakdown },
         ...(typeof e.secret === 'string' ? { secret: e.secret } : {}),
+        // A config ask's diff, which the question only summarises (an older ask already holds it).
+        ...askCode(e),
         ...(difficulty ? { difficulty } : {}),
         ...(hasMergeAction(t, e) ? { merge: true } : {}),
         ...(relations.length ? { relations } : {})
@@ -437,7 +453,8 @@ export function phoneSnapshot(deps: PhoneDeps, build: string, view: TasksView = 
   const mergeProgress = deps.mergeProgress?.().lanes ?? [];
   const mergeOnly = deps.mergeOnly?.() === true;
   const projectFocus = deps.projectFocus?.() ?? null;
-  return { projectFocus, mergeOnly, mergeProgress, agents, dormant, asks, results, board: panel.board, boardTotal: panel.boardTotal, taskOptions: { ...panel.taskOptions, awaitingClose: awaitingCloseCounts(live, Date.now()) }, reviewWaitCounts: reviewWaits.counts, backlog, projects, live: !!st, limits, feedback, build, restartPending };
+  const projectSwitches = deps.projectSwitches?.() ?? null;
+  return { projectFocus, projectSwitches, mergeOnly, mergeProgress, agents, dormant, asks, askOrder, results, board: panel.board, boardTotal: panel.boardTotal, taskOptions: { ...panel.taskOptions, awaitingClose: awaitingCloseCounts(live, Date.now()) }, reviewWaitCounts: reviewWaits.counts, backlog, projects, live: !!st, limits, feedback, build, restartPending };
 }
 
 async function backlogCard(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; error?: string }> {
@@ -547,7 +564,7 @@ export function taskDetail(deps: PhoneDeps, id: string): { ok: true; task: Recor
       ...(focusLabel((t as { focus?: unknown }).focus) ? { focus: focusLabel((t as { focus?: unknown }).focus), focusByModel: focusTitle((t as { focus?: unknown }).focus) } : {}),
       dependsOn: (Array.isArray(t.dependsOn) ? t.dependsOn : []).map((d) => ({ id: d, title: titleOf(d) })),
       qa: (Array.isArray(t.humanQA) ? t.humanQA : []).filter((e) => e && typeof e.q === 'string').map((e) => ({
-        q: e.q, a: e.a ?? '', askedAt: e.askedAt ?? '', answeredAt: e.answeredAt ?? '', dismissed: !!e.dismissedAt,
+        q: e.q, a: e.a ?? '', askedAt: e.askedAt ?? '', answeredAt: e.answeredAt ?? '', dismissed: !!e.dismissedAt, ...askCode(e),
       })),
     },
   };
@@ -824,6 +841,12 @@ export function startPhoneServer(deps: PhoneDeps): { server: Server; url: string
           // A body without the field must not read as "clear": only an explicit null (or "") does.
           if (b.project === undefined) { json(res, 400, { ok: false, error: 'missing project (null clears the focus)' }); return; }
           const set = deps.setProjectFocus(b.project);
+          json(res, set.ok ? 200 : 400, set);
+          return;
+        }
+        if (req.method === 'POST' && url.pathname === '/api/project-switch') {
+          if (!deps.setProjectSwitch) { json(res, 501, { ok: false, error: 'not implemented' }); return; }
+          const set = deps.setProjectSwitch(await readBody(req));
           json(res, set.ok ? 200 : 400, set);
           return;
         }

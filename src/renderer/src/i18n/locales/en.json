@@ -92,6 +92,7 @@
     "noteAria": "Note for {{name}}"
   },
   "askMe": {
+    "showCode": "Show the code",
     "allProjects": "all",
     "sortLabel": "Sort:",
     "emptyProject": "Nothing for {{project}} right now.",
@@ -377,6 +378,14 @@
       "hardStopDesc": "When tripped, KILL the agent instead of just constraining it. Off = steer-first (recommended).",
       "killOnTrip": "kill on trip",
       "steerFirst": "steer first",
+      "hotFile": {
+        "title": "Weekly hot file check",
+        "day": "day",
+        "lookbackMonths": "look back (months)",
+        "perProject": "reviews per project",
+        "minFixCommits": "minimum new fixes",
+        "restWeeks": "rest after review (weeks)"
+      },
       "saved": "saved"
     },
     "memory": {
@@ -611,6 +620,8 @@
     "saveAsProject": "save as project",
     "saveAsProjectTitle": "Save this folder to your projects so it's a one-click pick next time",
     "directAssignOnly": "Direct-assign only (not in the pool)",
+    "poolRoleMissing": "The role \"{{role}}\" has no pool entry, so this agent gets only cards assigned to it directly. To add one, set poolAssignment.roles in config.json.",
+    "poolRoleBad": "Ignored in config.json: {{detail}}",
     "gitIsolation": "Git isolation (own worktree)",
     "resumeSession": "Resume session ID (optional)",
     "resumePlaceholder": "paste a Claude session id to continue its conversation",
@@ -1605,6 +1616,9 @@
     "daysAgo": "{{days}}d ago",
     "closes": "closes {{day}}",
     "closesLabel": "Closes",
+    "target": "Camp's target {{day}}",
+    "targetLabel": "Camp's target",
+    "noClosingDate": "No known closing date",
     "next": "{{holder}}: {{step}}",
     "readyToSubmit": "Ready to submit",
     "openLink": "Open link",
@@ -1634,7 +1648,7 @@
     "untickHint": "Untick if the card did not do this step. Unlinks the card.",
     "remove": "Remove",
     "markSubmitted": "Mark submitted",
-    "submittedPlaceholder": "Proof: confirmation number, link or email",
+    "submittedPlaceholder": "Optional note: confirmation number, link or email",
     "submittedSend": "Mark submitted",
     "skip": "Skip",
     "skippedPlaceholder": "Why skip it?",

@@ -2,7 +2,7 @@
 import { sessionFolderGone } from './sessionFolder';
 import type { AgentModelEntry } from '../shared/modelEntry';
 import { LOCAL_MODEL } from '../shared/localModel';
-import { redactSecrets } from '../shared/sdkAgentView';
+import { redactSecrets } from '../shared/redactSecrets';
 import { DEFAULT_EFFORT, type EffortLevel } from '../shared/effort';
 import { isLimitText, parseResetTime, stripAnsi } from './providerLimits';
 import { REQUEST_JOB_TOOL, fileJobRequest, requestJobTool } from './jobRequest';

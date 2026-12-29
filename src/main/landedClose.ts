@@ -7,7 +7,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import type { HiveManager } from './hive';
-import { claudeUnreviewed } from './hiveClaudeChange';
+import { claudeOpen } from './claudeCardState';
 import type { HiveTask } from './hiveTypes';
 import { landedIn, type GitRun } from './stalePassedReview';
 import { planTaskMessage } from './taskPatch';
@@ -93,7 +93,7 @@ export function closeIfLanded(this: HiveManager, cardId: string, heldWork: HeldW
   if (typeof this.cardRecord !== 'function') return 'not-landed';
   const card = this.cardRecord(cardId) as HiveTask | null | undefined;
   // An unreviewed ~/.claude change is work the target cannot show.
-  if (!card || !OPEN_STATUSES.includes(String(card.status ?? '')) || !atLastStep(card) || claudeUnreviewed(card)) return 'not-landed';
+  if (!card || !OPEN_STATUSES.includes(String(card.status ?? '')) || !atLastStep(card) || claudeOpen(card)) return 'not-landed';
   const landed = landedHead(this, card, heldWork);
   if (!landed) return 'not-landed';
   const { head, target, base } = landed;

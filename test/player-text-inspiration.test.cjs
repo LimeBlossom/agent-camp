@@ -35,7 +35,7 @@ test('a card quoting the added wording verbatim (Lime dictated it) passes', () =
 });
 
 test('a non-text code change raises nothing', () => {
-  assert.equal(playerTextFinding({ repo: GT, diff: diffOf('Assets/Scripts/Core/Grid.cs', 'var x = "some key";') }), undefined);
+  assert.equal(playerTextFinding({ repo: GT, diff: diffOf('Assets/Scripts/Core/Grid.cs', 'var x = "some.key";') }), undefined);
   assert.equal(playerTextFinding({ repo: GT, diff: diffOf('Assets/Scripts/Core/FireLogic.cs', 'int damage = 4 + "abc".Length;') }), undefined);
 });
 

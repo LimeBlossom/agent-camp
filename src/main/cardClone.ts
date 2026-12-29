@@ -1,13 +1,16 @@
 import { spawn } from 'node:child_process';
 import { createHash, type Hash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, unlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import type { LowDiskHold } from './lowDiskGuard';
 import { removeTreeSync } from './removeTree';
+import { campTempDir } from './campTempDir';
 import { ensureSubmodules, submoduleVerdict, type SubmoduleReport } from './worktreeSubmodules';
 import { resolveProjectInWorkspace } from './unityBroker';
 import { unquotePath, withoutMountLinks } from './mountLinks';
 import { seedVendorDirs, vendorDirsForRepo } from './vendorDirs';
 import { PARK_COMMIT_SUBJECT, isParkCommitSubject } from '../shared/parkCommit';
+import { clearOrphanLocks, type LockEvent } from './worktreeLocks';
 import { agentRescueBranch, branchesButBackups, cardRescueBranch } from './backupBranches';
 import { moveWorktreeGuarded, removeWorktreeGuarded } from './worktreeGuard';
 
@@ -216,7 +219,8 @@ const holdersBranch = (branch: string, h: LiveHolder & { card: string }): boolea
  *  that folder, and a new card takes over a finished one before a worktree is added, so the Unity
  *  Library stays warm (Lime 2026-11-29). The number is the part after `task-<stamp>-`, else the id. */
 export const cloneFolder = (repo: string, cardId: string): string =>
-  `${basename(repo)}-${CARD_STAMP.exec(cardId)?.[1] ?? cardId}`.replace(/[^A-Za-z0-9._-]+/g, '-');
+  `${basename(repo)}-${cardNumber(cardId)}`.replace(/[^A-Za-z0-9._-]+/g, '-');
+export const cardNumber = (cardId: string): string => CARD_STAMP.exec(cardId)?.[1] ?? cardId;
 /** `task-<14-digit stamp>-<n>`: the stamp is dropped from the folder name. */
 const CARD_STAMP = /^task-\d{14}-([A-Za-z0-9]+)$/;
 
@@ -367,6 +371,8 @@ export interface LiveHolder {
 }
 
 export interface CloneRequest {
+  /** Why a new Unity checkout must wait for free space now, or null. */
+  lowDisk?: () => LowDiskHold | null;
   repo: string;
   /** The card the clone is for. */
   cardId: string;
@@ -393,6 +399,8 @@ export interface CloneRequest {
   answer?: 'keep' | 'discard';
   /** testsReady.branch: a holder on it holds the card's work whatever it is called. */
   testsBranch?: string;
+  /** Told of each git lock found in a worktree the start writes: cleared as orphaned, or left to a live process. */
+  onLock?: (e: LockEvent) => void;
   /** Gitignored vendor folders of the repo (projects.json) seeded into the worktree from the main checkout. */
   vendorDirs?: string[];
   /** Test seam: awaited after a killed add's rollback, just before the check for a dir that a
@@ -410,7 +418,8 @@ export interface CloneRequest {
 export function cardCloneRequest(p: {
   hiveRoot: string; repo: string; base?: string; own: string; dir: string; branch: string; cardId: string;
   scratchRoots: string[]; liveHolder?: (agentId: string) => LiveHolder | null;
-  kept?: KeptWorktree[]; answer?: CloneRequest['answer']; testsBranch?: string;
+  kept?: KeptWorktree[]; answer?: CloneRequest['answer']; testsBranch?: string; lowDisk?: CloneRequest['lowDisk'];
+  onLock?: (e: LockEvent) => void;
 }): CloneRequest {
   const { hiveRoot, ...rest } = p;
   const vendorDirs = vendorDirsForRepo(hiveRoot, p.repo);
@@ -504,6 +513,10 @@ export interface CloneRefusal {
   hold?: boolean;
   /** Set when a live agent holds the branch, so the pool waits for it instead of reclaiming the card every pass. */
   busyHolder?: { holder: string; path: string; branch: string; runsOnly?: boolean };
+  /** Set when the drive is too full for a new Unity checkout: a typed wait on the card that ends by itself. */
+  lowDisk?: LowDiskHold;
+  /** Set when the start cleared files and then failed, so the card can still name the saved copy. */
+  discarded?: DiscardedFiles;
 }
 
 /** The index holds exactly `target`'s tree and the working files match the index: nothing here
@@ -522,7 +535,7 @@ export interface ParkedWork { branch: string; sha: string; count: number }
 /** Commits a card start found on a detached HEAD that no branch held, now kept on `branch`. */
 export interface RescuedWork { branch: string; sha: string; message: string }
 /** Uncommitted files a discard cleared; `git stash apply <ref>` brings them back. */
-export interface DiscardedFiles { holder: string; path: string; ref: string; count: number }
+export interface DiscardedFiles { holder: string; path: string; ref: string; count: number; /** Set when the start cleared them itself, to switch. */ blockers?: string[] }
 
 /** The known card id a rescued commit's message names (the longest, so a short id inside a longer one loses), else null. */
 export function rescuedCardId(message: string, ids: readonly string[]): string | null {
@@ -561,20 +574,78 @@ export async function discardFiles(dir: string, label: string): Promise<{ ref: s
   const head = await headOf(dir);
   const index = await git(dir, ['write-tree']);
   if (!head || !index) return { failed: 'its index cannot be read' };
-  const undo = async (failed: string): Promise<{ failed: string }> => { await git(dir, ['read-tree', index]); return { failed }; };
-  if ((await stageFiles(dir, all, mine)).out === null) return undo('git could not read every file to save a copy');
+  const got = await saveCopy(dir, label, all, mine, head, index);
+  if ('failed' in got) {
+    await git(dir, ['read-tree', index]);
+    return got;
+  }
+  const { ref } = got;
+  const reset = await gitRun(dir, ['reset', '-q', '--hard', 'HEAD']);
+  if (reset.out === null || await dirtyCount(dir)) return { failed: `not every file could be cleared (${reset.err.replace(/\s+/g, ' ') || 'some are still there'}); the copy is on ${ref}` };
+  return { ref, count: mine.length };
+}
+
+/** Saves `mine` as a stash-shaped commit on a ref under DISCARD_REFS. It leaves them staged: the caller puts
+ *  the index (`index`, the tree it had) back or resets it. */
+async function saveCopy(dir: string, label: string, all: string[], mine: string[], head: string, index: string): Promise<{ ref: string } | { failed: string }> {
+  if ((await stageFiles(dir, all, mine)).out === null) return { failed: 'git could not read every file to save a copy' };
   const staged = await git(dir, ['diff', '--cached', '--raw', '--no-prefix', 'HEAD']);
   const unstaged = await git(dir, ['diff', '--raw', '--no-prefix']);
-  if (staged === null || unstaged === null) return undo('git could not compare the files');
-  if (GITLINK_ROW.test(staged) || GITLINK_ROW.test(unstaged)) return undo('the changes include a submodule or a nested git repo, whose files a saved copy would not hold');
+  if (staged === null || unstaged === null) return { failed: 'git could not compare the files' };
+  if (GITLINK_ROW.test(staged) || GITLINK_ROW.test(unstaged)) return { failed: 'the changes include a submodule or a nested git repo, whose files a saved copy would not hold' };
   const tree = await git(dir, ['write-tree']);
   const before = tree && await git(dir, ['commit-tree', index, '-p', head, '-m', `index before discard for ${label}`]);
   const saved = before && await git(dir, ['commit-tree', tree, '-p', head, '-p', before, '-m', `discarded for ${label}: ${mine.length} uncommitted files from ${dir}`]);
   const ref = `${DISCARD_REFS}/${label}/${saved}`;
-  if (!saved || await git(dir, ['update-ref', ref, saved]) === null) return undo('a copy could not be saved');
-  const reset = await gitRun(dir, ['reset', '-q', '--hard', 'HEAD']);
-  if (reset.out === null || await dirtyCount(dir)) return { failed: `not every file could be cleared (${reset.err.replace(/\s+/g, ' ') || 'some are still there'}); the copy is on ${ref}` };
-  return { ref, count: mine.length };
+  if (!saved || await git(dir, ['update-ref', ref, saved]) === null) return { failed: 'a copy could not be saved' };
+  return { ref };
+}
+
+/** Clears the untracked files that stop a switch to `target` because it tracks the same paths, after saving them
+ *  as a discard does and checking that the copy gives back the same bytes. Null, with nothing changed, when there
+ *  are none, one is not a plain file on both sides, or the copy could not be made. `restore` puts back the missing
+ *  ones and returns those that do not hold their own bytes. */
+async function setAsideBlockers(dir: string, target: string, label: string): Promise<{ ref: string; files: string[]; restore: () => string[]; done: () => void } | null> {
+  if (await midOperation(dir)) return null;
+  const all = await statusRows(dir);
+  const listed = await git(dir, ['ls-tree', '-r', '-z', '--full-tree', target]);
+  if (listed === null) return null;
+  const tracked = new Map(listed.split('\0').filter(Boolean).map((e) => [e.slice(e.indexOf('\t') + 1), e.slice(0, e.indexOf(' '))]));
+  const mine = cardRows(dir, all).filter((r) => r.startsWith('?? ') && tracked.has(rowPath(r)));
+  const files = mine.map(rowPath);
+  const plain = (p: string): boolean => {
+    try { return lstatSync(join(dir, p)).isFile() && tracked.get(p)!.startsWith('100'); } catch { return false; }
+  };
+  if (!files.length || !files.every(plain)) return null;
+  const head = await headOf(dir);
+  const index = await git(dir, ['write-tree']);
+  if (!head || !index) return null;
+  const copy = campTempDir('set-aside');
+  const done = (): void => removeTreeSync(copy);
+  let ref = '';
+  try {
+    const got = await saveCopy(dir, label, all, mine, head, index);
+    // checkout-index runs the same filters a later restore from the ref would.
+    if ('ref' in got && await git(dir, ['checkout-index', '-f', `--prefix=${copy}/`, '--', ...files]) !== null
+      && files.every((p) => readFileSync(join(copy, p)).equals(readFileSync(join(dir, p))))) ref = got.ref;
+  } finally {
+    await git(dir, ['read-tree', index]);
+    if (!ref) done();
+  }
+  if (!ref) return null;
+  const restore = (): string[] => files.filter((p) => {
+    try {
+      if (!existsSync(join(dir, p))) {
+        mkdirSync(dirname(join(dir, p)), { recursive: true });
+        copyFileSync(join(copy, p), join(dir, p));
+      }
+      return !readFileSync(join(dir, p)).equals(readFileSync(join(copy, p)));
+    } catch { return true; }
+  });
+  try {
+    for (const p of files) unlinkSync(join(dir, p));
+  } catch { /* A file left in place stops the switch again, and the caller restores the rest. */ }
+  return { ref, files, restore, done };
 }
 
 /** Commits every uncommitted file in `dir` (not ignored, no mount links or editor state) to the branch it is on,
@@ -842,6 +913,9 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     // Only the card's own worktree is repaired and checked; a foreign holder is released, not taken.
     // The agent's own folder under another scratch root is its own too while it holds uncommitted files.
     const mine = inside(path, o.own) || (isOwnCheckout(path, o.own, o.scratchRoots) && await dirtyCount(path) > 0);
+    // Before anything below writes the index. A folder whose holder is not live is about to become this card's.
+    const heldIn = o.scratchRoots.find((r) => inside(path, r));
+    if (mine || (heldIn && !o.liveHolder?.(holderOf(heldIn, path)))) await clearOrphanLocks(path, git, { onLock: o.onLock });
     const subs = mine ? await ensureSubmodules(path) : { worktree: path, fixed: [], errors: [], skipped: [] };
     if (!await healthy(path)) return broken(path, subs);
     if (mine) {
@@ -903,6 +977,7 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
   if (!existsSync(o.dir)) await recycleFolder(o, list, repoTop);
   if (existsSync(o.dir)) {
     if (!await same(o.dir)) return { error: `${o.dir} exists and is not a worktree of ${o.repo}` };
+    await clearOrphanLocks(o.dir, git, { onLock: o.onLock });
     const subs = await ensureSubmodules(o.dir);
     if (!await healthy(o.dir)) return broken(o.dir, subs);
     const gate = await submoduleGate(o.dir, subs);
@@ -985,24 +1060,43 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     // send card commits straight to the base unreviewed. --discard-changes only when the index
     // and tree are the target's own, so nothing is lost.
     const force = finishing && !attaching ? ['--discard-changes'] : [];
-    const sw = await gitRun(o.dir, has ? ['switch', ...force, o.branch] : ['switch', ...force, '--no-track', '-c', o.branch, start]);
+    const switchArgs = has ? ['switch', ...force, o.branch] : ['switch', ...force, '--no-track', '-c', o.branch, start];
+    let sw = await gitRun(o.dir, switchArgs);
+    // Leftover copies of files the target tracks: saved and cleared, unless a recorded keep speaks for them.
+    if (sw.out === null && carried && !kept && FILES_BLOCK_SWITCH.test(sw.err)) {
+      const aside = await setAsideBlockers(o.dir, start, o.cardId);
+      if (aside) {
+        sw = await gitRun(o.dir, switchArgs);
+        // A failed switch can still have written the branch's files (a post-checkout hook), so what is not back is named.
+        const gone = sw.out === null ? aside.restore() : aside.files;
+        if (gone.length) discarded = { holder: basename(o.own), path: o.dir, ref: aside.ref, count: gone.length, blockers: gone };
+        aside.done();
+      }
+    }
     if (sw.out === null && !vanished && !existsSync(o.dir)) {
       // The worktree vanished mid-call (scratch cleanup, a racing delete): drop its stale registration and place it afresh once.
       await git(o.repo, ['worktree', 'prune']);
-      return placeCardClone(o, true);
+      const again = await placeCardClone(o, true);
+      return discarded ? { ...again, discarded } : again;
     }
     if (sw.out === null) {
       // Any other failure (a stale index.lock, say) is not the files' fault, and must not offer to clear them.
       if (carried && FILES_BLOCK_SWITCH.test(sw.err)) return ownQuestion(`${kept ? 'the recorded keep was not applied: ' : ''}git will not carry the ${n} uncommitted files in ${o.dir} to ${o.branch} (${sw.err.replace(/\s+/g, ' ')}); record dirtyWorktreeResolution discard on the card (a copy is saved, then they are cleared), or move them out of the way`, true);
       // A refusal here loses the discard's card note, so the error says where the copy is.
-      const state = discarded ? ` (${discarded.count} discarded files are saved: git stash apply ${discarded.ref})` : n > 0 && !finishing ? ` (${n} uncommitted files parked: no)` : '';
-      return { error: withGit(`could not switch ${o.dir} to ${o.branch} off ${has ? o.branch : start}${state}`, sw.err) };
+      const state = discarded?.blockers ? ` (cleared and not put back: ${discarded.blockers.join(', ')}; saved: git cat-file --filters ${discarded.ref}:<file>)`
+        : discarded ? ` (${discarded.count} discarded files are saved: git stash apply ${discarded.ref})` : n > 0 && !finishing ? ` (${n} uncommitted files parked: no)` : '';
+      return { error: withGit(`could not switch ${o.dir} to ${o.branch} off ${has ? o.branch : start}${state}`, sw.err), ...(discarded ? { discarded } : {}) };
     }
     return { cwd: real(o.dir), created: !has, ...(parked ? { parked } : {}), ...(rescued ? { rescued } : {}), ...(discarded ? { discarded } : {}), ...(warnings.length ? { warnings } : {}) };
   }
   mkdirSync(dirname(o.dir), { recursive: true }); // o.dir itself is absent here, so a killed add below may remove it
   const has = await git(o.repo, ['rev-parse', '--verify', '--quiet', headRef(o.branch)]);
   const start = has ? '' : await fetchedBase(o.repo, o.base);
+  const low = o.lowDisk?.();
+  // Read from the commit, since the folder does not exist yet. A failed ls-tree holds nothing.
+  if (low && await git(o.repo, ['ls-tree', '--name-only', has ? headRef(o.branch) : start, 'ProjectSettings/ProjectVersion.txt'])) {
+    return { error: `a new Unity checkout waits for disk space (${low.freeGb} GB free, limit ${low.limitGb} GB)`, lowDisk: low };
+  }
   const added = has
     ? await gitRun(o.repo, ['worktree', 'add', o.dir, o.branch], o.addTimeoutMs)
     : await gitRun(o.repo, ['worktree', 'add', '--no-track', '-b', o.branch, o.dir, start], o.addTimeoutMs);

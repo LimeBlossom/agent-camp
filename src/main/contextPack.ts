@@ -5,6 +5,7 @@ import { FINISH_CARD_CLAIM } from './finishCardClaim';
 import { AGENT_GUARDS, type GuardId } from './agentGuard';
 import { MEMORY_GUARD_ID, MEMORY_GUARD_PROMPT_LINE } from './memoryGuard';
 import { VISUAL_CHECK_TIERS, WORK_KINDS } from '../shared/workKind';
+import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
 
 /** Days of log.jsonl a guard's denial rate is measured over. */
 export const CORE_RATE_WINDOW_DAYS = 14;
@@ -18,10 +19,10 @@ export const CORE_CAP = 12_000;
 export const CONTEXT_MANIFEST_FILE = 'context-manifest.json';
 
 /** The protocol a worker needs every call, used when the caller has no fuller protocol text. */
-export const CORE_PROTOCOL_ESSENTIALS = [
+export const coreProtocolEssentials = (engine: CampToolEngine): string => [
   'HIVE PROTOCOL: read memory.md first; the first prompt carries card, messages and branch state, so do not re-read them; never reread inbox/.done. ' + ACK_CLAIM,
-  'Message an agent with inform {to, subject, body}; change your card with patch_my_card. tasks.json is read-only.',
-  'At the end update memory.md, then finish_card once: ' + FINISH_CARD_CLAIM + '.'
+  `Message an agent with ${campToolCall('inform', engine)} {to, subject, body}; change your card with ${campToolCall('patch_my_card', engine)}. tasks.json is read-only.`,
+  `At the end update memory.md, then ${campToolCall('finish_card', engine)} once: ` + FINISH_CARD_CLAIM + '.'
 ].join('\n');
 
 const DAY_MS = 86_400_000;
@@ -65,12 +66,12 @@ export function guardDenialRates(log: Iterable<GuardLogEntry>, nowMs: number): P
 }
 
 /** The worker core: protocol, the promptLine of every guard firing at or above the threshold, VISUAL_CHECK_TIERS. */
-export function buildCore(opts: { rates: Partial<Record<string, number>>; protocol?: string }): string {
+export function buildCore(opts: { rates: Partial<Record<string, number>>; protocol?: string; engine: CampToolEngine }): string {
   const lines = (Object.keys(CORE_GUARDS) as CoreGuardId[])
     .filter((id) => (opts.rates[id] ?? 0) >= CORE_DENIAL_THRESHOLD)
     .map((id) => `- ${CORE_GUARDS[id].promptLine}`);
   return [
-    opts.protocol ?? CORE_PROTOCOL_ESSENTIALS,
+    opts.protocol ?? coreProtocolEssentials(opts.engine),
     lines.length ? `GUARDED (a denied command still costs a model call):\n${lines.join('\n')}` : '',
     VISUAL_CHECK_TIERS
   ].filter(Boolean).join('\n');

@@ -23,6 +23,7 @@ import {
   sha256File,
   visualVerdictRequest,
   depictsObject,
+  sameTreeCommitMs,
   type VisualImage,
   type VisualBlindHeard,
   blindAnswersPass,
@@ -101,8 +102,11 @@ function visualVerdictTarget(hive: HiveManager, check: VisualVerdictRequest): { 
   const tip = repo && branch ? resolveBranchTipSha(repo, branch) : null;
   if (!tip) return { error: `could not resolve branch head for ${check.id} (${branch || 'no branch'} in ${repo || 'no repo'})` };
   if (!tip.startsWith(check.head)) return { error: `head ${check.head.slice(0, 8)} does not match current branch tip ${tip.slice(0, 8)}` };
-  const commitMs = commitTimestampMs(repo, tip);
-  if (commitMs === null) return { error: `could not read commit timestamp for ${tip.slice(0, 8)} in ${repo}` };
+  const headMs = commitTimestampMs(repo, tip);
+  if (headMs === null) return { error: `could not read commit timestamp for ${tip.slice(0, 8)} in ${repo}` };
+  // A commit remade with the same tree (e.g. a tests commit split out) shows the same files: the earliest such commit bounds the capture.
+  const sameTree = sameTreeCommitMs(repo, branch, tip, undefined, src?.target);
+  const commitMs = sameTree === null ? headMs : Math.min(headMs, sameTree);
   return { card, tip, commitMs };
 }
 

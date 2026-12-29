@@ -12,6 +12,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { memoryHive } = require('../test-support/memory-hive.cjs');
+const loadTs = require('../test-support/load-ts.cjs');
+
+const { dropSentBackWork, sendBackMark } = loadTs('src/main/sentBackWork.ts');
 
 const HEAD = '58abf66' + 'a'.repeat(33);
 const NEWER = '151f508' + 'c'.repeat(33);
@@ -19,6 +22,7 @@ const BASE = 'b'.repeat(40);
 const fakeGit = (cwd, args) => {
   if (args[0] === 'rev-parse') return { status: 0, stdout: (String(args[args.length - 1]).includes('lime/local') ? BASE : HEAD) + '\n', stderr: '' };
   if (args[0] === 'merge-base' && args[1] === '--is-ancestor') return { status: args[2] === BASE ? 0 : 1, stdout: '', stderr: '' };
+  if (args[0] === 'merge-base') return { status: 0, stdout: BASE + '\n', stderr: '' };
   return { status: 0, stdout: '', stderr: '' };
 };
 const flush = () => new Promise((r) => setImmediate(r));
@@ -41,7 +45,7 @@ async function floor(t, card = {}, repo = undefined) {
   const append = hive.appendLog;
   hive.appendLog = function (row) { appended.push(row); return append.apply(this, arguments); };
   const rows = (kind) => appended.filter((r) => r.kind === kind);
-  const sendBack = (by = 'reviewer') => hive.applyRework(by, hive.normalize({ to: 'w1', act: 'request', subject: 'Rework c', body: 'fix it', rework: 'c', escalate: false }, by));
+  const sendBack = (by = 'reviewer', extra = {}) => hive.applyRework(by, hive.normalize({ to: 'w1', act: 'request', subject: 'Rework c', body: 'fix it', rework: 'c', escalate: false, ...extra }, by));
   /** A suite queue whose first job stays running until release(), with the card's job waiting behind it. */
   const runs = [];
   let release;
@@ -194,6 +198,68 @@ test('a merge ask held for a sent-back head does not reach Lime', async (t) => {
   await f.hive.driveHeldAsk('c');
   assert.equal(f.card().humanQA, undefined);
   assert.deepEqual(f.rows('sent-back-work-dropped').map((r) => r.what), ['held-ask']);
+});
+
+const NO_CHANGE = { noCodeChange: true };
+
+test('noCodeChange: the same head is reviewed again, and its accept clears the send-back', async (t) => {
+  const f = await floor(t);
+  assert.equal(f.sendBack('god', NO_CHANGE).ok, true);
+  const mark = sendBackMark(f.card());
+  f.hive.openReviewCard('c', { head: HEAD, repo: f.m.home, branch: 'w1/c', worktree: f.m.home, target: 'lime/local', done: { from: 'w1', subject: DONE.subject, body: DONE.body } });
+  const rc = f.hive.readLedger().find((c) => c.reviewOf?.card === 'c');
+  assert.equal(rc?.reviewOf.head, HEAD, JSON.stringify(f.hive.logTail(8)));
+  f.hive.reviewAccept(f.card(), rc, ACCEPT, 'reviewer');
+  assert.equal(f.card().reviewPassed?.head, HEAD, JSON.stringify(f.hive.logTail(8)));
+  assert.equal(f.card().sentBackHead ?? undefined, undefined, 'left on, it would refuse the replayed done');
+  assert.equal(f.rows('sent-back-work-dropped').length, 0);
+  assert.equal(dropSentBackWork(f.hive, 'held-ask', { cardId: 'c', head: HEAD, mark }), false, 'the accept is no new send-back');
+});
+
+test('noCodeChange: an ancestor is not reviewed, and a merge ask from before the send-back still drops', async (t) => {
+  const f = await floor(t);
+  assert.equal(f.sendBack('god', NO_CHANGE).ok, true);
+  // The send-back drops a held ask itself, so this one stands for a copy still on the card.
+  f.hive.patchTask('c', { heldAsk: ASK });
+  assert.equal(f.hive.openReviewCard('c', { head: BASE, repo: f.m.home, branch: 'w1/c', worktree: f.m.home, target: 'lime/local' }), undefined);
+  f.hive.setMergeReviewer({ reviewStatus: () => ({ state: 'clean' }) });
+  await f.hive.driveHeldAsk('c');
+  assert.equal(f.card().humanQA, undefined);
+  assert.deepEqual(f.rows('sent-back-work-dropped').map((r) => r.what), ['review-open', 'held-ask']);
+});
+
+test('noCodeChange: a done already waiting when the card was sent back is refused before its suite run', async (t) => {
+  const f = await floor(t);
+  const full = f.queueWaiting('done.json', DONE);
+  assert.equal(f.sendBack('god', NO_CHANGE).ok, true);
+  assert.equal(f.card().sentBackHead?.noCodeChange, true);
+  await assertDroppedBeforeItsRun(f, full, 'done-refused-sent-back');
+});
+
+test('noCodeChange: a verdict from a review opened before the send-back still drops, so an earlier accept merges nothing', async (t) => {
+  const f = await floor(t);
+  f.hive.openReviewCard('c', { head: HEAD, repo: f.m.home, branch: 'w1/c', worktree: f.m.home, target: 'lime/local', done: { from: 'w1', subject: DONE.subject, body: DONE.body } });
+  const rc = f.hive.readLedger().find((c) => c.reviewOf?.card === 'c');
+  assert.equal(f.sendBack('god', NO_CHANGE).ok, true);
+  f.hive.reviewAccept(f.card(), rc, ACCEPT, 'reviewer');
+  assert.equal(f.card().reviewPassed, undefined, JSON.stringify(f.hive.logTail(8)));
+  assert.equal(f.card().sentBackHead?.noCodeChange, true);
+  assert.deepEqual(f.rows('sent-back-work-dropped').map((r) => r.what), ['review-accept']);
+});
+
+test('noCodeChange: a reviewer send_back carries it, and its own head is not refused as already sent back', async (t) => {
+  const history = { reviewHistory: [{ verdict: 'send_back', head: HEAD, repo: '/camp', branch: 'w1/c', at: '2026-12-21T23:40:00.000Z' }] };
+  const fixes = [{ where: 'card brief', scenario: 'no evidence', expected: 'paste the output' }];
+  const f = await floor(t, history);
+  f.hive.reviewSendBack(f.card(), { ...SEND_BACK, fixes, noCodeChange: true }, 'reviewer', HEAD);
+  assert.equal(f.card().sentBackHead?.head, HEAD, JSON.stringify(f.hive.logTail(8)));
+  assert.equal(f.card().sentBackHead?.noCodeChange, true);
+  assert.equal(f.hive.refuseDoneAtSentBackHead(f.card()), false);
+
+  const plain = await floor(t, history);
+  plain.hive.reviewSendBack(plain.card(), { ...SEND_BACK, fixes }, 'reviewer', HEAD);
+  assert.equal(plain.card().sentBackHead?.noCodeChange, undefined);
+  assert.equal(plain.hive.refuseDoneAtSentBackHead(plain.card()), true);
 });
 
 test('an approved test run that finishes after a send-back does not send back again', async (t) => {

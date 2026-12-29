@@ -27,13 +27,38 @@ test('score: each input alone, importance next > high > medium > low', () => {
   assert.equal(new Set(s).size, 4);
 });
 
-test('a merge ask outweighs the same open-ended question; a stale approveAction does not count', () => {
-  const open = ask();
-  const plain = card('a', { humanQA: [open] });
-  const merge = card('a', { humanQA: [open], approveAction: { q: open.q, askedAt: open.askedAt } });
-  const stale = card('a', { humanQA: [open], approveAction: { q: open.q, askedAt: '2026-01-01T00:00:00.000Z' } });
-  assert.ok(score(merge) > score(plain));
-  assert.equal(score(stale), score(plain));
+const openOf = (c) => c.humanQA[c.humanQA.length - 1];
+const order = (...cards) => sortAsksByPriority(cards, cards, NOW, openOf).map((c) => c.id);
+const mergeAsk = (id, extra = {}, open = ask()) => card(id, { humanQA: [open], approveAction: { q: open.q, askedAt: open.askedAt }, ...extra });
+
+test('a merge ask goes before an equal question of its level, even a newer one; a stale approveAction does not count', () => {
+  const plain = card('plain', { humanQA: [ask('2026-12-21T00:00:00.000Z')] });
+  const merge = mergeAsk('merge');
+  const stale = card('stale', { approveAction: { q: 'Which?', askedAt: '2026-01-01T00:00:00.000Z' } });
+  assert.equal(score(merge), score(plain));
+  assert.deepEqual(order(stale, plain, merge), ['merge', 'plain', 'stale']);
+});
+
+test('a merge ask never passes a card of a higher level that it would not pass as a question', () => {
+  const high = card('high', { priority: 'high' });
+  const deadlines = [undefined, 2, 6, 10, 30, 60];
+  for (const days of deadlines) for (const waiting of [0, 1, 2, 3]) {
+    const extra = days === undefined ? {} : { deadline: inDays(days) };
+    const deps = Array.from({ length: waiting }, (_, i) => ({ id: `d${i}`, status: 'todo', dependsOn: ['m'] }));
+    const place = (m) => sortAsksByPriority([m, high], [m, high, ...deps], NOW, openOf).map((c) => c.id);
+    assert.deepEqual(place(mergeAsk('m', extra)), place(card('m', extra)), `due in ${days} days, ${waiting} waiting`);
+  }
+});
+
+test('at an equal score the higher level goes first, so the merge tie-break stays inside one level', () => {
+  // An overdue medium card scores 20 + 40 + 6, a high card due in two days 30 + 30 + 6.
+  const overdue = { deadline: inDays(-1) };
+  const high = card('high', { priority: 'high', deadline: inDays(2), humanQA: [ask('2026-12-19T00:00:00.000Z')] });
+  const merge = mergeAsk('merge', overdue, ask('2026-12-18T00:00:00.000Z'));
+  const plain = card('plain', { ...overdue, humanQA: [ask('2026-12-20T00:00:00.000Z')] });
+  const cards = [plain, merge, high];
+  assert.equal(score(high), score(plain), 'the fixture ties');
+  assert.deepEqual(sortAsksByPriority(cards, cards, NOW, openOf).map((c) => c.id), ['high', 'merge', 'plain']);
 });
 
 test('score: askedat-only difference scores equal, age is not an input', () => {
@@ -93,7 +118,7 @@ test('score: combined, the worked example from the design', () => {
   const open = ask();
   const wwr = card('wwr', { priority: 'medium', humanQA: [open], approveAction: { q: open.q, askedAt: open.askedAt } });
   const deps = [{ id: 'x', status: 'todo', dependsOn: ['wwr'] }, { id: 'y', status: 'todo', dependsOn: ['x'] }];
-  assert.equal(askPriority(wwr, open, [wwr, ...deps], NOW).score, 53);
+  assert.equal(askPriority(wwr, open, [wwr, ...deps], NOW).score, 38);
   const hoho = card('hoho', { priority: 'high' });
   assert.equal(score(hoho), 36);
   const dog = card('dog', { priority: 'low' });
@@ -162,6 +187,7 @@ function mountTab(saved) {
       react: ui.hooks,
       'react/jsx-runtime': ui.jsx,
       'react-i18next': { useTranslation: () => ({ t: (key) => key }) },
+      './AskCode': { AskCode: 'AskCode' },
       './PixelBadge': { PixelBadge: 'PixelBadge' },
       '@/store/store': { useStore: () => undefined },
       '@/markdown/MarkdownPreview': { MarkdownPreview: 'MarkdownPreview' },

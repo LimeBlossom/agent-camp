@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 const { spawnWith, noop } = require('../test-support/spawn-agent-process.cjs');
-const { agentLabel, withAgentSessionName } = loadTs('src/main/agentSessionName.ts');
+const { agentLabel, withAgentSessionName, withBossRemoteControl } = loadTs('src/main/agentSessionName.ts');
 
 function harness({ trust, injCwd }) {
   const logs = [];
@@ -30,6 +30,7 @@ function harness({ trust, injCwd }) {
     argsWithAutoModeFlag: (a) => [...a],
     agentLabel,
     withAgentSessionName,
+    withBossRemoteControl,
     knowledge: { active: () => false, env: () => ({}) },
     memory: { active: () => false, env: () => ({}) },
     mergeRepos: () => ({}),

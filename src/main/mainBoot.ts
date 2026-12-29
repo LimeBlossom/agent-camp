@@ -56,8 +56,9 @@ import { campHelperPlanAtEffort, holdForRestart, modelSwitcher, liveSessions, mi
 import { currentEngineOf, engineFailed, runLimitBeat, scheduleLimitBeat } from './mainLimits';
 import { gamingModeMonitor } from './mainBrokers';
 import { bootstrapHiveServices, campStartupRestart, jobRunner, logCampStartup, releaseWorkerWaits, runAgentSdkBeat, WORKER_WAKE_POLL_MS, externalRestartPath, externalStartupToken } from './mainServices';
-import { CODEX_STOP_WRITE_GRACE_MS, noteBossCodexCompact, pollCodexSession, proposeCardClose, PUBLIC_SYNC_BEAT_MS, readCodexContext, recordCardCloseRefusal, reportIgnoredTodoNudge, runPublicSyncBeat, runWorkerWakeBeat, sendBossCompactResume, sendTodoNudge, todoNudgeFacts } from './mainNudges';
+import { CODEX_STOP_WRITE_GRACE_MS, noteBossCodexCompact, pollCodexSession, proposeCardClose, PUBLIC_SYNC_BEAT_MS, readCodexContext, recordCardCloseRefusal, reportIgnoredTodoNudge, runHotFileReviewBeat, runPublicSyncBeat, runWorkerWakeBeat, sendBossCompactResume, sendTodoNudge, todoNudgeFacts } from './mainNudges';
 import { watchExternalRestart } from './campExternalRestart';
+import { startLowDiskGuard } from './mainLowDisk';
 
 /** `worker:need` pairs already logged as unknown, so each pool pass logs a bad worker config once. */
 export const warnedBadWorkerNeeds = new Set<string>();
@@ -168,6 +169,7 @@ export function installBoot(): void {
   hive.setUserConfigHome(homedir());
   hive.readStudioHookLimits = () => readConfig().studioHookLimits;
   hive.blindVotesConfig = () => readConfig().visualBlindVotes;
+  hive.lowDiskDeps.settings = () => readConfigField('lowDisk');
   control = new ControlRegistry(ev => hive.appendLog(ev));
   control.onChange((agentId, s) => {
     try { liveWebContents()?.send('control:changed', { agentId, paused: s.paused, halted: s.halted, version: s.version }); } catch { /* window tore down */ }
@@ -416,12 +418,16 @@ export let readAgyQuota: () => AgyQuota | null = () => null;
 export let workerWakeTimer: ReturnType<typeof setInterval> | null = null;
 export let agentSdkWakeTimer: ReturnType<typeof setInterval> | null = null;
 export let publicSyncTimer: ReturnType<typeof setInterval> | null = null;
+export let hotFileTimer: ReturnType<typeof setInterval> | null = null;
 
 export function armAlwaysOnBeats(): void {
   writeFleetSnapshot();
   if (publicSyncTimer) clearInterval(publicSyncTimer);
   publicSyncTimer = setInterval(runPublicSyncBeat, PUBLIC_SYNC_BEAT_MS);
   setTimeout(runPublicSyncBeat, 60_000);
+  if (hotFileTimer) clearInterval(hotFileTimer);
+  hotFileTimer = setInterval(runHotFileReviewBeat, PUBLIC_SYNC_BEAT_MS);
+  setTimeout(runHotFileReviewBeat, 60_000);
   armLive(liveTimers, 'fleetTimer', writeFleetSnapshot);
   armLive(liveTimers, 'breakerBeatTimer', () => { try { runBreakerBeat(liveTimings().breakerProgressToolWindowMs); } catch (e) { console.error('[breaker beat]', e); } });
   if (workerWakeTimer) clearInterval(workerWakeTimer);
@@ -569,6 +575,7 @@ export function installBoot2(): void {
       // Set at once when a request was already waiting; the quit flag follows the drain.
       if (hive.gateDrainHolds.has('external')) return;
     }
+    startLowDiskGuard();
     armSnipHotkey();
     configWatcher = startConfigWatcher({ onReload: (config) => {
       syncTimers(liveTimers, config);

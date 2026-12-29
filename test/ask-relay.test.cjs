@@ -200,6 +200,21 @@ test('the camp-propose MCP exposes propose_card, revise_proposal, answer_ask, li
   assert.equal(answer.inputSchema.properties.status, undefined);
 });
 
+test('save_opportunity over camp-propose takes an unknown closing date with a decideBy day', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    const tool = PROPOSE_MCP_TOOLS.find((t) => t.name === 'save_opportunity');
+    assert.ok(tool.inputSchema.properties.decideBy);
+    const context = { hiveRoot, cwd: '/src/a' };
+    const ok = handleProposeMcpCall('save_opportunity', { title: 'Snow', closes: 'unknown', decideBy: '2099-01-20' }, context);
+    assert.equal(ok.isError, undefined, ok.content[0].text);
+    assert.match(ok.content[0].text, /no known closing date, decide by 2099-01-20/);
+    const bare = handleProposeMcpCall('save_opportunity', { title: 'Other', closes: 'unknown' }, context);
+    assert.equal(bare.isError, true);
+    assert.match(bare.content[0].text, /needs decideBy/);
+  } finally { rmTree(dir); }
+});
+
 test('answer_ask over MCP returns the card id and question on success, and isError on both rejections', () => {
   const { dir, hiveRoot } = tmpHive();
   try {

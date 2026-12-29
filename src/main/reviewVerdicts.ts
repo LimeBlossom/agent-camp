@@ -107,6 +107,21 @@ export const reviewVerdictsRequest: (body: unknown, findingIds: readonly string[
 /** Whether a sender may record verdicts: the Boss, or an agent holding an open merge-review card. */
 export const mayScoreReviewVerdicts: (sender: string, godId: string | null, cards: readonly unknown[]) => boolean = rules.mayScoreReviewVerdicts;
 
+/** Why a card patch may not carry these verdicts on a floor with a reviewer. The Boss records one kind, a scope ruling:
+ *  real, outside the card's scope, tracked on an existing follow-up card. Anything else would sit on the card while the
+ *  merge review ignores it. */
+export function patchVerdictsError(given: unknown, o: { cardId: string; seats: readonly string[]; findingIds: readonly string[]; cardExists: (id: string) => boolean }): string | undefined {
+  const reviewer = o.seats.join(' or ');
+  const ruling = '{"verdict": "real", "card": "<existing follow-up card id>", "outOfScope": "<why it is outside this card>"}';
+  for (const [id, v] of Object.entries(isRecord(given) ? given : {})) {
+    const e = reviewVerdictOf(v);
+    const scoped = e?.verdict === 'real' && !!e.outOfScope && !!e.card && e.card !== o.cardId && o.cardExists(e.card);
+    if (!scoped) return `${id}: a card patch records only a scope ruling, ${ruling}. "false", "fixed" and in-scope "real" are the reviewer's (${reviewer}). Nothing was changed`;
+    if (!o.findingIds.includes(id)) return `${id} is not a merge-review finding id (copy it from the finding, <sha>#<n>). Nothing was changed`;
+  }
+  return undefined;
+}
+
 /** The harness records the Boss's verdicts itself, in the file the scoring script also writes.
  *  A rewrite drops the card the verdict no longer names and keeps the scorer's missed flag; "unjudged" removes the entry.
  *  A verdicts file that exists but cannot be parsed is an error: it is never overwritten. */

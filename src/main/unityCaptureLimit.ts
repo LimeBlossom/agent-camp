@@ -59,18 +59,23 @@ export interface CaptureFs {
 
 /** The repo a checkout belongs to, named by its git common dir's folder, so a worktree counts as its repo. */
 export function repoOf(project: string, fs: Pick<CaptureFs, 'readFileSync'>): string | null {
+  const git = gitDirOf(project, fs);
+  if (!git) return null;
+  if (!git.linked) return basename(git.root);
+  let real = git.gitdir;
+  try { real = resolve(real, fs.readFileSync(join(real, 'commondir'), 'utf8').trim()); } catch { /* no common dir: its own */ }
+  return basename(basename(real) === '.git' ? dirname(real) : real);
+}
+
+/** The checkout a folder is in: its root and git dir; `linked` when .git is a file pointing elsewhere. */
+export function gitDirOf(project: string, fs: Pick<CaptureFs, 'readFileSync'>): { root: string; gitdir: string; linked: boolean } | null {
   const read = (p: string): string | null => { try { return fs.readFileSync(p, 'utf8').trim(); } catch { return null; } };
   for (let dir = project; ; dir = dirname(dir)) {
     const dot = join(dir, '.git');
     const link = read(dot);
     const gitdir = link === null ? null : /^gitdir: (.+)$/m.exec(link)?.[1];
-    if (gitdir) {
-      const own = resolve(dir, gitdir);
-      const common = read(join(own, 'commondir'));
-      const real = common === null ? own : resolve(own, common);
-      return basename(basename(real) === '.git' ? dirname(real) : real);
-    }
-    if (read(join(dot, 'HEAD')) !== null) return basename(dir);
+    if (gitdir) return { root: dir, gitdir: resolve(dir, gitdir), linked: true };
+    if (read(join(dot, 'HEAD')) !== null) return { root: dir, gitdir: dot, linked: false };
     if (dirname(dir) === dir) return null;
   }
 }

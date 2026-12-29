@@ -77,7 +77,7 @@ import { clearContextTimers, crashTracker, liveWebContents, ptyForAgent, syncDor
 import { dispatchWebhookWork, heldTokenHashFor, heldTokens, lastWebhookUrl, notifyTriggerHistoryUpdated, persistHeldTokens, pruneHeldTokens, reconcileWebhookServer, startSlackServer, startWebhookServer, stopSlackServer, stopWebhookDoneObserver, stopWebhookServer, webhookEndpointUrls, webhookServer } from './mainSlack';
 import { jailRefusals } from './mainSpawn';
 import { closingTime, runtimeModelCatalog } from './mainStall';
-import { campRestarts, mergeOnlyOn, projectFocusNow, setMergeOnlyByLime, setProjectFocusByLime, setRestartPending } from './mainPool';
+import { campRestarts, mergeOnlyOn, projectFocusNow, projectSwitchesNow, setMergeOnlyByLime, setProjectFocusByLime, setProjectSwitchByLime, setRestartPending } from './mainPool';
 import { agentSessionLog, clearAgentPin, engineReadings, exclusionFor, limitHits, limitRosterAgents, limitWaits, liveSessions, modelSwitcher, previouslyExhausted, switchChoices } from './mainEngine';
 import { workerTokensUsed } from './mainSpawnRequests';
 import { agentSdkScheduler, gamingModeMonitor, opportunityDeps } from './mainBrokers';
@@ -943,6 +943,8 @@ export function ensurePhoneServer(): void {
     setMergeOnly: setMergeOnlyByLime,
     projectFocus: projectFocusNow,
     setProjectFocus: setProjectFocusByLime,
+    projectSwitches: projectSwitchesNow,
+    setProjectSwitch: setProjectSwitchByLime,
     restartPending: () => restartPending.state(),
     setRestartPending: (on, kind) => on
       ? setRestartPending('lime', kind)

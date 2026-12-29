@@ -20,12 +20,12 @@ function fakeFloor(target = 'master') {
     [`rev-parse --verify --quiet refs/heads/${target}`, FAKE_BASE + '\n'],
     ['worktree list --porcelain', `worktree /fake/wwr\nHEAD ${FAKE_BASE}\nbranch refs/heads/${target}\n\nworktree /fake/wt\nHEAD ${FAKE_TIP}\nbranch refs/heads/tepig/gear-tooltip\n`],
     ['fetch', ''],
-    ['rev-parse --verify --quiet FETCH_HEAD', FAKE_TIP + '\n'],
+    [/^rev-parse --verify -q refs\/camp-merge\//, FAKE_TIP + '\n'],
     [`merge-base --is-ancestor ${FAKE_TIP}`, { status: 1 }],
     [`merge-base --is-ancestor ${FAKE_BASE} ${FAKE_TIP}`, ''],
     ['log --format', `${FAKE_TIP}\x1fgear\n\x1e\n`]
   ]);
-  const wrote = () => git.calls.filter((c) => /^(merge|update-ref|push|reset|checkout|rebase)\b/.test(c.args.join(' ')) && !/^merge-base/.test(c.args.join(' '))).map((c) => c.args.join(' '));
+  const wrote = () => git.calls.filter((c) => /^(merge|update-ref|push|reset|checkout|rebase)\b/.test(c.args.join(' ')) && !/^merge-base|^update-ref -d refs\/camp-merge\//.test(c.args.join(' '))).map((c) => c.args.join(' '));
   return { repo: '/fake/wwr', wt: '/fake/wt', git, wrote };
 }
 

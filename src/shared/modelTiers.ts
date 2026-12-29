@@ -6,12 +6,12 @@
  * and back up only as far as the agent's own tier. Escalations and art kinds can reach top.
  * Pure, so the Edit Agent modal shows the walk main applies.
  */
-import { cleanModelList, entryLabel, parseModelEntry, sameEntry, type AgentModelEntry } from './modelEntry';
+import { cleanModelList, entryLabel, parseModelEntry, resolveProvider, sameEntry, type AgentModelEntry } from './modelEntry';
 import { modelStrength } from './modelStrength';
 import type { Difficulty } from './difficulty';
 import { agyOn, isSonnetOrBelow, sonnetRefusal, WRITING_ENTRY, type NoSonnetWork } from './noSonnet';
 import { currentStep, type CurrentStep, type StepsCard } from './cardSteps';
-import { applyReservations, isReservationActive, reservationCovers, type Reservation } from './reservations';
+import { applyReservations, describeReservation, isReservationActive, reservationCovers, type Reservation } from './reservations';
 import { isArtWorkKind, type WorkKind } from './workKind';
 
 export const TIERS = ['top', 'strong', 'medium', 'light'] as const;
@@ -107,7 +107,8 @@ export function cardWalkFields(card: (StepsCard & { escalation?: unknown }) | nu
  *  every tier below it, then the tiers above it, nearest first, up to the ceiling.
  *  An escalated card puts its escalation tier (top when unset) in front; an art kind
  *  (splat, visual-judgment, image-making) puts top in front; nothing else ever walks top.
- *  With artProvider set, resolveAgentWalk runs an art kind on that provider, then on artFallback, and that provider on art only. */
+ *  With artProvider set, resolveAgentWalk runs an art kind on that provider, then on artFallback, and that provider on art only.
+ *  An engine set on an art card goes ahead of all of those, and an imageOnlyProviders entry walks for image-making alone. */
 export function tierWalk(agentTier: Tier, difficulty?: Difficulty, escalation?: Escalation, kind?: WorkKind, isGod = false): Tier[] {
   const own: AgentTier = isGod ? asAgentTier(agentTier) : 'strong';
   const start: AgentTier = difficulty === 'hard' ? 'strong' : difficulty === 'easy' ? 'light' : isGod ? own : 'medium';
@@ -196,6 +197,8 @@ export interface WalkEntry {
   fallback?: boolean;
   /** The writing model: its own group, so the balancer cannot trade it for a tier entry with more room. */
   writingModel?: boolean;
+  /** The engine Lime set on an art card: its own group, tried before every other entry. */
+  cardEngine?: boolean;
 }
 
 export interface AgentWalk {
@@ -222,6 +225,8 @@ export interface AgentWalk {
   writingEntry?: AgentModelEntry;
   /** Set on game design and writing: no Sonnet entry, and nothing at or below Sonnet's tier. */
   noSonnet?: NoSonnetWork;
+  /** imageOnlyProviders this walk's work never runs on. Absent on the Boss's walk: that model is Lime's own choice. */
+  imageOnly?: string[];
   /** The kind has runnable reserved engines: the walk holds only those, and a full one waits (no Claude or other fallback). */
   reservedOnly?: boolean;
   /** Set when nothing on the walk could run the Boss and further tiers were added; a worker's walk already covers every tier. */
@@ -248,13 +253,40 @@ export interface WalkInput {
   artProvider?: string;
   /** With artProvider set, where an art kind goes when that provider has no room (config artFallback, Lime 2026-12-22). */
   artFallback?: AgentModelEntry;
+  /** Providers that run image-making and nothing else (config imageOnlyProviders, Lime 2026-12-22). */
+  imageOnlyProviders?: readonly string[];
+  /** The engine Lime set on the card. An art kind tries it first, whatever artProvider and the tier lists hold. */
+  cardEngine?: AgentModelEntry | null;
+}
+
+export const DEFAULT_IMAGE_ONLY_PROVIDERS: readonly string[] = ['antigravity'];
+
+/** Config imageOnlyProviders as provider ids. Absent or null is no limit. A value or name that does not
+ *  parse adds the default back, so a typo never opens other work to it. */
+export function parseImageOnlyProviders(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) return [...DEFAULT_IMAGE_ONLY_PROVIDERS];
+  const ids = raw.map(resolveProvider);
+  const known = ids.filter((p): p is NonNullable<typeof p> => p !== null);
+  return [...new Set<string>([...known, ...(known.length < ids.length ? DEFAULT_IMAGE_ONLY_PROVIDERS : [])])];
+}
+
+/** Why an image-only provider may not run work of `kind`, or null when it may. artProvider runs every art kind, so it is never image-only. */
+export function imageOnlyRefusal(provider: string, kind: WorkKind | undefined, s: Pick<WalkInput, 'imageOnlyProviders' | 'artProvider'>): string | null {
+  if (kind === 'image-making' || provider === s.artProvider || !s.imageOnlyProviders?.includes(provider)) return null;
+  return `${provider} is set to image-making work only`;
 }
 
 /** The art settings of a config, as resolveAgentWalk takes them. An absent or malformed artFallback is Fable; null turns it off. */
-export function artWalkSettings(cfg: { artProvider?: string | null; artFallback?: unknown }): Pick<WalkInput, 'artProvider' | 'artFallback'> {
-  if (!cfg.artProvider) return {};
-  if (cfg.artFallback === null) return { artProvider: cfg.artProvider };
-  return { artProvider: cfg.artProvider, artFallback: cleanModelList([cfg.artFallback])[0] ?? FABLE_ENTRY };
+/** Why the walk's work never runs on `e`, or null: a pin, a card engine and a limit target are held to it too. */
+export const imageOnlyAway = (walk: Pick<AgentWalk, 'imageOnly'>, e: { provider: string }): string | null =>
+  walk.imageOnly?.includes(e.provider) ? `${e.provider} is set to image-making work only` : null;
+export function artWalkSettings(cfg: { artProvider?: string | null; artFallback?: unknown; imageOnlyProviders?: unknown }): Pick<WalkInput, 'artProvider' | 'artFallback' | 'imageOnlyProviders'> {
+  const imageOnlyProviders = parseImageOnlyProviders(cfg.imageOnlyProviders);
+  const imageOnly = imageOnlyProviders.length ? { imageOnlyProviders } : {};
+  if (!cfg.artProvider) return imageOnly;
+  if (cfg.artFallback === null) return { artProvider: cfg.artProvider, ...imageOnly };
+  return { artProvider: cfg.artProvider, artFallback: cleanModelList([cfg.artFallback])[0] ?? FABLE_ENTRY, ...imageOnly };
 }
 
 /** Whether a step of this kind may ever run on a Claude engine: image-making may not, so it waits for its reserved engines. */
@@ -292,13 +324,19 @@ export function liftOffSonnet(tiers: ModelTiers, entry: AgentModelEntry): AgentM
  *  applied over the walk (entries reserved for the card's kind first, from any tier). */
 export function resolveAgentWalk(given: WalkInput): AgentWalk {
   // The Boss holds cards it does not work, so a card's kind never shapes its walk.
-  const input: WalkInput = given.isGod ? { ...given, kind: undefined, noSonnet: undefined } : given;
+  const input: WalkInput = given.isGod ? { ...given, kind: undefined, noSonnet: undefined, cardEngine: undefined } : given;
   const noSonnet = input.noSonnet;
   const lowest = noSonnet ? rank(noSonnetFloor(input.tiers)) : TIERS.length - 1;
   const art = isArtWorkKind(input.kind);
   const pin = input.artProvider;
-  const kindRule = (e: AgentModelEntry): string | null =>
-    !pin || art === (e.provider === pin) ? null : art ? `${input.kind} work runs on ${pin} only` : `${pin} runs art work only`;
+  const imageOnly = (e: AgentModelEntry): string | null => imageOnlyRefusal(e.provider, input.kind, input);
+  const barred = given.isGod ? [] : (input.imageOnlyProviders ?? []).filter((p) => imageOnlyRefusal(p, input.kind, input));
+  const kindRule = (e: AgentModelEntry): string | null => {
+    const refusal = imageOnly(e);
+    // An image-only provider makes images beside artProvider, so on image-making the artProvider pin does not rule it out.
+    if (refusal || (input.kind === 'image-making' && input.imageOnlyProviders?.includes(e.provider))) return refusal;
+    return !pin || art === (e.provider === pin) ? null : art ? `${input.kind} work runs on ${pin} only` : `${pin} runs art work only`;
+  };
   const sonnetRule = (e: AgentModelEntry): string | null => (noSonnet && isSonnetOrBelow(e) ? sonnetRefusal(noSonnet) : null);
   const exclusionOf = (e: AgentModelEntry): string | null => sonnetRule(e) ?? kindRule(e) ?? input.exclusion?.(e) ?? null;
   const order = tierWalk(input.agentTier, input.difficulty, input.escalation, input.kind, !!input.isGod).filter((t) => rank(t) <= lowest);
@@ -363,7 +401,7 @@ export function resolveAgentWalk(given: WalkInput): AgentWalk {
   const walk: WalkEntry[] = reservedOnly ? preferred : claudeBarred ? ordered.filter((w) => w.entry.provider !== 'claude') : [...ordered];
   const fallback = pin && art && !reservedOnly ? input.artFallback : undefined;
   if (fallback && (fallback.provider !== 'claude' || kindMayUseClaude(input.kind)) && !walk.some((w) => sameEntry(w.entry, fallback))) {
-    const why = sonnetRule(fallback) ?? input.exclusion?.(fallback) ?? null;
+    const why = sonnetRule(fallback) ?? imageOnly(fallback) ?? input.exclusion?.(fallback) ?? null;
     const tier = tierOfEntry(input.tiers, fallback) ?? 'top';
     for (let i = excluded.length - 1; i >= 0; i--) if (sameEntry(excluded[i].entry, fallback)) excluded.splice(i, 1);
     if (why) excluded.push({ entry: fallback, tier, reason: why });
@@ -380,8 +418,25 @@ export function resolveAgentWalk(given: WalkInput): AgentWalk {
     if (why) excluded.push({ entry: WRITING_ENTRY, tier: first.tier, reason: why });
     else walk.unshift(...applyReservations([first], reservations, input.kind, nowMs, (w) => w.entry).list);
   }
+  const engine = art && input.cardEngine?.model ? input.cardEngine : undefined;
+  if (engine) {
+    const at = walk.findIndex((w) => sameEntry(w.entry, engine));
+    const tier = walk[at]?.tier ?? tierOfEntry(input.tiers, engine) ?? 'top';
+    // The tier lists' own entry carries the usage cap Lime set there.
+    const entry = walk[at]?.entry ?? TIERS.flatMap((x) => input.tiers[x] ?? []).find((x) => sameEntry(x, engine)) ?? engine;
+    const reserved = active.find((r) => reservationCovers(r, engine) && !(input.kind && r.kinds.includes(input.kind)));
+    const why = sonnetRule(engine) ?? imageOnly(engine) ?? input.exclusion?.(engine) ?? (reserved ? describeReservation(reserved) : null);
+    for (let i = excluded.length - 1; i >= 0; i--) if (sameEntry(excluded[i].entry, engine)) excluded.splice(i, 1);
+    if (at >= 0) walk.splice(at, 1);
+    if (why) excluded.push({ entry, tier, reason: why });
+    else walk.unshift({ entry, tier, cardEngine: true });
+  }
+  const kindLimits = [
+    ...(pin ? [`art runs on ${pin} only and ${pin} runs art only`] : []),
+    ...(input.imageOnlyProviders?.length ? [`${input.imageOnlyProviders.join(', ')} set to image-making only`] : [])
+  ].join('; ');
   const kindBlocked = !walk.length && excluded.some((x) => kindRule(x.entry) !== null)
-    ? `nothing this agent can run is allowed for ${art ? input.kind : 'non-art'} work: art runs on ${pin} only and ${pin} runs art only`
+    ? `nothing this agent can run is allowed for ${art ? input.kind : 'non-art'} work: ${kindLimits}`
     : undefined;
   const notes = [...new Set([...onWalk.notes, ...everywhere.notes.filter((n) => / preferred for /.test(n)),
     ...((claudeBarred || reservedOnly) && walk.length < ordered.length ? [`kind ${input.kind}: only its reserved engines are on the walk; a full engine waits`] : [])])];
@@ -400,6 +455,7 @@ export function resolveAgentWalk(given: WalkInput): AgentWalk {
     ...(widened ? { widened } : {}),
     ...(escalated ? { escalated } : {}),
     ...(noSonnet ? { noSonnet } : {}),
+    ...(barred.length ? { imageOnly: barred } : {}),
     ...(writingEntry ? { writingEntry } : {})
   };
 }

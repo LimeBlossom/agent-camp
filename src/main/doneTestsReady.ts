@@ -1,12 +1,13 @@
 import { isTestsStep, stepsView, type StepsCard } from '../shared/cardSteps';
+import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
 import { resolveDoneCardCached } from './doneCard';
 
 /** The worker-facing refusal for a done whose code card never sent testsReady for its tests step. */
 export interface DoneTestsReadyRefusal { id: string; reason: string }
 
 /** The testsReady a worker sends before its done: the exact shape the refusal names. */
-export const testsReadyPatchShape = (id: string): string =>
-  `finish_card {"cardId":"${id}","uncovered":[{"step":<n>,"why":"<text>"}] (one per step not covered; [] if none),"brief":...,"summary":...} (it records the testsReady branch, worktree and head itself)`;
+export const testsReadyPatchShape = (id: string, engine: CampToolEngine): string =>
+  `${campToolCall('finish_card', engine)} {"cardId":"${id}","uncovered":[{"step":<n>,"why":"<text>"}] (one per step not covered; [] if none),"brief":...,"summary":...} (it records the testsReady branch, worktree and head itself)`;
 
 /** Card 2345: the sha a done claims its fix already landed at ("landed at <sha>" in its subject or body), or undefined. */
 export function landedClaim(msg: { subject?: unknown; body?: unknown }): string | undefined {
@@ -23,7 +24,8 @@ export function doneTestsReadyRefusal(
   msg: { act?: unknown; to?: unknown; subject?: unknown; body?: unknown; conversation?: unknown },
   tasks: readonly unknown[],
   isBossTarget: (to: string) => boolean,
-  wakeCardIds: readonly string[]
+  wakeCardIds: readonly string[],
+  engine: CampToolEngine
 ): DoneTestsReadyRefusal | undefined {
   if (msg.act !== 'done' || typeof msg.to !== 'string' || !isBossTarget(msg.to)) return undefined;
   const r = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], tasks, wakeCardIds);
@@ -36,6 +38,6 @@ export function doneTestsReadyRefusal(
   const id = String(card.id);
   return {
     id,
-    reason: `card ${id} has a tests step and no testsReady, so this done is held: the tests-first checkpoint was skipped; nothing was merged or parked and the Boss was not told yet. Commit the failing tests on your branch, then call the camp tool: ${testsReadyPatchShape(id)}`
+    reason: `card ${id} has a tests step and no testsReady, so this done is held: the tests-first checkpoint was skipped; nothing was merged or parked and the Boss was not told yet. Commit the failing tests on your branch, then call the camp tool: ${testsReadyPatchShape(id, engine)}`
   };
 }

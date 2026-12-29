@@ -18,6 +18,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, join, relative, isAbsolute, sep } from 'node:path';
+import { liveClaudeGitDirs } from './claudeConfigFence';
 import { gitDirsOf } from './gitDirs';
 import { projectJailedEnv } from './projects';
 import { installUnityRefusal, unityMasks, type JailMask } from './jailUnity';
@@ -495,7 +496,11 @@ export function jailPlan(o: {
   const cwd = real(o.cwd) ?? o.cwd;
   // A worktree in the scratch folder commits through the main repo's git dir. The reviewer
   // tests a branch in a shared clone inside its scratch instead.
-  if (inside(cwd, scratch) && !reviewer) for (const g of gitDirsOf(cwd)) { const r = real(g); if (r) writable.push(r); }
+  // The live ~/.claude is never one of them: workers edit a copy (claudeCopy.ts), whose .git they could point there.
+  const claudeHome = real(join(o.home, '.claude'));
+  const cwdGitDirs = gitDirsOf(cwd).map(real).filter((g): g is string => !!g);
+  const cwdOnClaude = !!claudeHome && cwdGitDirs.some((g) => inside(g, claudeHome));
+  if (inside(cwd, scratch) && !reviewer && !cwdOnClaude) writable.push(...cwdGitDirs);
   for (const p of [...state.writable, ...HOME_TOOL_STATE]) { try { mkdirSync(join(o.home, p), { recursive: true }); } catch { /* dropped below */ } }
   for (const d of [...state.writable, ...HOME_TOOL_STATE].map((p) => join(o.home, p))) {
     const r = real(d);
@@ -528,12 +533,16 @@ export function jailPlan(o: {
     writable.push(t);
     for (const g of gitDirsOf(t)) { const r = real(g); if (r) writable.push(r); }
   }
-  const gitOver = reviewer ? [] : mainTrees.flatMap((t) => gitDirsOf(t)).map(real).filter((p): p is string => !!p);
+  // Whatever named a folder (cwd, an extra folder, a project repo), only the Boss writes the live ~/.claude/.git.
+  const liveClaude = boss ? [] : liveClaudeGitDirs(o.home);
+  const offLive = (p: string): boolean => !liveClaude.some((g) => inside(p, g));
+  const gitOver = reviewer ? [] : mainTrees.flatMap((t) => gitDirsOf(t)).map(real).filter((p): p is string => !!p && offLive(p));
   const gitMeta = harden.readOnlyGitMeta
-    ? gitMetaOf([hiveRoot, ...mainTrees, ...bossTrees, ...(inside(cwd, scratch) ? [cwd] : [])])
+    ? gitMetaOf([hiveRoot, ...mainTrees, ...bossTrees, ...(inside(cwd, scratch) && !cwdOnClaude ? [cwd] : [])])
     : { paths: [] as string[] };
   if (gitMeta.error) return { ok: false, error: gitMeta.error };
-  const gitMetaReadOnly = gitMeta.paths;
+  // A writable folder that holds the live .git keeps it read-only underneath.
+  const gitMetaReadOnly = [...new Set([...gitMeta.paths, ...liveClaude.filter((g) => [...writable, ...gitOver].some((w) => inside(g, w) && w !== g))])];
   const readOnly = [...[join(o.hiveRoot, 'bin'), ...state.readOnly.map((p) => join(o.home, p)), ...providerRo]
     .map(real).filter((p): p is string => !!p), ...runtime, ...mainTrees];
   const hidden = HIDDEN_HOME.map((p) => real(join(o.home, p))).filter((p): p is string => !!p);
@@ -555,11 +564,11 @@ export function jailPlan(o: {
     if (!dir) return { ok: false, error: `the jail network folder ${o.net.dir} does not exist` };
     net = { ...o.net, dir };
   }
-  const pins = !boss && !reviewer ? baseRefPinsOf((o.baseRefs ?? []).filter((b) => { const r = b.repo ? real(b.repo) : null; return !!r && treesReal.some((t) => inside(t, r)); }), o.agentId.replace(/-[a-z0-9]{6,10}$/, ''), scratch) : { pins: [], refs: [], own: [] } as ReturnType<typeof baseRefPinsOf>;
+  const pins = !boss && !reviewer ? baseRefPinsOf((o.baseRefs ?? []).filter((b) => { const r = b.repo ? real(b.repo) : null; return !!r && !liveClaude.some((g) => inside(g, r)) && treesReal.some((t) => inside(t, r)); }), o.agentId.replace(/-[a-z0-9]{6,10}$/, ''), scratch) : { pins: [], refs: [], own: [] } as ReturnType<typeof baseRefPinsOf>;
   if (pins.error) return { ok: false, error: pins.error };
   const masks = unityMasks(o.home, o.unityEditorRoot, net?.dir);
   // Parents first: a later bind of a parent would cover a bind made inside it.
-  const ordered = [...new Set(writable)].sort((a, b) => a.length - b.length);
+  const ordered = [...new Set(writable)].filter(offLive).sort((a, b) => a.length - b.length);
   return {
     ok: true,
     plan: {

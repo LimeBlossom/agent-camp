@@ -1,9 +1,14 @@
+import { isBacklogged } from './backlog';
+
 /** Capabilities a card's work needs (Lime, 2026-11-21: the work sets an agent's workspace,
  *  not a per-agent flag). Any of an agent's cards that is not done grants its needs. */
-export const CARD_NEEDS = ['unity', 'network', 'chrome'] as const;
+export const CARD_NEEDS = ['unity', 'network', 'chrome', 'libvirt'] as const;
+
+/** Card 4406: libvirt (the host VM socket) is granted only while the card is open: not done, declined, failed, escalated or closed, and not backlogged. */
+export const LIBVIRT_OPEN = ['todo', 'doing', 'review', 'blocked'] as const;
 export type CardNeed = typeof CARD_NEEDS[number];
 /** The `needs` field's tool text, one copy so create_card and patch_card cannot drift. */
-export const CARD_NEEDS_DESCRIPTION = 'Capabilities the work needs: "unity" (Unity batch runs), "network" (Codex sandbox network), "chrome" (Claude in Chrome). Held while the card is open; null clears';
+export const CARD_NEEDS_DESCRIPTION = 'Capabilities the work needs: "unity" (Unity batch runs), "network" (Codex sandbox network), "chrome" (Claude in Chrome), "libvirt" (win11 VM through Camp\'s broker). Held while the card is open; null clears';
 
 export function isCardNeed(v: unknown): v is CardNeed {
   return typeof v === 'string' && (CARD_NEEDS as readonly string[]).includes(v);
@@ -35,9 +40,14 @@ export function cardNeedsOf(tasks: readonly unknown[], agentId: string): CardNee
   const cards = Object.fromEntries(CARD_NEEDS.map((n) => [n, [] as string[]])) as Record<CardNeed, string[]>;
   for (const t of tasks) {
     if (!t || typeof t !== 'object') continue;
-    const c = t as { id?: unknown; assignee?: unknown; status?: unknown; needs?: unknown };
+    const c = t as { id?: unknown; assignee?: unknown; status?: unknown; needs?: unknown; backloggedAt?: unknown };
     if (c.assignee !== agentId || c.status === 'done' || !Array.isArray(c.needs)) continue;
-    for (const n of c.needs) if (isCardNeed(n) && !cards[n].includes(String(c.id))) cards[n].push(String(c.id));
+    const libvirtOpen = (LIBVIRT_OPEN as readonly unknown[]).includes(c.status) && !isBacklogged(c);
+    for (const n of c.needs) {
+      if (!isCardNeed(n) || cards[n].includes(String(c.id))) continue;
+      if (n === 'libvirt' && !libvirtOpen) continue;
+      cards[n].push(String(c.id));
+    }
   }
   return { needs: CARD_NEEDS.filter((n) => cards[n].length > 0), cards };
 }

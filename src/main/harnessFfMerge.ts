@@ -14,24 +14,32 @@ import { cardSteps, isVisualGate } from '../shared/cardSteps';
 import { cardOwner } from '../shared/settleHandoff';
 import { netHigherApproved, netHigherVerdict } from './taskPatch';
 import { PENDING_GATE_RE, hasPendingGate } from './taskPatchShared';
+import { isReviewerAskText } from '../shared/bossHold';
+import { retireAsk } from './limeFailedAsk';
+import type { HiveTask } from './hiveTypes';
 import { tokensError, tokensHasApproval, type TokensField } from '../shared/closeFields';
 import { peekRenderedPromptChars, prewarmRenderedPrompt } from './promptRender';
 import { addsNothingPastApproval, deriveDiffTokens, diffChangesWakeCode, harnessDerivedTokens, promptTextDelta, renderBrokenByBranch } from './promptPricing';
 import { limeApprovalCovers } from './approvedMerge';
 import { latestVisualAnswer, visualAnswerApproves } from '../shared/visualAsk';
 import { compareRebase, holdsUnseenCommit, orderedPatchIds } from './cleanRebase';
-import { GATE_REBASE, GATE_REBASE_ARGS, gateResolutionsOf } from './gateResolution';
+import { cardBase, cardRevs } from './cardRange';
+import { GATE_REBASE, GATE_REBASE_ARGS, gateOriginsOf, gateResolutionsOf } from './gateResolution';
 import { doneBranchClaims, doneMessageText, resolveDoneCard } from './doneCard';
 import type { CampSuiteEvidence, CampSuitePlan } from './campMergeSuite';
 import { listAiTrailerCommits } from './mergePreflight';
 import { runThroughWorktreeRace } from './gitWorktreeRace';
+import { fetchTip } from './gitFetchTip';
 import { withRepoMergeLock } from './repoMergeLock';
+import { claudeMergeRefusal } from './cardRepoWork';
 import { isParkCommitSubject } from '../shared/parkCommit';
-import { PROJECTS_FILE, type ProjectSuite } from './projects';
+import { PROJECTS_FILE, type ProjectSuite, type RuleSkips } from './projects';
+import { ruleHoldReason, ruleWorker, type CardRuleHold, type CheckRun } from './ruleCheck';
 import { knownRedGuidance, DeclineCause, QueuedCampSuite, campRunsSuite } from './harnessFfMergeMail';
 import { dirtyOverlap, treeStatus } from './dirtyOverlap';
 import { INTEGRATION_BRANCH, RosterEntry, defaultGit, isRaw, resolveRepoKind, cleanBranch, isValidBranch, headNamedIn, workerBranchPrefixes, typedMergeBranch, skippedCardBranches, isAnotherWorkersBranch, typedCardBranches, resolveCommit, branchExists, branchIntegratedIn, recordedMergeOnTarget, recordedLandingOf, branchTip, acceptedElsewhere, cardMergeBranch, landableBranch, patchIdOf, canonicalPath, MIN_RECORDED_SHA_LENGTH, findWorktree, RepoKind } from './harnessFfMergeRepo';
 import { removeWorktreeGuarded } from './worktreeGuard';
+import { campToolCall, campToolEngine } from '../shared/campToolCall';
 export { knownRedGuidance, campRunsSuite, declineMail } from './harnessFfMergeMail';
 export type { DeclineCause, QueuedCampSuite } from './harnessFfMergeMail';
 export { parseDirtyPaths } from './dirtyOverlap';
@@ -55,9 +63,13 @@ export interface HarnessFfMergeDeps {
   bases?: Record<string, string>;
   /** Each kind's test and type check setting (mergeProjects): the gate runs it instead of reading the worker's line. */
   suites?: Record<string, ProjectSuite>;
+  /** The names each repo's rule hold ignores, by repo path (projects.json ruleSkipNames). */
+  ruleSkips?: Record<string, RuleSkips>;
   git?: (cwd: string, args: string[]) => { status: number; stdout: string; stderr: string };
   /** Card 2232: where a landed target is pushed and a failed push is asked about. Unset in unit tests that merge into a bare fixture. */
   land?: LandDeps;
+  /** Runs check-wikilinks for the rule hold (tests inject one). */
+  wikilinkRun?: CheckRun;
   /** Card stickyappr: clears a harness prompt-growth hold on the card once a done measures no growth. */
   liftNetHold?: (cardId: string) => void;
 }
@@ -151,6 +163,8 @@ export type HarnessFfMergeOutcome =
       reviewGate?: true;
       /** With reviewGate: the hold is a missing Snivy visual PASS at the tip (card 650); the worker gets the capture instruction. */
       visualVerdictMissing?: true;
+      /** Card 4946: the diff changes code a recorded rule names; the worker confirms or updates the rule. */
+      ruleHold?: CardRuleHold;
       /** Set when a worker's done declared partial scope or requested a Boss decision. */
       partialHold?: true;
       decisionQuestion?: string;
@@ -164,6 +178,8 @@ export type HarnessFfMergeOutcome =
       tokens?: TokensField;
       /** Set when a tests-first handoff's tip waits for the Boss's reviewPassed: the done is kept to replay then (card 2182). */
       awaitsReview?: true;
+      /** The branch is another worker's and nothing made it the sender's: the sender is told how to move the commits. */
+      notOwner?: true;
       /** The branch tip is already on the target but the card records no merge of it: the close names that, not a missing merge. */
       landedUnrecorded?: true;
       /** Card 491: the target is diverged from its upstream or cannot fast-forward; the Boss was mailed and the card is not blamed. */
@@ -289,6 +305,18 @@ function checkoutOf(repo: string, branch: string, gitCmd = defaultGit): { path: 
     if (at && on && on[1] === branch) return { path: at[1], main: i === 0 };
   }
   return null;
+}
+
+/** Where a held branch is worked, for the Boss's mail: a tree the done names that has it checked out, else the linked
+ *  worktree that does. Never the repo's own tree. */
+export function workerTreeOf(repo: string, branch: string, doneText: string, gitCmd = defaultGit): string | undefined {
+  for (const [, named] of doneText.matchAll(/(?:^|[\s`'"(=:\[])(\/[^\s`'"()<>\[\]|,;*]+)/g)) {
+    const dir = named.replace(/[.:]+$/, '');
+    if (!existsSync(join(dir, '.git')) || canonicalPath(dir) === canonicalPath(repo)) continue;
+    if (gitCmd(dir, ['symbolic-ref', '--quiet', 'HEAD']).stdout.trim() === `refs/heads/${branch}`) return dir;
+  }
+  const checkout = checkoutOf(repo, branch, gitCmd);
+  return checkout && !checkout.main ? checkout.path : undefined;
 }
 
 /** Why `target` cannot take a merge in `repo`, or null when it is a local branch there. */
@@ -450,6 +478,8 @@ export function evaluateAndExecuteFfMerge(opts: {
   const absent = missingTarget(repo, target, gitCmd);
   if (absent) return { kind: 'skipped', ok: false, skipped: true, repo, branch, target, reason: absent, cardId: opts.cardId };
   const refuse = (reason: string): HarnessFfMergeOutcome => ({ kind: 'refused', ok: false, refused: true, repo, branch, target, reason, cardId: opts.cardId });
+  const closed = claudeMergeRefusal(repo);
+  if (closed) return refuse(closed);
   // A report naming the target's own tip never makes the target the source. A worker's done that names a head already on
   // the target is a late report (skipped); a close never skips on it, so the close is refused.
   if (branch === target) {
@@ -465,9 +495,9 @@ export function evaluateAndExecuteFfMerge(opts: {
   }
   const worktree = opts.worktree || findWorktree(repo, branch, opts.text, gitCmd);
 
-  // Gate 1: Fetch first
-  const fetchRes = runThroughWorktreeRace(() => gitCmd(repo, ['fetch', worktree, branch]));
-  if (fetchRes.status !== 0) {
+  // Gate 1: Fetch first. The tip is pinned to its sha, so no other fetch in this repo can empty or repoint it.
+  const fetched = fetchTip(gitCmd, repo, worktree, branch);
+  if (fetched.status !== 0) {
     return {
       kind: 'declined',
       ok: false,
@@ -476,25 +506,25 @@ export function evaluateAndExecuteFfMerge(opts: {
       target,
       gate: 1,
       cause: 'fetch',
-      reason: `git fetch failed: ${(fetchRes.stderr || fetchRes.stdout).trim()}`,
+      reason: `git fetch failed: ${(fetched.stderr || fetched.stdout).trim()}`,
       cardId: opts.cardId
     };
   }
-
-  // FETCH_HEAD is rewritten by every fetch in this repo (other cards, gate suites): pin the tip we just fetched to its sha
-  // before anything else runs, so a concurrent fetch can never empty or repoint the revision the checks below use.
-  let tip = resolveCommit(repo, 'FETCH_HEAD', gitCmd);
-  if (!tip) {
-    const probe = gitCmd(repo, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}']);
-    return { kind: 'declined', ok: false, repo, branch, target, gate: 1, cause: 'fetch', reason: `git fetch of ${branch} left no usable FETCH_HEAD in ${repo} (git rev-parse exit ${probe.status}): ${(probe.stderr || probe.stdout).trim() || 'no output'}`, cardId: opts.cardId };
-  }
+  let tip = fetched.sha;
+  // The review approved `expectedHead`: that commit, or a rebase of it that carries the same patches.
+  const reviewed = (head: string): boolean => {
+    if (!opts.expectedHead) return false;
+    if (head === opts.expectedHead) return true;
+    const key = patchKeyOf(repo, opts.expectedHead, target, gitCmd);
+    return !!key && key === patchKeyOf(repo, head, target, gitCmd);
+  };
   // A re-sent or late report for work already on the target: nothing to merge or redo.
   if (gitCmd(repo, ['merge-base', '--is-ancestor', tip, target]).status === 0) {
     const integrated = `${branch} is already integrated into ${target}`;
     const ahead = worktreeAheadOf(repo, worktree, target, gitCmd);
     // The review approved exactly the worktree's head and it builds on the branch tip (a detached or lagging
     // branch ref): that head is the work to merge, so the stale ref does not make it "integrated".
-    const reviewedAhead = Boolean(ahead && opts.expectedHead && ahead === opts.expectedHead);
+    const reviewedAhead = Boolean(ahead && reviewed(ahead));
     if (ahead && !reviewedAhead) {
       return {
         kind: 'refused',
@@ -524,7 +554,7 @@ export function evaluateAndExecuteFfMerge(opts: {
   }
 
   // Lime's rule: no AI co-author trailer in any repo. The worker amends its commit; the harness does not rewrite it.
-  const listed = listAiTrailerCommits(repo, `${target}..${tip}`, gitCmd);
+  const listed = listAiTrailerCommits(repo, cardRevs(repo, target, tip, gitCmd) ?? `${target}..${tip}`, gitCmd);
   if ('error' in listed) {
     const diverged = gitCmd(repo, ['merge-base', '--is-ancestor', target, tip]).status === 0 ? '' : `; ${branch} also does not fast-forward onto ${target}`;
     return { ...refuse(`could not list ${branch} commits to check for AI co-author trailers (${listed.error})${diverged}: re-send after fixing git log in ${repo}`), mayClear: true } as HarnessFfMergeOutcome;
@@ -651,7 +681,7 @@ export function evaluateAndExecuteFfMerge(opts: {
   // Lime's main tree keeps whatever it has checked out: only a target it is on moves through a merge.
   const before = base ?? (resolveCommit(repo, `refs/heads/${target}`, gitCmd) as string);
   const incoming = candidate ?? tip;
-  if (opts.expectedHead && resolveCommit(repo, incoming, gitCmd) !== opts.expectedHead) {
+  if (opts.expectedHead && !reviewed(resolveCommit(repo, incoming, gitCmd) ?? incoming)) {
     return refuse(`${branch} moved after the merge review (reviewed ${opts.expectedHead.slice(0, 8)}): not merged`);
   }
   if (opts.dryRun) {
@@ -711,6 +741,18 @@ function branchOwner(branch: string, sender: string, roster?: readonly RosterEnt
   if (self ? keys(self).includes(prefix) : workerKey(sender.replace(/-[a-z0-9]+$/i, '')) === prefix) return null;
   const other = roster.find((a) => a.id !== sender && keys(a).includes(prefix));
   return other ? other.id : null;
+}
+
+/** The card's holder finished on a former worker's branch of it, so the branch is now theirs: no commits to move.
+ *  The done must cite the branch's tip (finish_card's does) or the head a gate move made that tip from, so a pick the harness made alone never merges stale work. */
+function takesOver(card: Record<string, unknown>, cardId: string | undefined, branch: string, sender: string, text: string, repo: string, gitCmd: typeof defaultGit): boolean {
+  if (!cardId || cardOwner(card as never) !== sender) return false;
+  const prior = Array.isArray(card.priorBranches) ? card.priorBranches : [];
+  if (!prior.includes(branch) && !branch.split('/').includes(cardId)) return false;
+  const tip = resolveCommit(repo, `refs/heads/${branch}`, gitCmd);
+  // The suite gate rebases the branch after the done was sent: the card's gate moves lead the new tip back to the cited one.
+  const cited = tip ? gateOriginsOf(card, tip) : [];
+  return [...text.matchAll(/\b[0-9a-f]{7,40}\b/gi)].some((m) => cited.includes(resolveCommit(repo, m[0], gitCmd)?.toLowerCase() ?? ''));
 }
 
 /** Why a done must not auto-merge before a review, or null. */
@@ -774,11 +816,11 @@ export function warmDoneRenders(
 ): Promise<void> | undefined {
   const t = doneMeasureTarget(sender, msg, tasks, deps, roster, wakeCardIds);
   if (!t) return undefined;
-  const base = t.gitCmd(t.repo, ['merge-base', t.target, `refs/heads/${t.branch}`]);
+  const base = cardBase(t.repo, t.target, `refs/heads/${t.branch}`, t.gitCmd);
   const tip = t.gitCmd(t.repo, ['rev-parse', '--verify', `refs/heads/${t.branch}^{commit}`]);
-  if (base.status !== 0 || tip.status !== 0) return undefined;
-  if (diffChangesWakeCode(t.repo, base.stdout.trim(), `refs/heads/${t.branch}`, t.gitCmd)) return undefined;
-  const shas = [base.stdout.trim(), tip.stdout.trim()].filter((x) => x && peekRenderedPromptChars(x) === 'unknown');
+  if (!base || tip.status !== 0) return undefined;
+  if (diffChangesWakeCode(t.repo, base, `refs/heads/${t.branch}`, t.gitCmd)) return undefined;
+  const shas = [base, tip.stdout.trim()].filter((x) => x && peekRenderedPromptChars(x) === 'unknown');
   if (!shas.length) return undefined;
   return Promise.all(shas.map((x) => prewarmRenderedPrompt(t.repo, x, t.gitCmd))).then(() => undefined);
 }
@@ -999,6 +1041,49 @@ export function needsLimeApproval(card: Record<string, unknown>, at?: LookAt): b
   return !(at?.repo && at.target && at.head && visualApprovalCovers(card, at.repo, at.target, at.head, at.gitCmd));
 }
 
+/** The harness measures prompt text growth itself on these cards. */
+function measuresPromptText(card: Record<string, unknown> | null | undefined): boolean {
+  return card?.project === 'PokeCamp' && !netHigherApproved(card) && !tokensHasApproval(card.tokens);
+}
+
+/** Lime's recorded approval covers the branch tip, as the merge judges it. A later head is carried only while it adds nothing
+ *  past the head the approval was measured at (findingFixFrom, else the approved head). */
+function limeStillCovers(card: Record<string, unknown>, repo: string, target: string, branch: string, gitCmd = defaultGit): boolean {
+  return limeApprovalCovers(card, repo, target, `refs/heads/${branch}`, branch, !measuresPromptText(card) || addsNothingPastApproval(repo, target, branch, card.limeApproval, gitCmd));
+}
+
+type HeldWork = { repo?: string; target?: string; branch?: string; head?: string };
+
+/** The harness's own open "send it to a reviewer?" asks. A review accept answers them; nothing else does. */
+function reviewerAsksOpen(task: HiveTask): NonNullable<HiveTask['humanQA']> {
+  return (task.humanQA ?? []).filter((e) => !e.a && !e.dismissedAt && e.askedBy === 'harness' && isReviewerAskText(task.id, e.q));
+}
+
+/** When an approval of Lime's covers the work and only an open question keeps the hold, that question. */
+export function questionStillHolding(card: Record<string, unknown>, of: HeldWork, accepted: boolean): string | undefined {
+  const task = card as unknown as HiveTask;
+  const answered = accepted ? reviewerAsksOpen(task) : [];
+  const open = (task.humanQA ?? []).filter((e) => !e.a && !e.dismissedAt && !answered.includes(e));
+  if (!open.length) return undefined;
+  const without = { ...card, humanQA: (task.humanQA ?? []).filter((e) => !open.includes(e)) };
+  return approvalAnswersHold(without, of, accepted) ? String(open[0].q).split('\n')[0] : undefined;
+}
+
+/** Null while Lime still owes an answer, else what to write beside lifting the hold. On accepted work the harness's open
+ *  reviewer asks never count against the approval and are withdrawn with the hold. */
+export function approvalAnswersHold(card: Record<string, unknown>, of: HeldWork, accepted = true): { humanQA?: HiveTask['humanQA'] } | null {
+  const { repo, target = '', branch } = of;
+  if (!repo || !branch) return null;
+  const task = card as unknown as HiveTask;
+  const moot = accepted ? reviewerAsksOpen(task) : [];
+  const now = new Date().toISOString();
+  const left = moot.reduce((t, ask) => ({ ...t, humanQA: retireAsk(t, ask.q, now, 'Withdrawn: the reviewer accepted the work.') ?? t.humanQA }), task);
+  const raw = left as unknown as Record<string, unknown>;
+  if (!limeStillCovers(raw, repo, target, branch)) return null;
+  if (needsLimeApproval({ ...raw, approvalRequired: false }, { repo, target, head: of.head || `refs/heads/${branch}` })) return null;
+  return moot.length ? { humanQA: left.humanQA } : {};
+}
+
 /** Each hold that keeps the card waiting on Lime, by name, so a refusal says which one is still set. */
 export function approvalHolds(card: Record<string, unknown>): string[] {
   const holds: string[] = [];
@@ -1141,6 +1226,8 @@ function handleHarnessFfMergeOn(
   // Only the assignee's handoff on its own card runs the gates; an unattributed report is no handoff.
   if (!card) return null;
   const campClose = closing && resolveRepoKind(card, text) === 'Camp';
+  const engine = campToolEngine(roster?.find((a) => a.id === sender)?.provider);
+  const finishCard = campToolCall('finish_card', engine);
 
   const gitCmd = deps?.git || defaultGit;
   const repos = deps?.repos ?? {};
@@ -1158,7 +1245,8 @@ function handleHarnessFfMergeOn(
   const cardId = typeof card?.id === 'string' ? card.id : undefined;
   const project = typeof card.project === 'string' ? card.project.trim() : '';
   const rp = isRaw(card.reviewPassed) ? card.reviewPassed : null;
-  const replay = (msg as { replay?: unknown }).replay === true;
+  // A replay that goes back to review is judged like a worker's done; it stays bound to its card as a replay (card 4946).
+  const replay = (msg as { replay?: unknown }).replay === true && (msg as { beforeReview?: unknown }).beforeReview !== true;
   // An accepted done replays against live projects.json (card 1240): a repo or base that changed since the review, or a
   // project that lost its repo, holds with nothing merged rather than merging the reviewed branch somewhere else.
   if (replay && rp && project && typeof rp.repo === 'string' && rp.repo) {
@@ -1214,17 +1302,18 @@ function handleHarnessFfMergeOn(
     if (landed) {
       return { kind: 'skipped', ok: false, skipped: true, repo, branch: '', target, reason: `${cardId ?? 'the card'}'s recorded merge ${landed.slice(0, 9)} is already on ${target}`, cardId, alreadyMerged: true, head: landed };
     }
-    const declared = typedCardBranches(card);
+    const declared = [...new Set(typedCardBranches(card))];
     // A non-close done whose branch is missing or was never typed is a handoff that cannot merge: refuse it back to
     // the worker with the reason, never drop it silently.
     if (!campClose && (declared.length > 0 || BRANCH_CLAIM.test(text))) {
       const own = `${workerBranchPrefixes(sender, roster)[0]}/${cardId ?? '<card id>'}`;
       const skipped = skippedCardBranches(repo, card, sender, roster, gitCmd);
+      const missing = declared.filter((b) => !branchExists(repo, b, '', gitCmd));
       const reason = skipped.length > 0
-        ? `${skipped.join(' and ')} in ${repo} is under another worker's name and no review accepted its tip, so nothing can merge: put your work on ${own} (git checkout -b ${own}), then run finish_card again`
-        : declared.length > 0
-        ? `${declared.join(' or ')} ${declared.length > 1 ? 'do' : 'does'} not exist in ${repo}, so nothing can merge: put your work on ${declared[0]} (git checkout -b ${declared[0]}), then run finish_card again`
-        : `card ${cardId ?? '?'} has no typed branch, so nothing can merge: put your work on ${own} (git checkout -b ${own}, or if that branch exists, check it out and merge your work into it), then run finish_card again`;
+        ? `${skipped.map((b) => `${b} @ ${resolveCommit(repo, `refs/heads/${b}`, gitCmd)?.slice(0, 8)}`).join(' and ')} in ${repo} ${skipped.length > 1 ? 'are each' : 'is'} under another worker's name and no review accepted ${skipped.length > 1 ? 'their tips' : 'its tip'}, so nothing can merge: put your work on ${own} (git checkout -b ${own}), then call ${finishCard} again`
+        : missing.length > 0
+        ? `${missing.join(' or ')} ${missing.length > 1 ? 'do' : 'does'} not exist in ${repo}, so nothing can merge: put your work on ${missing[0]} (git checkout -b ${missing[0]}), then call ${finishCard} again`
+        : `card ${cardId ?? '?'} has no ${declared.length > 0 ? 'branch with work to merge' : 'typed branch'}, so nothing can merge: put your work on ${own} (git checkout -b ${own}, or if that branch exists, check it out and merge your work into it), then call ${finishCard} again`;
       return { kind: 'refused', ok: false, refused: true, repo, branch: declared[0] ?? `${sender}/${cardId ?? ''}`, target, reason, cardId };
     }
     if (!campClose) return null; // No typed branch: the report is not a merge handoff
@@ -1243,7 +1332,7 @@ function handleHarnessFfMergeOn(
   const declaredNames = [card?.branch, card?.resolvedBranch].filter((b): b is string => typeof b === 'string').map(cleanBranch);
   const declared = campClose || branch !== typed || declaredNames.includes(branch);
 
-  const skip = (reason: string, flag: { alreadyMerged?: true; landedUnrecorded?: true; awaitsReview?: true; head?: string } = {}): HarnessFfMergeOutcome => ({ kind: 'skipped', ok: false, skipped: true, repo, branch, target, reason, cardId, ...flag });
+  const skip = (reason: string, flag: { alreadyMerged?: true; landedUnrecorded?: true; awaitsReview?: true; notOwner?: true; head?: string } = {}): HarnessFfMergeOutcome => ({ kind: 'skipped', ok: false, skipped: true, repo, branch, target, reason, cardId, ...flag });
 
   if (card?.merge === false) return skip(`card ${cardId} was closed as dropped (merge: false)`);
   if (card?.status === 'done') return skip(`card ${cardId} is already closed`);
@@ -1264,10 +1353,10 @@ function handleHarnessFfMergeOn(
   if (ownClaims.some(competes) && !ownClaims.some((c) => cleanBranch(c).toLowerCase() === branch.toLowerCase())) {
     return {
       kind: 'refused', ok: false, refused: true, repo, branch, target, cardId,
-      reason: `the done names ${ownClaims.join(' and ')} as its branch, but card ${cardId ?? '?'} merges ${branch}; check out ${branch}, merge your work into it and run finish_card again; if ${branch} is not this card's work, tell the Boss`
+      reason: `the done names ${ownClaims.join(' and ')} as its branch, but card ${cardId ?? '?'} merges ${branch}; check out ${branch}, merge your work into it and call ${finishCard} again; if ${branch} is not this card's work, tell the Boss`
     };
   }
-  const elsewhere = closing ? null : acceptedElsewhere(repo, card, branch, target, gitCmd);
+  const elsewhere = closing ? null : acceptedElsewhere(repo, card, branch, target, gitCmd, engine);
   if (elsewhere) return { kind: 'refused', ok: false, refused: true, repo, branch, target, cardId, reason: elsewhere };
   if (campClose && parkedOnlyPastRecordedMerge(card, repo, branch, target, gitCmd)) {
     return skip(`${cardId ?? 'the card'}'s recorded merge is already on ${target}; ${branch} holds only harness park commits past it`, { alreadyMerged: true });
@@ -1298,9 +1387,17 @@ function handleHarnessFfMergeOn(
     };
   }
 
+  // Card 4946: a rule edit makes a new head, which would void Lime's approval, a visual PASS and the review, so this runs before
+  // all three. An expected head already passed here in this attempt's dry run.
+  if (card && !expectedHead && existsSync(repo)) {
+    const tipSha = (): string => resolveBranchTipSha(repo, branch, gitCmd) ?? '';
+    const held = ruleHoldReason({ repo, targetRef: `refs/heads/${target}`, branchRef: `refs/heads/${branch}`, ruleChecks: Array.isArray(card.ruleChecks) ? card.ruleChecks : [], assignee: ruleWorker(card), skips: deps?.ruleSkips?.[resolve(repo)], git: deps?.git, run: deps?.wikilinkRun, log: (m) => { console.warn(`[ruleCheck] ${m}`); deps?.land?.log({ kind: 'rule-check-skipped', id: cardId, head: tipSha(), reason: m }); } });
+    if (held) return { ...skip(`card ${cardId} is held: ${held.reason}`), ruleHold: { entries: held.entries, head: tipSha(), repo, branch, ...(held.wikilink ? { wikilink: true } : {}) } } as HarnessFfMergeOutcome;
+  }
+
   // The harness measures prompt text growth itself: a worker's net lower or same cannot hide a positive delta (card 1977).
   // It measures the exact head being merged, so a rebase or amend after the done is re-priced here (card 2200).
-  const measure = card?.project === 'PokeCamp' && !netHigherApproved(card ?? {}) && !tokensHasApproval(card?.tokens);
+  const measure = measuresPromptText(card);
   const measured = measure ? promptTextDelta(repo, target, branch, gitCmd) : 0;
   const rederived = measure ? deriveDiffTokens(repo, target, branch, gitCmd) : undefined;
   const tokens = rederived && JSON.stringify(rederived) !== JSON.stringify(card?.tokens) ? rederived : undefined;
@@ -1314,8 +1411,7 @@ function handleHarnessFfMergeOn(
   if (liftHold && !dryRun) deps?.liftNetHold?.(card.id as string);
   const rawGate = promptDelta > 0 || unmeasured ? APPROVAL_PENDING : reviewGateReason(liftHold ? withoutDerivedHold(card) : card, text, deps, sender, { repo, target, head: `refs/heads/${branch}`, gitCmd });
   // Lime's recorded merge approval covers the head she approved and a rebase of it (same patch ids); an open question stays a hold (card 2157).
-  // A later head is carried only while it adds nothing past the head the approval was measured at (findingFixFrom, else the approved head).
-  const gate = rawGate === APPROVAL_PENDING && card && !hasOpenHumanQA(card) && limeApprovalCovers(card, repo, target, `refs/heads/${branch}`, branch, !measure || addsNothingPastApproval(repo, target, branch, card.limeApproval, gitCmd)) ? null : rawGate;
+  const gate = rawGate === APPROVAL_PENDING && card && !hasOpenHumanQA(card) && limeStillCovers(card, repo, target, branch, gitCmd) ? null : rawGate;
   // An approval hold has nothing left to approve once the branch is already on its target with a recorded merge.
   const onTarget = gate === APPROVAL_PENDING && integratedWithRecordedMerge(card ?? {}, repo, branch, target, gitCmd);
   if (gate && !onTarget && (!closing || gate === APPROVAL_PENDING)) {
@@ -1326,7 +1422,10 @@ function handleHarnessFfMergeOn(
   const ready = isRaw(card?.testsReady) ? card.testsReady : null;
   const handedOff = ready?.branch === branch;
   const owner = branchOwner(branch, sender, roster);
-  if (!declared && !handedOff && owner) return skip(`${branch} belongs to ${owner}, not to ${sender}`);
+  if (!declared && !handedOff && owner && !takesOver(card, cardId, branch, sender, text, repo, gitCmd)) {
+    const own = `${workerBranchPrefixes(sender, roster)[0]}/${cardId ?? '<card id>'}`;
+    return skip(`${branch} belongs to ${owner}, not to ${sender}, so nothing merged: put your commits on ${own} (git checkout -b ${own} ${branch}, or check ${own} out and merge ${branch}), then call ${finishCard} again`, { notOwner: true });
+  }
 
   // A tests-first handoff is red on purpose and waits for the Boss to accept the tests.
   if (ready && typeof ready.head === 'string') {

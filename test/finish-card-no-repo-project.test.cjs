@@ -261,6 +261,21 @@ test('claudeChange cannot ride on a done that hands the Boss unmerged commits', 
   await assertRefused(rig(t, { kind: 'writing' }, { config }), /claudeChange cannot go with unmerged commits/, { claudeChange });
 });
 
+test('claudeChange on a code card with no project repo is accepted', async (t) => {
+  const claudeChange = { dir: tmp(t, 'fc-clone-'), base: 'a'.repeat(40), paths: ['rules/a.md'] };
+  const r = rig(t, { kind: 'code' });
+  const res = await r.finish({ claudeChange });
+  assert.ok(!res.isError, res.content[0].text);
+  assert.equal(r.done().noRepo, true);
+  assert.deepEqual(r.done().claudeChange, claudeChange);
+});
+
+test('claudeChange from the wrong folder of a repo project is refused', async (t) => {
+  const claudeChange = { dir: tmp(t, 'fc-clone-'), base: 'a'.repeat(40), paths: ['rules/a.md'] };
+  const projects = [{ name: 'Game', repo: repo(t), base: 'main' }];
+  await assertRefused(rig(t, { kind: 'code', project: 'Game' }, { projects }), /not a git worktree/, { claudeChange });
+});
+
 test('another card\'s branch in ~/.claude does not count as this card\'s work', async (t) => {
   const config = repo(t);
   cardBranch(t, config, `${AGENT}/snip-20261222-999999`);

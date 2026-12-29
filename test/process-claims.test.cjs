@@ -186,7 +186,7 @@ function checkpointRig(card) {
   return { cp: createTestsCheckpoint(deps), calls, told };
 }
 const READY = { branch: 'a/red', worktree: '/tmp/wt', head: 'a1b2c3d4e5f6', then: 'implement' };
-const CHECKPOINT_DEPS = new Set(['writeHandoff', 'freshRestart', 'settle', 'unsettle', 'holdMail', 'releaseMail', 'holdsFix', 'ledger']);
+const CHECKPOINT_DEPS = new Set(['writeHandoff', 'freshRestart', 'settle', 'unsettle', 'holdMail', 'releaseMail', 'holdsFix', 'ledger', 'heldOff']);
 
 test('TESTS_READY_CLAIM: handoff, then a fresh session on the current model, asking nothing of Lime', async () => {
   assert.match(C.TESTS_READY_CLAIM, /handoff written, fresh session on the implementer's current model; nothing asks Lime; no restart when nothing is left to implement/);
@@ -268,7 +268,7 @@ function rendered(t) {
     dispatcher: prompt({ id: 'p', isDispatcher: true }),
     protocol: docs.PROTOCOL_MD,
     protocolBoss: docs.protocolBossMarkdown(),
-    core: loadTs('src/main/contextPack.ts').CORE_PROTOCOL_ESSENTIALS,
+    core: loadTs('src/main/contextPack.ts').coreProtocolEssentials('claude-repl'),
     nudge: nudge.todoNudgeText([{ id: 'c', title: 't', status: 'todo' }], '/h/outbox'),
     unity: loadTs('src/main/unityBroker.ts').unityPromptText('/r', '/s'),
     workerTools: loadTs('src/main/workerTools.ts').WORKER_MCP_TOOLS.map((x) => x.description).join('\n'),

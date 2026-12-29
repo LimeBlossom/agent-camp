@@ -33,6 +33,7 @@ import { hiveScratchRoot } from './workspacePaths';
 import { isJailed } from './agentJail';
 import { AGY_JUDGE_NET_HOSTS, bossWebDecision, netDecision } from './netAllow';
 import { isArtWorkKind } from '../shared/workKind';
+import { campToolCall, campToolEngine } from '../shared/campToolCall';
 import { isCompactionCommand } from '../shared/providerAutomation';
 import { agyGuardDeny } from './agyGuard';
 import { blenderGuardDeny } from './blenderGuard';
@@ -64,6 +65,8 @@ const MAX_AGY_ADVISORIES_PER_SESSION = 8;
 interface HookPayload {
   hook_event_name?: string;
   agent_id?: string | null;
+  /** The cth-hook shim's AGENT_ID: the hive agent whose process made the call, also when agent_id is its subagent's. */
+  owner_agent_id?: string;
   provider?: string;
   helper_mode?: HelperMode;
   reset_at_ms?: number;
@@ -171,7 +174,8 @@ const SOCKET_CHECK_MS = 5_000;
 export class HookServer {
   /** Consecutive bossAskMeGuard Stop blocks per agent (loop-breaker). */
   private bossAskBlocks = new Map<string, number>();
-  /** The first doing card this agent holds that nothing covers: no Camp or Boss wait, no accepted ask or done since its prompt. */
+  /** The first doing card this agent holds that nothing covers: no Camp or Boss wait, no accepted ask or done since its prompt,
+   *  and no done of its own still in process (held in the outbox by a check). */
   private silentDoingCard(agentId: string): string | null {
     if (this.hive.registry?.()?.agents?.[agentId]?.onHold) return null;
     const ledger = this.hive.tasks?.() as { tasks?: Array<Record<string, unknown>> } | undefined;
@@ -181,6 +185,10 @@ export class HookServer {
     const waiting = unityWaitingCardIds(this.hive.root(), agentId);
     for (const t of heldCards(agentId, (ledger.tasks ?? []) as never[]) as Array<Record<string, unknown>>) {
       if (t.baseCheck) continue;
+      // A done Camp has received but not yet accepted (precheck, size, typecheck, ff-merge) is finished work for its card.
+      if (this.hive.doneHeld(agentId, String(t.id))) continue;
+      // Its project is off: the turn ends and the card waits as it is.
+      if (this.hive.heldOffId?.(String(t.id))) continue;
       const parked = (t.unityBroker !== undefined && t.unityBroker !== null) || t.openBrokerRequest === true;
       if (parked && waiting.has(String(t.id))) continue;
       if (exits.some((e) => e.cardId === null || e.cardId === t.id)) continue;
@@ -525,6 +533,9 @@ export class HookServer {
   private async handle(p: HookPayload): Promise<unknown> {
     const agentId = p.agent_id ?? undefined;
     const event = p.hook_event_name ?? 'Unknown';
+    // Who HALT, the operator gate and the deny chain judge. A subagent's own id is in no registry,
+    // so isGod and the jail would pass it. Everything else stays on agentId.
+    const actor = p.owner_agent_id || agentId;
     if (event === 'HelperCandidates') return agentId && this.helper ? this.helper.plan(agentId, p.helper_mode === 'run' ? 'run' : 'read') : { candidates: [] };
     if (event === 'HelperUsage') {
       if (agentId) this.helper?.usage?.(agentId, { model: p.model ?? '', input: p.input ?? 0, output: p.output ?? 0, cacheRead: p.cache_read ?? 0, cacheCreation: p.cache_creation ?? 0 });
@@ -601,8 +612,8 @@ export class HookServer {
     // 7C.3 — a graceful operator HALT overrides everything (incl. the inbox
     // drain below): stop the agent CLEANLY at this hook boundary rather than
     // killing the PTY. session_id is in the payload for a later --resume.
-    if (agentId && this.control?.shouldHalt(agentId)) {
-      this.emit(agentId, event, p);
+    if (actor && this.control?.shouldHalt(actor)) {
+      this.emit(actor, event, p);
       return { continue: false, stopReason: 'Halted by the operator from the floor.' };
     }
 
@@ -707,7 +718,8 @@ export class HookServer {
           if (n <= MAX_WORKER_STOP_BLOCKS) {
             this.hive.workerStopBlocks?.set(agentId, n);
             this.emit(agentId, event, p, true);
-            return { decision: 'block', reason: `card ${open} is still doing: send finish_card with your result, or tell boss what blocks it` };
+            const engine = campToolEngine(this.hive.agentProvider?.(agentId) ?? p.provider);
+            return { decision: 'block', reason: `card ${open} is still doing: send ${campToolCall('finish_card', engine)} with your result, or tell boss what blocks it` };
           }
         }
       }
@@ -733,11 +745,11 @@ export class HookServer {
     // agent is paused or this tool is gated. Race-free (immediate return, no
     // renderer round-trip → can't hit the shim timeout). Slow human APPROVAL is
     // deliberately left to Claude's native permission prompt.
-    if (event === 'PreToolUse' && agentId && this.control) {
-      const d = this.control.toolDecision(agentId, p.tool_name ?? '');
+    if (event === 'PreToolUse' && actor && this.control) {
+      const d = this.control.toolDecision(actor, p.tool_name ?? '');
       if (d.deny) {
-        this.emitControl(agentId, p.tool_name, d.reason);
-        this.emit(agentId, event, p);
+        this.emitControl(actor, p.tool_name, d.reason);
+        this.emit(actor, event, p);
         return {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
@@ -779,9 +791,9 @@ export class HookServer {
     // scratch, hive folder, hive research or temp. Covers Codex too: its shell
     // tools reach this same server through the cth-hook shim.
     if (event === 'PreToolUse' && !agentId) discardShimSaves(p.saved_output);
-    if (event === 'PreToolUse' && agentId) {
-      const denied = this.truncatedCommandDecisionFor(p) ?? this.bossAskToolDecisionFor(agentId, p) ?? this.bossWebDecisionFor(agentId, p) ?? this.bossTaskEditDecisionFor(agentId, p) ?? this.guardDecision(agentId, p) ?? this.jailShellDecisionFor(agentId, p) ?? this.netDecisionFor(agentId, p);
-      if (denied) { this.emit(agentId, event, p); return denied; }
+    if (event === 'PreToolUse' && agentId && actor) {
+      const denied = this.truncatedCommandDecisionFor(p) ?? this.bossAskToolDecisionFor(actor, p) ?? this.bossWebDecisionFor(actor, p) ?? this.bossTaskEditDecisionFor(actor, p) ?? this.guardDecision(actor, p) ?? this.jailShellDecisionFor(actor, p) ?? this.netDecisionFor(actor, p);
+      if (denied) { this.emit(actor, event, p); return denied; }
       const provider = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';
       if (provider !== 'claude' || this.hive.isGod(agentId)) discardShimSaves(p.saved_output);
       if (provider !== 'claude') {
@@ -843,7 +855,7 @@ export class HookServer {
     if ((event === 'PostToolUse' || event === 'PostToolUseFailure') && agentId && !this.hive.isGod(agentId) && !this.hive.isReviewerAgent?.(agentId)) {
       const root = typeof this.hive.root === 'function' ? this.hive.root() : null;
       const bases = root ? [...new Set(projectBases(root).map((b) => b.base))] : [];
-      if (bases.length) baseRefContext = baseRefNotice([baseRefFailureText(p), p.tool_name === 'Bash' ? p.error : undefined], bases);
+      if (bases.length) baseRefContext = baseRefNotice([baseRefFailureText(p), p.tool_name === 'Bash' ? p.error : undefined], bases, campToolEngine(this.hive.agentProvider?.(agentId) ?? p.provider));
     }
 
     // Keep god's roster CURRENT. fleet.json is always fresh on disk, but god's

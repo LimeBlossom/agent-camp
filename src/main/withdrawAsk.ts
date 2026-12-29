@@ -1,5 +1,4 @@
-/** Card task-20261224195745-1002: the Boss takes back an unanswered ask they wrote, or (card task-20261222055039-611)
- *  the one Camp filed about a failed push. Lime's answer is never written: the ask is dismissed as superseded, so it is
+/** Card task-20261224195745-1002: the Boss takes back an unanswered ask they wrote, or (card 551) one the harness wrote. Lime's answer is never written: the ask is dismissed as superseded, so it is
  *  not read as Lime's own dismissal and a late reply to it starts nothing. */
 import { hasOpenAsk } from '../shared/openAsk';
 import { getUnmetDependencies, type TaskLike } from '../shared/taskDeps';
@@ -11,7 +10,6 @@ type Ask = { q?: unknown; a?: unknown; askedBy?: unknown; askedAt?: unknown; dis
 export const PUSH_ASK_ANSWERS = ['Pushed', 'Leave local'];
 
 const open = (e: Ask): boolean => !e.a && !e.dismissedAt;
-const isPushAsk = (e: Ask): boolean => e.askedBy === 'harness' && JSON.stringify(e.answers) === JSON.stringify(PUSH_ASK_ANSWERS);
 
 /** Closes every open ask `match` accepts, folding the change into `patch`; returns those entries. Status is the caller's. */
 export function withdrawAsks(card: Raw, patch: Raw, now: string, note: string, match: (e: Ask) => boolean): Ask[] {
@@ -36,8 +34,8 @@ export function planWithdrawAsk(card: Raw, b: Raw, sender: string, isBoss: boole
   if (b.humanQAAppend !== undefined) return 'withdraw and ask in two patches';
   const reason = String(raw.reason).trim();
   const held = isRaw(card.heldAsk) && isRaw(card.heldAsk.entry) && card.heldAsk.entry.askedBy === sender;
-  const taken = withdrawAsks(card, patch, now, `Withdrawn by ${sender}: ${reason}`, (e) => e.askedBy === sender || isPushAsk(e));
-  if (!taken.length && !held) return 'no unanswered ask that you wrote, and no Camp push ask, is on this card';
+  const taken = withdrawAsks(card, patch, now, `Withdrawn by ${sender}: ${reason}`, (e) => e.askedBy === sender || e.askedBy === 'harness');
+  if (!taken.length && !held) return 'no unanswered ask that you or Camp wrote is on this card';
   if (held) patch.heldAsk = undefined;
   // A held ask never reached Lime, so it never blocked the card. An unfinished dependsOn card keeps it blocked.
   const deps = b.dependsOn !== undefined ? { ...card, dependsOn: b.dependsOn } : card;

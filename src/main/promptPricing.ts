@@ -2,14 +2,14 @@
 // nudge code changed. harnessFfMerge.ts re-exports what other modules read.
 import { defaultGit } from './harnessFfMergeRepo';
 import { RENDER_PATHS, renderedPromptChars } from './promptRender';
+import { cardBase } from './cardRange';
 import type { TokensField } from '../shared/closeFields';
 
 /** The rendered character delta of prompt and tool-description text on `branch` against its merge base with `target`
  *  (card 2200): what the models receive, rendered at both commits. Undefined when either commit cannot render. */
 export function promptTextDelta(repo: string, target: string, branch: string, gitCmd = defaultGit): number | undefined {
-  const base = gitCmd(repo, ['merge-base', target, `refs/heads/${branch}`]);
-  if (base.status !== 0 || !base.stdout.trim()) return undefined;
-  return promptTextRangeDelta(repo, base.stdout.trim(), `refs/heads/${branch}`, gitCmd);
+  const base = cardBase(repo, target, `refs/heads/${branch}`, gitCmd);
+  return base ? promptTextRangeDelta(repo, base, `refs/heads/${branch}`, gitCmd) : undefined;
 }
 
 /** The rendered prompt and tool-description character delta from `base` to `head` (two revs); undefined when either cannot render. */
@@ -24,10 +24,10 @@ export function promptTextRangeDelta(repo: string, base: string, head: string, g
 
 /** True when the merge base renders Camp's prompts but `branch`'s tip does not: the head broke the prompt templates, so no delta can be priced (card loei0a). */
 export function headBreaksPromptRender(repo: string, target: string, branch: string, gitCmd = defaultGit): boolean {
-  const base = gitCmd(repo, ['merge-base', target, `refs/heads/${branch}`]);
+  const base = cardBase(repo, target, `refs/heads/${branch}`, gitCmd);
   const tip = gitCmd(repo, ['rev-parse', '--verify', `refs/heads/${branch}^{commit}`]);
-  if (base.status !== 0 || tip.status !== 0 || !base.stdout.trim() || !tip.stdout.trim()) return false;
-  return renderedPromptChars(repo, base.stdout.trim(), gitCmd) !== undefined && renderedPromptChars(repo, tip.stdout.trim(), gitCmd) === undefined;
+  if (!base || tip.status !== 0 || !tip.stdout.trim()) return false;
+  return renderedPromptChars(repo, base, gitCmd) !== undefined && renderedPromptChars(repo, tip.stdout.trim(), gitCmd) === undefined;
 }
 
 /** Source files whose change alters Camp's wakes, mail or nudges: the harness cannot price these from the diff, so the worker
@@ -120,7 +120,12 @@ export function addsNothingPastApproval(repo: string, target: string, branch: st
   const base = one(['rev-parse', '--verify', '-q', `${from}^{commit}`]);
   const tip = one(['rev-parse', '--verify', '-q', `refs/heads/${branch}^{commit}`]);
   if (!base || !tip) return false;
-  const onTop = gitCmd(repo, ['merge-base', '--is-ancestor', base, tip]).status === 0;
+  const startOf = (sha: string): string => cardBase(repo, target, sha, gitCmd) ?? '';
+  const tipStart = startOf(tip);
+  const fromStart = startOf(base);
+  if (!tipStart || !fromStart) return false;
+  // A start that moved means upstream commits sit between the two heads, by a rebase or a merge: compare each head's own delta.
+  const onTop = tipStart === fromStart && gitCmd(repo, ['merge-base', '--is-ancestor', base, tip]).status === 0;
   const chars = (sha: string): number | undefined => (sha ? renderedPromptChars(repo, sha, gitCmd) : undefined);
   let growth: number | undefined;
   if (onTop) {
@@ -128,14 +133,14 @@ export function addsNothingPastApproval(repo: string, target: string, branch: st
     const now = was === undefined ? undefined : chars(tip);
     growth = now === undefined || was === undefined ? undefined : now - was;
   } else {
-    const nowBase = chars(one(['merge-base', target, tip]));
+    const nowBase = chars(tipStart);
     const now = nowBase === undefined ? undefined : chars(tip);
-    const wasBase = now === undefined ? undefined : chars(one(['merge-base', target, base]));
+    const wasBase = now === undefined ? undefined : chars(fromStart);
     const was = wasBase === undefined ? undefined : chars(base);
     growth = [nowBase, now, wasBase, was].some((n) => n === undefined) ? undefined : (now! - nowBase!) - (was! - wasBase!);
   }
   if (growth === undefined || growth > 0) return false;
-  const wakeFrom = onTop ? base : one(['merge-base', base, tip]);
+  const wakeFrom = onTop ? base : tipStart;
   return !!wakeFrom && !diffChangesWakeCode(repo, wakeFrom, branch, gitCmd);
 }
 
@@ -154,18 +159,16 @@ export function diffChangesRenderInputs(repo: string, base: string, branch: stri
  *  is a repo or environment problem, not a hold. */
 export function renderBrokenByBranch(repo: string, target: string, branch: string, measured: number | undefined, gitCmd = defaultGit): boolean {
   if (measured !== undefined) return false;
-  const base = gitCmd(repo, ['merge-base', target, `refs/heads/${branch}`]);
-  if (base.status !== 0 || !base.stdout.trim()) return false;
-  if (renderedPromptChars(repo, base.stdout.trim(), gitCmd) === undefined) return false;
-  return diffChangesRenderInputs(repo, base.stdout.trim(), branch, gitCmd);
+  const base = cardBase(repo, target, `refs/heads/${branch}`, gitCmd);
+  if (!base || renderedPromptChars(repo, base, gitCmd) === undefined) return false;
+  return diffChangesRenderInputs(repo, base, branch, gitCmd);
 }
 
 /** The Token cost the harness derives from `branch`'s diff against `target`: net from the measured prompt and tool-description
  *  delta, or undefined when the diff changes wake, mail or nudge code, by file name or by a line calling a session start, mail or nudge function (the worker supplies payer and reason then). */
 export function deriveDiffTokens(repo: string, target: string, branch: string, gitCmd = defaultGit): TokensField | undefined {
-  const base = gitCmd(repo, ['merge-base', target, `refs/heads/${branch}`]);
-  if (base.status !== 0 || !base.stdout.trim()) return undefined;
-  return deriveRangeTokens(repo, base.stdout.trim(), `refs/heads/${branch}`, gitCmd);
+  const base = cardBase(repo, target, `refs/heads/${branch}`, gitCmd);
+  return base ? deriveRangeTokens(repo, base, `refs/heads/${branch}`, gitCmd) : undefined;
 }
 
 /** Reason text a harness-derived TokensField carries. */

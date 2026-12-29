@@ -150,6 +150,8 @@ export const HOST_CHANNELS: readonly string[] = [
   'app:cancelClosingTime',
   'projectFocus:get',
   'projectFocus:set',
+  'projectSwitches:get',
+  'projectSwitches:set',
   'hive:switchHandoff',
   'hive:claim-nudge-ids',
   'hive:release-nudge-ids',

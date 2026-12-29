@@ -38,7 +38,8 @@ function gate({ candidate, rerun, base = [] }) {
       if (head === 'base') calls.baseFiles.push(files);
       return timed(head, head === 'base' ? base : candidate);
     },
-    ...(rerun ? { rerunFiles: () => timed('rerun', rerun) } : {})
+    // The rerun saw every candidate test pass; one still red is read from its failure instead.
+    ...(rerun ? { rerunFiles: async () => ({ ...await timed('rerun', rerun), passed: candidate.map((failure) => failure.key) }) } : {})
   };
   return { calls, go: (plan = { repo: '/r', candidate: 'cand', base: 'base' }) => runCampMergeSuite(plan, options) };
 }
@@ -138,4 +139,21 @@ test('real gate: a red test file the candidate added, absent on the base, declin
   const result = await runCampMergeSuite({ repo, candidate, base });
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.deepEqual(result.failing, ['test/new.test.cjs: new and red']);
+});
+
+test('real gate: absent on base is not red on base, a failing test the branch adds to a file the base has declines', async (t) => {
+  clearBaselineRuns();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-gate-basename-'));
+  t.after(() => rmTree(tmp));
+  const repo = path.join(tmp, 'repo');
+  const red = "const test = require('node:test');\ntest('red on both', () => { throw new Error('red'); });\n";
+  git('init', '-q', '-b', 'lime/local', repo);
+  commit(repo, 'test/red.test.cjs', red);
+  const base = git('-C', repo, 'rev-parse', 'HEAD');
+  commit(repo, 'test/red.test.cjs', red + "test('branch only', () => { throw new Error('new'); });\n");
+  const candidate = git('-C', repo, 'rev-parse', 'HEAD');
+  const result = await runCampMergeSuite({ repo, candidate, base });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.deepEqual(result.failing, ['test/red.test.cjs: branch only']);
+  assert.equal(result.redOnTarget, undefined, 'a test the base does not have is not red on the base');
 });

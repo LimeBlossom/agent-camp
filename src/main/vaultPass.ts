@@ -7,6 +7,7 @@
 
 import { KEEPER_VERDICT } from './vaultKeeper';
 import { type VaultPass, vaultPassOf } from '../shared/vaultPass';
+import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
 
 export const VAULT_PASS_ACT = 'vault-pass';
 /** A keeper session that ended without a verdict is started again on the same card no sooner than this, so a crashing start cannot loop. */
@@ -126,14 +127,14 @@ function cardSections(card: Raw): string[] {
 const where = (link: MergeLink): string => (link.target ? ' into ' + link.target : '') + ' in ' + link.repo;
 
 /** What the keeper's start prompt carries for a closed card: what merged, the whole card, and how to record the verdict. */
-export function vaultPassBrief(card: Raw): string {
+export function vaultPassBrief(card: Raw, engine: CampToolEngine): string {
   const id = str(card.id);
   const title = oneLine(str(card.title), TITLE_MAX);
   const lead = 'Card ' + id + ' "' + title + '" (project ' + (str(card.project) || 'unknown') + ') closed after merging '
     + linksOf(card).map((l) => 'commit ' + l.sha + where(l)).join('; ') + '.'
     + ' It is yours for its vault pass: nobody has checked it against the vault, and the commits are the record of what changed.'
     + ' Read the card below for rulings Lime gave, lessons the worker hit and research worth keeping, and write what the vault lacks.';
-  const close = 'When the vault is right, call your camp tool vault_pass with id "' + id + '" and a one-line verdict: ' + VERDICT_FORMS + '.'
+  const close = 'When the vault is right, call your camp tool ' + campToolCall('vault_pass', engine) + ' with id "' + id + '" and a one-line verdict: ' + VERDICT_FORMS + '.'
     + ' Your session ends when the verdict is recorded; the next card starts a fresh one.';
   return [lead, close, ...cardSections(card)].join('\n\n') + '\n';
 }
@@ -143,7 +144,7 @@ export function vaultPassRequest(body: unknown): { ok: true; id: string; verdict
   const b = isRaw(body) ? body : {};
   const id = str(b.id);
   const verdict = str(b.verdict);
-  if (!id || !verdict) return { ok: false, error: 'vault_pass needs id and verdict' };
+  if (!id || !verdict) return { ok: false, error: 'a vault pass needs id and verdict' };
   if (verdict.length > VERDICT_MAX || !VERDICT.test(verdict)) {
     return { ok: false, error: 'the verdict must be one line of at most ' + VERDICT_MAX + ' characters: ' + VERDICT_FORMS };
   }

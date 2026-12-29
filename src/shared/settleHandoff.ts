@@ -1,4 +1,5 @@
 import { isBacklogged } from './backlog';
+import { classifyBossHold } from './bossHold';
 import { doneAwaitsBoss, poolWorkError, reservedFor, type PoolCard } from './poolCard';
 
 /** Card 3390: when the card's done went to the Boss and who handed it off. by is null when the card was reassigned
@@ -10,8 +11,13 @@ export interface HandedOff {
 
 type Card = {
   status?: unknown; assignee?: unknown; handedOff?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; testsReady?: unknown;
-  workerWait?: unknown; bossTriage?: unknown; assignment?: unknown; preferredAssignee?: unknown; releasedBy?: unknown; claimId?: unknown; claimedAt?: unknown; claimStartedAt?: unknown;
+  approvalHandoff?: unknown; approvalRequired?: unknown; bossTriage?: unknown; humanQA?: unknown; sendBackHistory?: unknown;
+  workerWait?: unknown; assignment?: unknown; preferredAssignee?: unknown; releasedBy?: unknown; claimId?: unknown; claimedAt?: unknown; claimStartedAt?: unknown;
 };
+
+/** Names a wording hold in bossTriage.reason. It lives here, not in playerTextGate: taskPatch reads it, and an import
+ *  from there closes a cycle through hiveDocs back to harnessFfMerge. */
+export const PLAYER_TEXT_HOLD_SUBJECT = 'wording the card did not ask for';
 
 /** The pool claim fields a hand-off releases (rule e). */
 export const CLAIM_FIELDS = ['claimId', 'claimedAt', 'claimStartedAt'] as const;
@@ -20,12 +26,48 @@ export const CLAIM_FIELDS = ['claimId', 'claimedAt', 'claimStartedAt'] as const;
  *  (approveAction.pendingRebase), which is the worker's own rebase work and runs as doing. A testsReady is read through
  *  the review it brings: a then:handoff testsReady sets review {head} in the same patch (taskPatch withAppends), and a
  *  then:implement one is the same worker's next step, live work that stays doing until its done adds a review. */
-export function handedOffWait(card: { kind?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; askHold?: unknown; bossTriage?: unknown }): boolean {
+export function handedOffWait(card: { kind?: unknown; assignee?: unknown; heldAsk?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; askHold?: unknown; bossTriage?: unknown }): boolean {
   // Card 919: a review card is the wait itself; one that waited on review would wait on itself and never wake its reviewer.
   if (card.kind === 'review') return false;
   if (card.review || card.verifying) return true;
+  // A done held for approval stays handed off once the Boss has it. A card still doing is its worker's live work.
+  const hold = card as { status?: unknown; approvalHandoff?: { source?: unknown }; bossTriage?: unknown };
+  if (hold.status === 'todo' && hold.approvalHandoff?.source && hold.bossTriage) return true;
   const ask = card.approveAction as { pendingRebase?: unknown } | undefined;
   return doneAwaitsBoss(card) && !ask?.pendingRebase;
+}
+
+/** The card's worker has it: doing, or a todo card with an assignee, that waits on no review, ask or Boss hold. */
+export function workerHasCard(card: { status?: unknown; assignee?: unknown; bossTriage?: unknown; humanQA?: unknown; review?: unknown }): boolean {
+  if (card.review) return false;
+  const asks = (card.humanQA ?? []) as { a?: unknown; dismissedAt?: unknown }[];
+  if (asks.some((e) => !e.a && !e.dismissedAt)) return false;
+  return card.status === 'doing' || (card.status === 'todo' && !!card.assignee && !card.bossTriage);
+}
+
+function sendBackCount(c: Card): number {
+  return Array.isArray(c.sendBackHistory) ? c.sendBackHistory.length : 0;
+}
+
+/** Whether this write ends the card's approval hand-off, so only a new done starts another: its worker took it back, it
+ *  was sent back, given to a new owner, backlogged or closed. Checked on every ledger write, since a send-back to the pool
+ *  skips patchTask. A hand-off this same write recorded is not ended by it. */
+function endsHandoff(before: Card | undefined, out: Card): boolean {
+  if (!before || JSON.stringify(before.approvalHandoff) !== JSON.stringify(out.approvalHandoff)) return false;
+  // Taking a card back is a change: a hold deferred on a card its worker never let go of stays.
+  if ((out.approvalHandoff as { source?: unknown }).source && workerHasCard(out) && !workerHasCard(before)) return true;
+  const owner = cardOwner(before);
+  return sendBackCount(out) > sendBackCount(before)
+    || (!!owner && !!assigneeOf(out) && assigneeOf(out) !== owner)
+    || (isBacklogged(out as never) && !isBacklogged(before as never))
+    || (out.status === 'done' && before.status !== 'done');
+}
+
+/** Whether this write takes the approval requirement off a card whose hand-off is recorded. The record stays, since the
+ *  card can still wait on the Boss; the mark keeps a later cost change or a finished review from mailing the hold again. */
+function releasesHandoff(before: Card | undefined, out: Card): boolean {
+  if (!before || JSON.stringify(before.approvalHandoff) !== JSON.stringify(out.approvalHandoff)) return false;
+  return (before.approvalRequired === true && out.approvalRequired !== true) || (out.approvalRequired === false && before.approvalRequired !== false);
 }
 
 function reviewRound(card: Card | undefined): number {
@@ -134,6 +176,17 @@ export function sharedClaimIds(cards: readonly unknown[]): Set<string> {
  *  doing holds a claim of its own while it waits. */
 export function settleHandoff<T extends Card>(before: Card | undefined, card: T, now: string, opts: { sharedClaim?: boolean } = {}): { card: T; flipped: boolean; released: boolean } {
   const out: Card = { ...card } as Card;
+  // Read before rule a, so a park that flips doing to todo in this write counts as its worker's.
+  const held = out.approvalHandoff as { source?: unknown; cycle: number } | undefined;
+  if (held && endsHandoff(before, out)) {
+    out.approvalHandoff = { cycle: held.cycle + 1 };
+    if (out.bossTriage && (held.source || classifyBossHold(out as never) === 'approval')) delete out.bossTriage;
+  } else if (held?.source && releasesHandoff(before, out)) {
+    out.approvalHandoff = { ...held, released: true };
+  } else if (!held && before && sendBackCount(out) > sendBackCount(before)) {
+    // The count starts on a card never handed off too: the held-work mail id reads it.
+    out.approvalHandoff = { cycle: 1 };
+  }
   const waits = handedOffWait(out);
   let flipped = false;
   // 3523: a released card that closes keeps its author as assignee, so done cards stay attributed.

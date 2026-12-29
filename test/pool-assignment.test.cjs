@@ -527,3 +527,15 @@ test('9d0813002#3: a card whose need is not unity or network is not claimed, and
   assert.match(lines[0], /task-typo-1/);
   assert.match(lines[0], /Unity/);
 });
+
+// ---- card 4406: libvirt cards in the pool (design row: released to pool) ----
+test('pool-assignment.test.cjs: after reclaim old holder false; pool worker with libvirt in cfg.needs claims it, one without is not eligible', () => {
+  const { cardNeedsOf } = loadTs('src/shared/cardNeeds.ts');
+  const held = { id: 'v1', status: 'doing', assignee: 'ada', needs: ['libvirt'], project: PROJECT };
+  assert.ok(cardNeedsOf([held], 'ada').needs.includes('libvirt'));
+  const reclaimed = pool('v1', { needs: ['libvirt'], assignee: undefined });
+  assert.equal(cardNeedsOf([reclaimed], 'ada').needs.includes('libvirt'), false);
+  const state = { workers: [worker('ada'), worker('bea', { needs: ['libvirt'] })] };
+  assert.deepEqual(pick([reclaimed], state), ['v1', 'bea']);
+  assert.equal(pick([reclaimed], pilot()), null);
+});

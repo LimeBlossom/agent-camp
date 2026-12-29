@@ -276,6 +276,17 @@ test('T6 real: the harness prices before..head itself and that price decides ove
   }
 });
 
+test('a small card merged in a repo that is not Camp closes with net same, its diff unread', async (t) => {
+  const m = rangeRepo(t, 'card-a', wakeCallAdded);
+  assert.equal(deriveRangeTokens(m.repo, m.before, m.head), undefined, 'the diff alone cannot be priced');
+  const { hive, read } = ledger(t, [landed(m, { project: 'WWR' })]);
+  const sent = [];
+  hive.send = (msg) => { sent.push(msg); };
+  await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+  assert.equal(read()[0].status, 'done', JSON.stringify(sent));
+  assert.equal(read()[0].tokens.net, 'same');
+});
+
 test('T9 route and replay: the merge record closes a small card; a replayed merge neither reopens nor re-mails', async (t) => {
   const m = mergedRepo(t, 'card-a', 'red');
   const { hive, read } = ledger(t, [landed(m)]);

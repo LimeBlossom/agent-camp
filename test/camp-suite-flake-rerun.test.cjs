@@ -5,7 +5,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const rmTree = require('../test-support/rm-tree.cjs');
 const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { runCampMergeSuite, clearBaselineRuns } = loadTs('src/main/campMergeSuite.ts');
@@ -15,7 +20,7 @@ const fail = (file, name, mustPass = false) => ({
 });
 const run = (failures) => ({ tests: 5, failed: failures.length, failures });
 
-function gate(candidateFailures, rerunFailures, baseFailures = []) {
+function gate(candidateFailures, rerunFailures, baseFailures = [], rerunPassed = candidateFailures.map((failure) => failure.key)) {
   clearBaselineRuns();
   const calls = { snapshots: [], reruns: [], flakes: [] };
   const options = {
@@ -25,7 +30,8 @@ function gate(candidateFailures, rerunFailures, baseFailures = []) {
     },
     rerunFiles: async (repo, head, files) => {
       calls.reruns.push(files);
-      return run(rerunFailures);
+      // The rerun saw these tests pass; one still red is read from its failure instead.
+      return { ...run(rerunFailures), passed: rerunPassed };
     },
     onSuiteFlake: (flake) => calls.flakes.push(flake)
   };
@@ -164,4 +170,87 @@ test('file-level reds parsed from real runner events are flagged fileLevel and r
   assert.equal(flakes.length, 2);
   assert.equal(flakes[0].gateFileLevelOnly, true);
   assert.equal(flakes[0].gateFlakes, 2);
+});
+
+// deflake-approved-merge-fixture: node names the file that called test(), which for a helper holds no tests.
+const HELPER = "const test = require('node:test'); module.exports = (name, fn) => test(name, fn);";
+const RED = "require('../test-support/h.cjs')('red', () => { throw new Error('boom'); });";
+const OK = "require('../test-support/h.cjs')('ok', () => {});";
+
+/** A repo whose base commit holds `base` and whose candidate holds `base` plus `candidate`, run through the real gate. */
+async function realGate(t, base, candidate = {}) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'md-helper-red-'));
+  t.after(() => rmTree(repo));
+  const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim();
+  const commit = (files) => {
+    for (const [file, body] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+      fs.writeFileSync(path.join(repo, file), body);
+    }
+    git('add', '-A');
+    git('commit', '-q', '--allow-empty', '-m', 'c');
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q');
+  const baseSha = commit({ 'test-support/h.cjs': HELPER, ...base });
+  const sha = commit(candidate);
+  const flakes = [];
+  clearBaselineRuns();
+  const result = await runCampMergeSuite({ repo, candidate: sha, base: baseSha }, { onSuiteFlake: (flake) => flakes.push(flake) });
+  return { result, flakes };
+}
+
+test('a helper-registered red is declined and named under its test file', async (t) => {
+  const { result, flakes } = await realGate(t, { 'test/a.test.cjs': OK }, { 'test/a.test.cjs': RED });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.failing, ['test/a.test.cjs: red']);
+  assert.deepEqual(result.files, ['test/a.test.cjs']);
+  assert.deepEqual(flakes, [], 'no flake, so no deflake card');
+});
+
+test('a helper-registered red is not closed by a concurrent passing file', async (t) => {
+  for (const [red, green] of [['test/a.test.cjs', 'test/b.test.cjs'], ['test/b.test.cjs', 'test/a.test.cjs']]) {
+    const { result } = await realGate(t, { [red]: OK, [green]: OK }, { [red]: RED });
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.failing, [red + ': red']);
+  }
+});
+
+test('a failure with no test file is declined, never excused', async (t) => {
+  const dies = RED + "require('../test-support/h.cjs')('dies', async () => { await new Promise(setImmediate); process.exit(3); });";
+  const { result, flakes } = await realGate(t, { 'test/a.test.cjs': OK, 'test/b.test.cjs': OK }, { 'test/a.test.cjs': dies });
+  assert.equal(result.ok, false);
+  assert.match(result.failing.join(), /^test-support\/h\.cjs: red \(no test file can be tied to it/);
+  assert.equal(result.files, undefined, 'a bisect must not narrow to the helper');
+  assert.deepEqual(flakes, []);
+});
+
+test('a helper-registered flake that goes green on the rerun is excused under its test file', async (t) => {
+  // Outside the snapshot and the run's TMPDIR, so the first run's marker is still there for the rerun.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'md-helper-flake-'));
+  t.after(() => rmTree(scratch));
+  const marker = JSON.stringify(path.join(scratch, 'ran'));
+  const flaky = `const { describe } = require('node:test'); const fs = require('node:fs');
+describe('group', () => require('../test-support/h.cjs')('red', () => {
+  if (!fs.existsSync(${marker})) { fs.writeFileSync(${marker}, ''); throw new Error('boom'); }
+}));`;
+  const { result, flakes } = await realGate(t, { 'test/a.test.cjs': OK }, { 'test/a.test.cjs': flaky });
+  assert.equal(result.ok, true, result.reason);
+  assert.match(result.line, /1 flaky, green on rerun/);
+  assert.deepEqual(flakes.map((flake) => [flake.file, flake.test]), [['test/a.test.cjs', 'group > red']]);
+});
+
+test('a helper-registered red on base is reported under its test file', async (t) => {
+  const { result, flakes } = await realGate(t, { 'test/a.test.cjs': RED });
+  assert.equal(result.ok, true, result.reason);
+  assert.match(result.line, /also failing on target/);
+  assert.deepEqual(result.reds.map((red) => [red.file, red.rerun]), [['test/a.test.cjs', 'red']]);
+  assert.deepEqual(flakes, []);
+});
+
+test('a rerun that runs no failed test by name is not a pass', async () => {
+  const g = gate([fail('test/a.test.cjs', 'x')], [], [], []);
+  const result = await g.go();
+  assert.equal(result.ok, false);
+  assert.deepEqual(g.calls.flakes, []);
 });

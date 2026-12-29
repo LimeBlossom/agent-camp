@@ -18,7 +18,7 @@ const { AUTO_BLOCK_NOTE, doneAutoBlockPatch } = loadTs('src/main/doneAutoBlock.t
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { declineMail } = loadTs('src/main/harnessFfMerge.ts');
 const { todoNudgeText, TodoNudger } = loadTs('src/main/todoNudge.ts');
-const { CORE_PROTOCOL_ESSENTIALS } = loadTs('src/main/contextPack.ts');
+const { coreProtocolEssentials } = loadTs('src/main/contextPack.ts');
 const { standupProblems } = loadTs('src/main/standupGate.ts');
 const { cardResumeRefusal } = loadTs('src/main/unityBroker.ts');
 const { blockedWork } = loadTs('src/main/handoff.ts');
@@ -69,7 +69,7 @@ test('one named constant holds the waiting note, and the auto-block note is it',
 });
 
 test('the worker core protocol and the todo nudge do not say the Boss merges', () => {
-  assert.doesNotMatch(CORE_PROTOCOL_ESSENTIALS, BOSS_MERGES);
+  assert.doesNotMatch(coreProtocolEssentials('claude-repl'), BOSS_MERGES);
   const text = todoNudgeText([{ id: 'c1', title: 'T', status: 'todo' }], '/out');
   assert.doesNotMatch(text, BOSS_MERGES);
 });

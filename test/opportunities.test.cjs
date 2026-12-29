@@ -10,10 +10,10 @@ const NOW = new Date(2027, 0, 1, 9);
 const TODAY = '2027-01-01';
 const CARDS = [{ id: 'c1', title: 'Finish the page', status: 'todo', assignee: 'w1' }];
 
-function change(state, args, { cards = CARDS, now = NOW } = {}) {
+function change(state, args, { cards = CARDS, now = NOW, by = 'test' } = {}) {
   let n = state.steps.length + state.opportunities.length;
   const newId = () => `id${++n}`;
-  return applyOpportunityChange(state, withIds(args, state, newId), !args.id, { now, by: 'test', cards, newId });
+  return applyOpportunityChange(state, withIds(args, state, newId), !args.id, { now, by, cards, newId });
 }
 function must(state, args, opts) {
   const r = change(state, args, opts);
@@ -83,12 +83,74 @@ test('refusals', () => {
   assert.match(error({ id: 'nope', title: 'x' }), /unknown opportunity/);
 });
 
+test('the human can mark it submitted with no note; an agent must give proof, and skipping needs a reason from both', () => {
+  const s = add(emptyOpportunityState(), 'One', '2027-02-01');
+  const id = s.opportunities[0].id;
+  const human = { by: 'human' };
+  for (const submitted of ['', ' ']) {
+    assert.deepEqual(must(s, { id, submitted }, human).opportunities[0].outcome, { kind: 'submitted', at: NOW.toISOString(), by: 'human' });
+    const refused = change(s, { id, submitted }, { by: 'god' });
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /proof/);
+  }
+  assert.equal(must(s, { id, submitted: ' mail 12 ' }, human).opportunities[0].outcome.proof, 'mail 12');
+  assert.match(change(s, { id, submitted: false }, human).error, /must be text/);
+  for (const by of ['human', 'god']) assert.match(change(s, { id, skipped: ' ' }, { by }).error, /reason/);
+});
+
 test('an unread closing date passing is missed, and can still be recorded as submitted', () => {
   const s = add(emptyOpportunityState(), 'One', '2027-01-05');
   assert.equal(opportunityViews(s, [], '2027-01-05')[0].phase, 'open');
   assert.equal(opportunityViews(s, [], '2027-01-06')[0].phase, 'missed');
   const done = must(s, { id: s.opportunities[0].id, submitted: 'mail 12' }, { now: new Date(2027, 0, 6) });
   assert.equal(opportunityViews(done, [], '2027-01-06')[0].phase, 'submitted');
+});
+
+test('no known closing date: it needs a decide-by day, and a published date replaces that day', () => {
+  const error = (state, args) => { const r = change(state, args); assert.equal(r.ok, false, JSON.stringify(args)); return r.error; };
+  const none = emptyOpportunityState();
+  assert.match(error(none, { title: 'Snow', closes: 'unknown' }), /needs decideBy/);
+  assert.match(error(none, { title: 'Snow', decideBy: '2027-01-20' }), /closes must be/);
+  assert.match(error(none, { title: 'Snow', closes: '2027-02-01', decideBy: '2027-01-20' }), /decideBy only with/);
+  assert.match(error(none, { title: 'Snow', closes: 'unknown', decideBy: '2026-12-31' }), /already passed/);
+
+  const s = must(none, { title: 'Snow', closes: 'unknown', decideBy: '2027-01-20' });
+  const id = s.opportunities[0].id;
+  assert.equal(s.opportunities[0].closes, undefined);
+  assert.equal(s.opportunities[0].decideBy, '2027-01-20');
+  assert.match(error(s, { id, steps: [step('Team', '2027-01-21')] }), /decideBy day 2027-01-20/);
+  assert.equal(must(s, { id, decideBy: '2027-01-25' }).opportunities[0].decideBy, '2027-01-25');
+
+  const dated = must(s, { id, closes: '2027-02-10' });
+  assert.equal(dated.opportunities[0].closes, '2027-02-10');
+  assert.equal(dated.opportunities[0].decideBy, undefined);
+  assert.match(error(dated, { id, decideBy: '2027-01-25' }), /it closes on 2027-02-10/);
+
+  const back = must(dated, { id, closes: 'unknown', decideBy: '2027-01-20' });
+  assert.equal(back.opportunities[0].closes, undefined, 'an entry saved with a made-up date can be corrected');
+});
+
+test("Camp's target is never shown as a closing date, and passing it leaves the opportunity open", () => {
+  const s = must(emptyOpportunityState(), { title: 'Snow', closes: 'unknown', decideBy: '2027-01-20', steps: [step('Team', '2027-01-10')] });
+  const alerts = (day) => planOpportunityAlerts(opportunityViews(s, CARDS, day), day);
+  const before = alertMessage(alerts('2027-01-19'));
+  assert.match(before, /^Snow: no known closing date, Camp's target is Wed, Jan 20, tomorrow\n/);
+  assert.doesNotMatch(before, /closes|closed/);
+
+  const [late] = opportunityViews(s, CARDS, '2027-01-25');
+  assert.deepEqual([late.phase, late.risk, late.day, late.closes], ['open', 'late', '2027-01-20', undefined]);
+  assert.equal(alerts('2027-01-25').length, 1);
+  assert.deepEqual(alerts('2027-01-25').map((a) => a.key), alerts('2027-01-26').map((a) => a.key), 'said once, not daily');
+  assert.doesNotMatch(alertMessage(alerts('2027-01-25')), /closes|closed|Missed/);
+});
+
+test('an entry stored before closing dates could be unknown loads unchanged', () => {
+  const stored = { id: 'o1', title: 'Show', closes: '2027-02-01', steps: [], createdAt: 'x', history: [] };
+  const s = parseOpportunityState({ opportunities: [stored], steps: [], notified: [] });
+  assert.deepEqual(s.opportunities, [stored]);
+  const [v] = opportunityViews(s, [], TODAY);
+  assert.deepEqual([v.closes, v.day, v.phase], ['2027-02-01', '2027-02-01', 'open']);
+  assert.deepEqual(must(s, { id: 'o1', notes: 'n' }).opportunities[0].closes, '2027-02-01');
 });
 
 test('a damaged file is an error, never an empty list', () => {

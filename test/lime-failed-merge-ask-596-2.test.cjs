@@ -32,6 +32,8 @@ const rows = async (f, kind) => { await f.hive.flushWrites(); return f.hive.logT
 const mergeSource = (repos) => ({ repo: repos.repo, worktree: repos.wt, branch: BRANCH, target: TARGET, head: headOf(repos) });
 const rework = (f) => f.hive.applyTaskMessage('god-1', 'task-patch', { id: 'c', rework: { fixes: 'Fix the fall.', escalate: false } });
 
+const holdMails = (f) => f.hive.inbox('god-1').filter((m) => m.bossKind === 'approval-hold');
+
 let sent = 0;
 async function done(f) {
   fs.writeFileSync(path.join(f.home, 'hive', 'agents', 'w1', 'outbox', 'done-596-' + (++sent) + '.json'),
@@ -98,7 +100,6 @@ test('Camp start retires a harness merge ask left open on a card already back wi
 for (const [name, card] of [
   ['an ask Lime has answered', artAsk({ a: 'make it red', answeredAt: ASKED })],
   ['an ask the Boss wrote', artAsk({ askedBy: 'god-1' })],
-  ['a plain code card', { humanQA: [{ q: OLD_HARNESS_Q, askedAt: ASKED, askedBy: 'harness' }] }],
 ]) {
   test('Camp start leaves alone ' + name, async (t) => {
     const repos = makeRepos(t);
@@ -109,6 +110,16 @@ for (const [name, card] of [
     assert.deepEqual(await rows(f, 'merge-ask-withdrawn'), []);
   });
 }
+
+test('Camp start hands a plain code card\'s harness ask to the Boss once, not to Lime', async (t) => {
+  const repos = makeRepos(t);
+  const f = await floor(t, repos, { action: { q: OLD_HARNESS_Q }, card: { humanQA: [{ q: OLD_HARNESS_Q, askedAt: ASKED, askedBy: 'harness' }] } });
+  f.hive.recheckOpenMergeAsks();
+  f.hive.recheckOpenMergeAsks();
+  assert.deepEqual(open(f.get()), []);
+  assert.equal(f.get().bossTriage?.waitingOn, 'boss');
+  assert.equal(holdMails(f).length, 1);
+});
 
 test('Camp runs the recheck at start', () => {
   assert.match(fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'mainServices.ts'), 'utf8'), /hive\.recheckOpenMergeAsks\(\)/);
@@ -125,25 +136,22 @@ test('a rework on a pool card with a merge action and a passed review is not ref
   assert.equal(c.status, 'todo');
 });
 
-// A yes/no ask names no branch, so it has no approveAction, and posting it leaves the card doing: only a later send-back makes it a leftover.
+// A yes/no harness ask written before the hand-off: it names no branch, so it has no approveAction, and the card stayed doing.
+const YES_NO_Q = '**Goblins fall: approve the merge?**\n\nThe harness held it: approval required.\n\nAnswer yes to approve.';
 async function liveYesNoAsk(t, card = {}) {
   const repos = makeRepos(t);
-  const f = await floor(t, repos, { action: null, card: { status: 'doing', approvalRequired: true, humanQA: [], models: [run('m-strong')], ...card } });
+  const f = await floor(t, repos, { action: null, card: { status: 'doing', approvalRequired: true, humanQA: [{ q: YES_NO_Q, askedAt: '2026-12-22T11:00:00.000Z', askedBy: 'harness', answers: 'yes_no' }], models: [run('m-strong')], ...card } });
   f.hive.setModelTiersSource(() => MODELS);
-  assert.equal(f.hive.routeBossHold('c', 'approval', { reason: 'approval required' }), true);
-  const [ask] = open(f.get());
-  assert.equal(ask.answers, 'yes_no');
-  assert.equal(f.get().approveAction, undefined);
-  assert.equal(f.get().status, 'doing');
-  return { f, repos, q: ask.q };
+  return { f, repos, q: YES_NO_Q };
 }
 
 for (const [name, card] of [['never sent back', {}], ['sent back only before the ask', { sendBacks: 1, sendBackHistory: [{ answer: 'Rework c: earlier round', when: SENT_BACK }], sentBackHead: { head: 'a'.repeat(40), at: SENT_BACK, by: 'god-1' } }]]) {
-  test('Camp start leaves a live yes/no merge ask on a doing card ' + name, async (t) => {
+  test('Camp start hands a live yes/no harness ask on a doing card to the Boss, ' + name, async (t) => {
     const { f } = await liveYesNoAsk(t, card);
-    const before = f.get();
-    assert.deepEqual(f.hive.recheckOpenMergeAsks(), []);
-    assert.deepEqual(f.get(), before);
+    f.hive.recheckOpenMergeAsks();
+    assert.deepEqual(open(f.get()), []);
+    assert.equal(f.get().bossTriage?.waitingOn, 'boss');
+    assert.equal(holdMails(f).length, 1);
   });
 }
 
@@ -171,13 +179,14 @@ test('"Junk ask me?" on a live merge ask fails it', async (t) => {
 
 // ---- Fix 6: a hold for Lime's look posts the merge ask with its real reason
 
-test('a card held only by approvalRequired gets the merge ask with the true reason, never "send it to a reviewer?"', async (t) => {
+test('a card held only by approvalRequired is mailed to the Boss with the true reason, never "send it to a reviewer?"', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos, { action: null, camp: true, card: { branch: BRANCH, humanQA: [], approvalRequired: true } });
   await done(f);
-  const asks = open(f.get());
-  assert.equal(asks.length, 1, JSON.stringify(f.hive.logTail(12)));
-  assert.doesNotMatch(asks[0].q, REVIEWER_ASK);
-  assert.match(asks[0].q, /approve the merge\?/);
-  assert.doesNotMatch(asks[0].q, /net-higher|prompt growth/i, 'the card is net same');
+  assert.deepEqual(open(f.get()), [], 'Camp writes no ask');
+  const mails = holdMails(f);
+  assert.equal(mails.length, 1, JSON.stringify(f.hive.logTail(12)));
+  assert.doesNotMatch(mails[0].body, REVIEWER_ASK);
+  assert.match(mails[0].body, /on_approve merge/);
+  assert.doesNotMatch(mails[0].body, /net-higher|prompt growth/i, 'the card is net same');
 });

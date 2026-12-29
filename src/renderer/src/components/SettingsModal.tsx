@@ -32,6 +32,7 @@ import {
 import { notifyArabicTerminalChangeAll } from '@/components/terminalPool';
 import { isComposingKey } from '@shared/imeGuard';
 import { DEFAULT_SNIP_HOTKEY, snipHotkeyEdit, snipKeyError } from '@shared/snip';
+import { HOT_FILE_DEFAULTS, HOT_FILE_NUMBER_KEYS, hotFileDraft, hotFileFromDraft, type HotFileDraft } from '@shared/hotFileSettings';
 import type { SnipHotkeyStatus } from '../../../preload';
 import { LANGUAGES, setLanguage } from '@/i18n';
 import { useLiveModelCatalog } from '@/hooks/useLiveModelCatalog';
@@ -332,6 +333,14 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
     const n = maxTurnsVal.trim() === '' ? undefined : Number(maxTurnsVal);
     return { maxTurns: Number.isFinite(n as number) && (n as number) > 0 ? Math.round(n as number) : undefined } as Partial<HarnessConfig>;
   };
+  const [hotFile, setHotFile] = useState<HotFileDraft>(() => hotFileDraft(config.hotFileReview));
+  const editHotFile = (change: Partial<HotFileDraft>): void => {
+    const next = { ...hotFile, ...change };
+    setHotFile(next);
+    stage({ hotFileReview: hotFileFromDraft(next) });
+  };
+  // 2023-01-01 was a Sunday, so day N of that week names weekday N.
+  const weekdayName = new Intl.DateTimeFormat(i18n.language, { weekday: 'long', timeZone: 'UTC' });
   const [semMemOn, setSemMemOn] = useState<boolean>(cfgX.semanticMemory !== false);
   const toggleSemMem = async () => {
     const next = !semMemOn;
@@ -1433,6 +1442,38 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                               {brkHardStop ? t('settings.autonomy.killOnTrip') : t('settings.autonomy.steerFirst')}
                             </PixelButton>
                           </div>
+                        </div>
+                      </div>
+
+                      <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
+
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 10 }}>
+                          <div style={sectionHeadFlush}>{t('settings.autonomy.hotFile.title')}</div>
+                          <PixelButton variant={hotFile.enabled ? 'primary' : 'secondary'} size="sm"
+                            onClick={() => editHotFile({ enabled: !hotFile.enabled })}>
+                            {hotFile.enabled ? t('common.on') : t('common.off')}
+                          </PixelButton>
+                        </div>
+                        <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, ...slackLabelStyle }}>
+                            {t('settings.autonomy.hotFile.day')}
+                            <select value={hotFile.day} onChange={(e) => editHotFile({ day: Number(e.target.value) })}
+                              style={{ ...slackInputStyle, width: 140 }}>
+                              {[0, 1, 2, 3, 4, 5, 6].map((d) => (
+                                <option key={d} value={d}>{weekdayName.format(new Date(Date.UTC(2023, 0, 1 + d)))}</option>
+                              ))}
+                            </select>
+                          </label>
+                          {HOT_FILE_NUMBER_KEYS.map((key) => (
+                            <label key={key} style={{ display: 'flex', flexDirection: 'column', gap: 4, ...slackLabelStyle }}>
+                              {t(`settings.autonomy.hotFile.${key}`)}
+                              <input type="number" min="1" step="1" value={hotFile[key]}
+                                placeholder={String(HOT_FILE_DEFAULTS[key])}
+                                onChange={(e) => editHotFile({ [key]: e.target.value })}
+                                style={{ ...slackInputStyle, width: 140 }} />
+                            </label>
+                          ))}
                         </div>
                       </div>
                     </>

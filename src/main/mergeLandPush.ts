@@ -3,6 +3,7 @@
  *  GIT_TERMINAL_PROMPT=0 belong to pushTarget (card 2225). */
 
 import { pushTarget } from './pushTarget';
+import type { RuleSkipRow } from './ruleCheck';
 import { syncTargetWithUpstream, type TargetHeld } from './targetUpstream';
 
 export const LAND_ROUTES = ['auto-merge', 'close', 'small-batch', 'approved-merge', 'review-passed', 'held-done', 'merge-tool'] as const;
@@ -17,7 +18,7 @@ export interface LandDeps {
   ask: (question: string, cardId?: string, land?: LandScope) => void;
   /** Card 491: a failed push is the target's exception (diverged, or figures unknown when the fetch fails); when set, it replaces the ASK ME. */
   held?: (h: TargetHeld) => boolean;
-  log: (entry: { kind: 'land-push'; route: string; repo: string; target: string; head: string; state: LandState; pushError?: string; id?: string }) => void;
+  log: (entry: { kind: 'land-push'; route: string; repo: string; target: string; head: string; state: LandState; pushError?: string; id?: string } | RuleSkipRow) => void;
 }
 /** The repo and target a push failure belongs to; a later push of the same pair clears its Boss-mail dedupe. */
 export interface LandScope { repo: string; target: string }

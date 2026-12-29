@@ -92,7 +92,7 @@ test('a quoted name with a space and an astral character decodes byte-exact', ()
 
 test('dirtyPaths (finish_card) ignores mounts but lists a real stray file', (t) => {
   const f = fx(t);
-  const { dirtyPaths } = loadTs('src/main/workerTools.ts');
+  const { dirtyPaths } = loadTs('src/main/cardRepoWork.ts');
   assert.deepEqual(dirtyPaths(f.wt), []);
   fs.writeFileSync(path.join(f.wt, 'stray.txt'), 'x');
   assert.deepEqual(dirtyPaths(f.wt), ['stray.txt']);

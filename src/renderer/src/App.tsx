@@ -28,6 +28,7 @@ import { UpdateBadge } from '@/components/UpdateBadge';
 import { ClaudeLimitsChip } from '@/components/ClaudeLimitsChip';
 import { CodexLimitsChip } from '@/components/CodexLimitsChip';
 import { ProjectFocusSelect } from '@/components/ProjectFocusSelect';
+import { ProjectSwitchMenu } from '@/components/ProjectSwitchMenu';
 import { AgyQuotaChip } from '@/components/AgyQuotaChip';
 import { useAppTheme, toggleAppTheme } from '@/design/theme';
 import { SettingsModal, type Section as SettingsSection } from '@/components/SettingsModal';
@@ -346,6 +347,7 @@ export function App() {
         <CodexLimitsChip />
         <AgyQuotaChip />
         <ProjectFocusSelect />
+        <ProjectSwitchMenu />
         <span style={{
           fontFamily: 'var(--cth-font-ui)',
           fontSize: 13,

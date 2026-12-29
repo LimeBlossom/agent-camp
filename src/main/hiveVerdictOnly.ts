@@ -11,6 +11,7 @@ import { doneBranchClaims, senderWorkerName } from './doneCard';
 import { resolveRepoKind, targetBranch } from './harnessFfMerge';
 import { newestPerPicture, visualVerdictOf, visualVerdictsOf, type VisualVerdict } from './visualVerdict';
 import { autoCloseVerdict, derivedCoverage, planTaskMessage } from './taskPatch';
+import { cardBase } from './cardRange';
 import type { HiveMessage, HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
 
@@ -42,8 +43,7 @@ function checkFiles(this: HiveManager, card: HiveTask, msg: HiveMessage): string
   if (!at) return undefined;
   const files: string[] = [];
   for (const head of at.heads) {
-    const base = this.gitRead(at.repo, ['merge-base', at.target, head]);
-    const from = base.status === 0 ? base.stdout.trim() : '';
+    const from = cardBase(at.repo, at.target, head, (cwd, args) => this.gitRead(cwd, args));
     if (!from) return undefined;
     const diff = this.gitRead(at.repo, ['diff', '--name-only', '--no-renames', from, head]);
     if (diff.status !== 0) return undefined;

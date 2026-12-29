@@ -1,5 +1,5 @@
 /** A broker run's owner.json: which Camp process owns the run, and what the next Camp needs to take it over. */
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { disk, os_ } from './unityBrokerOs';
 import type { AssetMount } from './unityAssetMounts';
 import type { RunMemoryPlan } from './unityMemory';
@@ -10,7 +10,7 @@ export interface RunOwnerInfo { startedMs: number; timeoutSec: number; project: 
 /** Written into a run's results folder when the broker starts it: which Camp process owns the run,
  *  and (for an agent run) when it started, its timeout and its project, so a broker started by a
  *  Camp restart can adopt it. */
-export function writeRunOwner(resultsDir: string, run?: RunOwnerInfo): void {
+export function writeRunOwner(resultsDir: string, run?: RunOwnerInfo & { /** A rerun's folder is <reqId>-N. */ reqId: string }): void {
   try { disk.writeFileSync(join(resultsDir, 'owner.json'), JSON.stringify({ pid: process.pid, start: procStartTicks(process.pid), ...run }) + '\n', 'utf8'); } catch { /* the run still works; it just looks unowned */ }
 }
 
@@ -56,6 +56,26 @@ function procStartTicks(pid: number): string | null {
     const stat = disk.readFileSync(`/proc/${pid}/stat`, 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
   } catch { return null; }
+}
+
+/** The request a results folder belongs to: the one its owner.json names, if the folder is that name
+ *  or a -N of it (the agent can write its own folder), else the folder's name. */
+export function runReqId(resultsDir: string): string {
+  const folder = basename(resultsDir);
+  let reqId: unknown;
+  try { reqId = JSON.parse(disk.readFileSync(join(resultsDir, 'owner.json'), 'utf8')).reqId; } catch { return folder; }
+  if (typeof reqId !== 'string' || !folder.startsWith(`${reqId}-`)) return folder;
+  return /^\d+$/.test(folder.slice(reqId.length + 1)) ? reqId : folder;
+}
+
+/** The latest results folder of a request: <base>/<reqId>, or the last -N whose owner.json names it. */
+export function runFolder(resultsBase: string, reqId: string): string {
+  let latest = join(resultsBase, reqId);
+  for (let n = 2; disk.existsSync(join(resultsBase, `${reqId}-${n}`)); n++) {
+    const next = join(resultsBase, `${reqId}-${n}`);
+    if (runReqId(next) === reqId) latest = next;
+  }
+  return latest;
 }
 
 /** True when the Camp process that recorded this run is still alive and is not this process (a pid reused by something else does not count). */

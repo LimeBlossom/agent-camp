@@ -30,7 +30,7 @@ export interface JobRunnerDeps {
   activeCardsOf(agentId: string): string[];
   jobStarted(agentId: string, cardId: string, jobId: string): boolean;
   jobResult(agentId: string, cardId: string, entry: JobResult, move: boolean): 'moved' | 'recorded' | 'not-applied';
-  notify(agentId: string, subject: string, body: string): void;
+  notify(agentId: string, subject: string, body: string, cardId?: string): void;
   log(event: Record<string, unknown>): void;
   now?(): number;
   maxConcurrent?(): number | undefined;
@@ -242,7 +242,7 @@ export class JobRunner {
         const entry: JobResult = { id: jobId, kind, ok: false, summary, logPath: null, resultPath: '', durationSec: r.durationSec, at: new Date(this.now()).toISOString() };
         if (this.deps.jobResult(agentId, req.cardId, entry, !unityWaitingCardIds(root, agentId).has(req.cardId)) !== 'not-applied') return;
       }
-      this.deps.notify(agentId, `[job] ${jobId} ${r.ok ? 'passed' : 'failed'}`, summary);
+      this.deps.notify(agentId, `[job] ${jobId} ${r.ok ? 'passed' : 'failed'}`, summary, req.cardId);
     } catch (err) { console.error('[job] finish-failure delivery failed:', err); }
   }
 
@@ -275,7 +275,7 @@ export class JobRunner {
     }
     const body = [summary + '.', failures ? `Output tail:\n${failures}` : '', `Result: ${resultPath}`, logPath ? `Log: ${logPath}` : ''].filter(Boolean).join('\n');
     this.delivered.add(`${agentId}/${jobId}`);
-    try { this.deps.notify(agentId, `[job] ${jobId} ${r.ok ? 'passed' : 'failed'}`, body); } catch (e) { console.error('[job] notify failed:', e); }
+    try { this.deps.notify(agentId, `[job] ${jobId} ${r.ok ? 'passed' : 'failed'}`, body, req.cardId); } catch (e) { console.error('[job] notify failed:', e); }
   }
 }
 

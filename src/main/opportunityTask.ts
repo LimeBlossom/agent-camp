@@ -6,7 +6,7 @@ import type { HiveManager, HiveTask } from './hive';
 import { getValidProjects } from './campTools';
 import { cardList, changeOpportunityNow, readOpportunities } from './opportunityStore';
 import { boardProject } from './snipCard';
-import { localDay, opportunityViews } from '../shared/opportunities';
+import { deadlineText, localDay, opportunityViews } from '../shared/opportunities';
 import { snipTitle } from '../shared/snip';
 import { DEFAULT_PRIORITY } from '../shared/taskPriority';
 
@@ -41,11 +41,12 @@ export function startOpportunityTask(hive: HiveManager, request: unknown, now = 
 
   const title = step ? step.title : snipTitle(note, '');
   const godId = hive.registry().godId ?? 'god';
+  const when = view.closes ? `which closes ${view.closes}` : `which has ${deadlineText(view)}`;
   const card = {
     id, title,
     description: [
       step ? `Do this step: ${step.title}` : `Lime: ${note}`,
-      `For the opportunity "${view.title}" (${view.id}), which closes ${view.closes}. Finish by ${step?.due ?? view.closes}.`,
+      `For the opportunity "${view.title}" (${view.id}), ${when}. Finish by ${step?.due ?? view.day}.`,
       view.url ? `Opportunity link: ${view.url}` : '',
       view.notes ? `Opportunity notes: ${view.notes}` : ''
     ].filter(Boolean).join('\n\n'),
@@ -67,7 +68,7 @@ export function startOpportunityTask(hive: HiveManager, request: unknown, now = 
   hive.send({
     to: godId, act: 'inform',
     subject: `Opportunity task filed as ${id}: ${title}`,
-    body: `Lime started ${id} from the opportunity "${view.title}" (${view.id}), which closes ${view.closes}. It is already linked there as a step. It is yours for now: check its project, set its assignee and priority, then route it.`
+    body: `Lime started ${id} from the opportunity "${view.title}" (${view.id}), ${when}. It is already linked there as a step. It is yours for now: check its project, set its assignee and priority, then route it.`
   }, 'human');
   return { ok: true, cardId: id };
 

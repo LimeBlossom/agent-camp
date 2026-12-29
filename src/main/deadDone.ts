@@ -29,7 +29,8 @@ export function requeuedCardOfDone(tasks: HiveTask[], sender: string, msg: HiveM
     && (typed !== undefined ? t.id === typed : mentionsCardId(subject, t.id)));
 }
 
-/** A done to the Boss that cites no commit past the head its card was sent back at, and no new ~/.claude files. Reads git. */
+/** A done to the Boss that cites no commit past the head its card was sent back at, and no new ~/.claude files, unless
+ *  the send-back asked for no code change. Reads git. */
 export function sentBackDone(hive: HiveManager, msg: HiveMessage, writtenAtMs: number): { card: HiveTask; sent: NonNullable<HiveTask['sentBackHead']>; head: string } | undefined {
   const sender = msg.from;
   const reg = hive.registry();
@@ -54,6 +55,8 @@ export function sentBackDone(hive: HiveManager, msg: HiveMessage, writtenAtMs: n
   if (!worktree) return undefined;
   const recordedBranch = card.testsReady?.branch ?? (card.approveAction as { branch?: unknown } | undefined)?.branch;
   const head = typeof recorded === 'string' ? hive.worktreeHead(worktree, typeof recordedBranch === 'string' ? recordedBranch : undefined) : info.head ?? hive.worktreeHead(worktree);
+  // A done written before the send-back answers nothing it asked, so only a later one may stay at the head.
+  if (sent.noCodeChange && head === sent.head && writtenAtMs > Date.parse(sent.at)) return undefined;
   if (!head || !hive.headAtOrBefore(worktree, head, sent.head) || evidenceSupplied(card, head)) return undefined;
   return { card, sent, head };
 }

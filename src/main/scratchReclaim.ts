@@ -9,7 +9,8 @@ import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { removeTree, removeTreeSync } from './removeTree';
-import { auditWorktree, lastTouched, realLeftoverDeps, unityCheckouts, type Leftover, type LeftoverDeps } from './leftovers';
+import { auditWorktree, lastTouched, realLeftoverDeps, scanLeftovers, unityCheckouts, type Leftover, type LeftoverDeps, type ScanOptions } from './leftovers';
+import { gitDirsOf } from './gitDirs';
 import { agentsWithCwdUnder, openCardsReferencing, processCwdsUnder, realpathOrNull } from './worktreeCloseout';
 import { describeChanges, realChanges } from './unityNoise';
 import { scratchWaits, type ScratchWaits } from '../shared/scratchWaits';
@@ -71,6 +72,8 @@ export interface ReclaimOptions extends CleanupOptions {
 }
 
 export interface CacheOptions extends CleanupOptions {
+  /** Checked folders outside the scratch root (unityCacheRoots). */
+  extraRoots?: readonly string[];
   /** Tests only: CACHE_PASS_BUDGET_MS when absent. */
   cacheBudgetMs?: number;
   onChange?: (r: CacheReport) => void;
@@ -454,28 +457,73 @@ export async function runReclaim(list: Leftover[], o: ReclaimOptions, d: Reclaim
   return r;
 }
 
-/** Delete the idle Unity caches of every checkout under the scratch root, oldest Library first. It finds the
+/** Where CLI sessions outside Camp keep their worktrees, under the home folder. */
+export const DEFAULT_CACHE_ROOTS = ['~/.cache/session-worktrees'];
+
+/** config.json `scratchCleanup.unityCacheRoots` as absolute paths. One bad entry, like a missing value, means the
+ *  default: the home folder, a parent of it or a relative path would clear caches far from any session folder. */
+export function unityCacheRoots(value: unknown, home: string): string[] {
+  const expand = (v: unknown): string | null => {
+    if (typeof v !== 'string') return null;
+    const p = v === '~' || v.startsWith('~/') ? join(home, v.slice(1)) : v;
+    if (!isAbsolute(p)) return null;
+    const toHome = relative(p, home);
+    return toHome === '..' || toHome.startsWith(`..${sep}`) || isAbsolute(toHome) ? resolve(p) : null;
+  };
+  const roots = Array.isArray(value) ? value.map(expand) : null;
+  return roots?.every((r): r is string => r !== null) ? roots : DEFAULT_CACHE_ROOTS.map((r) => expand(r)!);
+}
+
+/** `listed` split into the worktrees directly in `roots` (`sessions`) and the `others`. A session worktree of a repo
+ *  the scan did not reach is added to `sessions`. Report only: runReclaim never sees those, so nothing else of such
+ *  a repo comes into its reach. */
+export async function splitSessionLeftovers(roots: readonly string[], listed: readonly Leftover[], agentNames: string[], opts: ScanOptions): Promise<{ others: Leftover[]; sessions: Leftover[] }> {
+  const repos = new Set<string>();
+  const trees = new Set<string>();
+  for (const root of roots) {
+    for (const name of listDir(root)) {
+      const tree = join(root, name);
+      const common = gitDirsOf(tree).at(-1);
+      if (!common || basename(common) !== '.git' || common === join(tree, '.git')) continue;
+      repos.add(dirname(common));
+      trees.add(realish(tree));
+    }
+  }
+  const others: Leftover[] = [];
+  const sessions: Leftover[] = [];
+  for (const l of listed) (trees.delete(realish(l.path)) ? sessions : others).push(l);
+  if (trees.size) sessions.push(...await scanLeftovers([...repos], agentNames, { ...opts, only: (p) => trees.has(realish(p)) }));
+  return { others, sessions };
+}
+
+/** Delete the idle Unity caches of every checkout under the scratch root and `extraRoots`, oldest Library first. It finds the
  *  checkouts itself, so it needs no leftover scan and can run alone; run it in a child, never on Camp's main thread.
  *  In the standup it goes before the scan: started after a slow one, a delete could still be running when the
  *  child is killed. */
 export async function reclaimUnityCaches(o: CacheOptions, d: ReclaimDeps = realReclaimDeps): Promise<CacheReport> {
   const r: CacheReport = { dryRun: o.dryRun, caches: [], failed: [] };
   const waits = o.waits ?? scratchWaits();
-  const oldestFirst = (await unityCheckouts(o.scratchRoot, SCRATCH_SCAN_DEPTH))
-    .map((p) => ({ p, at: mtimeOr0(join(p, 'Library')) })).sort((a, b) => a.at - b.at);
+  const found = new Map<string, { p: string; root: string }>();
+  for (const root of [o.scratchRoot, ...(o.extraRoots ?? [])]) {
+    for (const p of await unityCheckouts(root, SCRATCH_SCAN_DEPTH)) {
+      if (!found.has(realish(p))) found.set(realish(p), { p, root });
+    }
+  }
+  const oldestFirst = [...found.values()]
+    .map((c) => ({ ...c, at: mtimeOr0(join(c.p, 'Library')) })).sort((a, b) => a.at - b.at);
   const startedMs = Date.now();
-  for (const { p } of oldestFirst) {
+  for (const { p, root } of oldestFirst) {
     if (!o.dryRun && Date.now() - startedMs >= (o.cacheBudgetMs ?? CACHE_PASS_BUDGET_MS)) break;
-    const owner = ownerOf(p, o.scratchRoot);
-    if (owner && !isProtected(p, o.cited)) await reclaimCaches(p, owner, waits.unityCacheMs, o, d, r);
+    const owner = ownerOf(p, root);
+    if (owner && !isProtected(p, o.cited)) await reclaimCaches(p, root, owner, waits.unityCacheMs, o, d, r);
   }
   return r;
 }
 
-async function reclaimCaches(path: string, owner: string, idleMs: number, o: CacheOptions, d: ReclaimDeps, r: CacheReport): Promise<void> {
+async function reclaimCaches(path: string, root: string, owner: string, idleMs: number, o: CacheOptions, d: ReclaimDeps, r: CacheReport): Promise<void> {
   const busy = async (): Promise<boolean> => {
     const touched = Math.max(await lastTouched(d.leftover, path), ...UNITY_RUN_MARKS.map((n) => mtimeOr0(join(path, n))));
-    return o.nowMs - touched < idleMs || inUse(path, o, o.scratchRoot).length > 0;
+    return o.nowMs - touched < idleMs || inUse(path, o, root).length > 0;
   };
   if (await busy()) return;
   const dirs = await cacheDirs(path, d.leftover);

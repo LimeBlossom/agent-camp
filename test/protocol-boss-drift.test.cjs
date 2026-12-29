@@ -35,6 +35,14 @@ test('both texts name the typed coverage field', () => {
   assert.match(promptLine, /typed `coverage`/);
 });
 
+test('PROTOCOL-BOSS sends applications to the Opportunities page, by the field names the ask tools take', () => {
+  const line = doc.split('\n').find((l) => l.includes('`save_opportunity`')) ?? '';
+  for (const field of ['opportunity', 'noOpportunity']) {
+    assert.ok(line.includes(`\`${field}\``), field);
+    for (const name of ['ask_lime', 'create_card']) assert.ok(CAMP_MCP_TOOLS.find((t) => t.name === name).inputSchema.properties[field], `${name} ${field}`);
+  }
+});
+
 test('restart_agent parameters in PROTOCOL-BOSS match the camp tool schema', () => {
   const tool = CAMP_MCP_TOOLS.find((t) => t.name === 'restart_agent');
   const props = Object.keys(tool.inputSchema.properties);

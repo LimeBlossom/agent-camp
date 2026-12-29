@@ -94,14 +94,19 @@ test('legacy testsReady-only signal goes to the worker', async (t) => {
   assert.equal(hive.routeReviewWait('c1', { cause: 'legacy-review', testsReadyOnly: true }), 'worker');
   assert.equal(card('c1').review, undefined);
 });
-function limeRow(cause) {
+/** Held for the Boss: one mail, a hold that waits on the Boss, and no ask written by Camp. */
+const heldForBoss = (home, c) => {
+  assert.equal(c.review, undefined);
+  assert.equal(c.bossTriage?.waitingOn, 'boss');
+  assert.equal((c.humanQA ?? []).filter((q) => !q.answeredAt && !q.dismissedAt).length, 0, 'Camp writes no ask');
+  assert.equal(mailsTo(home, 'god').length, 1, 'the Boss is mailed once');
+};
+function bossRow(cause) {
   return async (t) => {
-    const { hive, card } = await floor(t, [bare()]);
-    assert.equal(hive.routeReviewWait('c1', { cause, reason: 'because-xyz' }), 'lime');
-    const c = card('c1');
-    assert.equal(c.review.by, 'lime');
-    assert.ok((c.humanQA ?? []).some((q) => !q.answeredAt && !q.dismissedAt && /because-xyz/.test(q.q)), 'an open Lime ask carries the reason');
-    assert.ok(hive.validReviewWait(c));
+    const { hive, home, card } = await floor(t, [bare()]);
+    assert.equal(hive.routeReviewWait('c1', { cause, reason: 'why: because-xyz' }), 'boss');
+    heldForBoss(home, card('c1'));
+    assert.match(card('c1').bossTriage.reason, /because-xyz/);
   };
 }
 function reviewerRow(cause) {
@@ -116,10 +121,22 @@ function reviewerRow(cause) {
     assert.ok(hive.validReviewWait(c));
   };
 }
-test('approved merge failure opens a Lime ask', limeRow('approved-merge-failed'));
-test('infra hold cap opens a Lime ask with reason', limeRow('infra-hold-cap'));
-test('net-higher hold waits on lime not boss', limeRow('net-higher-hold'));
-test('ambiguous approve answer re-asks Lime', limeRow('ambiguous-approve'));
+test('approved merge failure is handed to the Boss', bossRow('approved-merge-failed'));
+test('infra hold cap on a card needing no yes waits on the Boss, review kept, one mail, no Lime ask', async (t) => {
+  const { hive, home, card } = await floor(t, [bare()]);
+  assert.equal(hive.routeReviewWait('c1', { cause: 'infra-hold-cap', reason: 'why: because-xyz' }), 'boss');
+  const c = card('c1');
+  assert.equal(c.review.stage, 'boss-held');
+  assert.equal(c.bossTriage.waitingOn, 'boss');
+  assert.ok(hive.validReviewWait(c));
+  assert.ok(!c.humanQA?.length, 'no Lime ask');
+  assert.equal(c.approvalHandoff, undefined);
+  const mails = mailsTo(home, 'god');
+  assert.equal(mails.length, 1);
+  assert.match(fs.readFileSync(path.join(home, 'hive', 'agents', 'god', 'inbox', mails[0]), 'utf8'), /because-xyz/);
+});
+test('net-higher hold is handed to the Boss, with no Lime ask', bossRow('net-higher-hold'));
+test('ambiguous approve answer is handed to the Boss, with no re-ask', bossRow('ambiguous-approve'));
 test('auto-merge refusal opens a reviewer review', reviewerRow('auto-merge-refused'));
 test('plain approval with no action goes to reviewer', reviewerRow('approval-no-action'));
 test('done auto-block routes to a reviewer', reviewerRow('done-auto-block'));
@@ -211,7 +228,8 @@ test('startup sweep reroutes every bare review once', async (t) => {
   assert.equal(res.count, 3);
   assert.deepEqual(res.routed.map((r) => r.id).sort(), ['a', 'b', 'c']);
   for (const id of ['a', 'b', 'c']) noBare(card(id));
-  assert.equal(card('b').review.by, 'lime', 'an approve action goes to Lime');
+  assert.equal(card('b').bossTriage?.waitingOn, 'boss', 'an approve action goes to the Boss');
+  assert.ok(!(card('b').humanQA ?? []).length, 'Camp writes no ask');
 });
 test('stale by does not suppress re-review or size skip', async (t) => {
   const { hive, card } = await floor(t, [bare({ review: { requestedAt: '2026-12-11T10:00:00.000Z', by: 'rvA' } })]);
@@ -283,26 +301,17 @@ test('no live reviewer leaves the card waiting for one, with no Lime ask', async
   assert.equal((c.humanQA ?? []).length, 0);
 });
 test('lime answer clears by and routes', async (t) => {
-  const { hive, card } = await floor(t, [bare()]);
-  hive.routeReviewWait('c1', { cause: 'net-higher-hold', reason: 'why' });
-  hive.writeTasks(hive.tasks().tasks.map((x) => (x.id === 'c1' ? { ...x, humanQA: x.humanQA.map((q) => ({ ...q, a: 'no', answeredAt: new Date(Date.now() + 1000).toISOString() })) } : x)));
+  const asked = '2026-12-11T10:00:00.000Z';
+  const { hive, card } = await floor(t, [bare({ review: { by: 'lime', requestedAt: asked }, humanQA: [{ q: 'why?', askedAt: asked, a: 'no', answeredAt: '2026-12-11T11:00:00.000Z' }] })]);
   hive.revalidateReviewWait('c1', 'lime-answered');
   const c = card('c1');
   assert.ok(!c.review || c.review.by !== 'lime');
   assert.equal(c.status, 'todo');
 });
-test('lost Lime ask re-asks once then worker', async (t) => {
-  const { hive, card } = await floor(t, [bare()]);
-  hive.routeReviewWait('c1', { cause: 'net-higher-hold', reason: 'why' });
-  const drop = () => hive.writeTasks(hive.tasks().tasks.map((x) => (x.id === 'c1' ? { ...x, humanQA: [] } : x)));
-  drop();
+test('a lost Lime ask goes to the Boss and is not re-asked', async (t) => {
+  const { hive, home, card } = await floor(t, [bare({ review: { by: 'lime', requestedAt: '2026-12-11T10:00:00.000Z' }, humanQA: [] })]);
   hive.revalidateReviewWait('c1', 'lime-ask-lost');
-  assert.equal(card('c1').review.by, 'lime');
-  assert.equal(card('c1').humanQA.length, 1, 're-asked once');
-  drop();
-  hive.revalidateReviewWait('c1', 'lime-ask-lost');
-  assert.equal(card('c1').review, undefined, 'second loss goes to the worker');
-  assert.equal(card('c1').status, 'todo');
+  heldForBoss(home, card('c1'));
 });
 
 // ---- card 920: a passed review must not strand an ownerless pool card ----

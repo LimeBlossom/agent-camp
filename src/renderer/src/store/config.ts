@@ -1,3 +1,4 @@
+import type { HotFileReviewSettings } from '@shared/hotFileSettings';
 import type { BossInboxNudgeConfig } from '@shared/bossInboxBatch';
 import type { EffortLevel } from '@shared/effort';
 // Mirrors src/main/config.ts. Kept as a renderer-side type-only module
@@ -19,6 +20,7 @@ import type {
 import { isNewer } from '@shared/updateState';
 import type { AgentModelEntry } from '@shared/modelBalance';
 import type { ModelTiers, Tier } from '@shared/modelTiers';
+import type { PoolRoleSetting } from '@shared/poolRoles';
 import modelCatalog from '@shared/modelCatalog.json';
 import type { CatalogModel, ModelCatalog } from '@shared/modelCatalogPayload';
 import { specialityText } from '@shared/modelCatalogCheck';
@@ -80,6 +82,8 @@ export interface HarnessConfig {
   autoMode: boolean;
   /** Mirrors main's HarnessConfig.agentSandbox; off means no agent is sandboxed. */
   agentSandbox?: boolean;
+  /** Roles that join the worker pool at spawn (mirrors src/main/config.ts; read-only here). */
+  poolAssignment?: { roles?: Record<string, PoolRoleSetting> };
   /** May the orchestrator ("Michael") spin up agents on its own? Default FALSE,
    *  so an absent value reads as off. Mirrors src/main/config.ts. */
   orchestratorMaySpawn?: boolean;
@@ -114,6 +118,8 @@ export interface HarnessConfig {
   strongKeepalive?: boolean;
   /** Auto-update from GitHub releases (default ON; Settings → General). */
   autoUpdate?: boolean;
+  /** Weekly hot file check (Settings → Autonomy). Bad or missing values take their defaults. */
+  hotFileReview?: Partial<HotFileReviewSettings>;
   /** Anonymous product analytics (default ON, opt-out; see TELEMETRY.md).
    *  Mirrors the main-process field (src/main/config.ts). */
   telemetryEnabled?: boolean;

@@ -20,6 +20,9 @@ export interface CardResult {
   label: ResultLabel;
   at: string;
   seenAt?: string;
+  /** The opportunity it is about, or why none applies (main/opportunityGate.ts). */
+  opportunity?: string;
+  noOpportunity?: string;
 }
 
 export interface ResultFeedItem {

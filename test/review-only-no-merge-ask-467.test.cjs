@@ -33,7 +33,7 @@ test('a visual-judgment gate with no branch gets no merge-approval ask', (t) => 
   assert.ok(!(f.card().humanQA || []).length);
 });
 
-test('a visual-judgment card with a branch still gets the ask', (t) => {
+test('a visual-judgment card with a branch is still handed over, to the Boss', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-467-repo-'));
   t.after(() => rmTree(dir));
   const g = (args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@e', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@e' } }).trim();
@@ -52,7 +52,9 @@ test('a visual-judgment card with a branch still gets the ask', (t) => {
   f.hive.patchTask('g1', { visualVerdict: { verdict: 'PASS', by: 'snivy', head, imagePath: img, imageSha256: sha, at: new Date().toISOString(), question: 'ok?', depicts: 'none: flame effect' } });
   const source = { repo: dir, worktree: dir, branch: 'wally/g1', target: 'lime/local', head };
   assert.equal(f.hive.routeBossHold('g1', 'approval', { reason: 'r', source }), true);
-  assert.equal(f.card().humanQA.length, 1);
+  assert.ok(!(f.card().humanQA || []).length, 'no Lime ask');
+  assert.equal(f.card().bossTriage.waitingOn, 'boss');
+  assert.equal(f.card().approvalHandoff.source.head, head);
 });
 
 // The real accept path: the reviewer accepts a done on a card (reviewAccept), not the hold router alone.

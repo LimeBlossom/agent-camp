@@ -17,6 +17,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { CAMP_TEMP_PREFIX, campTempDir, isOrphan, processCwds } from './campTempDir';
+import { cardBase, cardRevs } from './cardRange';
 import { mergePreflight, type PreflightCheck } from './mergePreflight';
 import type { PushOutcome } from './pushTarget';
 import { cleanGitEnv, gitTextEnv, suiteNode } from './suiteNode';
@@ -36,6 +37,8 @@ export interface PendingRebase {
   approvedHead: string;
   /** When the latest rebase request went out; the Boss hears if no done follows in time. */
   requestedAt: string;
+  /** When the wait last started over (a done held or refused, a restart that dropped one); the timer counts from here. */
+  waitFrom?: string;
   /** `git patch-id --stable` of the approved commits; the rebased branch must match. */
   patchIds: string[];
   attempts: number;
@@ -185,8 +188,11 @@ export function branchChangedFiles(worktree: string, branch: string, head: strin
     if (base === `refs/heads/${branch}`) continue;
     const mb = git(worktree, ['merge-base', base, head]);
     if (mb.status !== 0) continue;
-    const fork = mb.stdout.trim();
-    if (fork === head) continue;
+    const localFork = mb.stdout.trim();
+    if (localFork === head) continue;
+    // A head already on the upstream has no commits past it: its files are then the ones past the local target.
+    const own = cardBase(worktree, base, head, git);
+    const fork = own && own !== head ? own : localFork;
     const r = git(worktree, ['diff', '--name-only', fork, head]);
     if (r.status !== 0) throw new Error(`git diff failed: ${r.stderr.trim() || `exit ${r.status}`}`);
     return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -207,10 +213,10 @@ export { type ApproveClass, APPROVE_ALLOWLIST, classifyApproveAnswer, classifyAs
 /** A git child that stalls (a lock, a dead mount) must not hold the router: it fails the call instead. */
 export const GIT_SYNC_TIMEOUT_MS = HOST_HANG_MS / 4;
 export type GitResult = { status: number; stdout: string; stderr: string };
-export type ApprovedGitRunner = (cwd: string, args: string[], input?: string) => GitResult;
+export type ApprovedGitRunner = (cwd: string, args: string[], input?: string, env?: NodeJS.ProcessEnv) => GitResult;
 /** The real adapter: one spawnSync of git -C cwd. */
-export const nodeApprovedGit: ApprovedGitRunner = (cwd, args, input) => {
-  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', input, env: gitTextEnv(), maxBuffer: GIT_SYNC_MAX_BUFFER, timeout: GIT_SYNC_TIMEOUT_MS });
+export const nodeApprovedGit: ApprovedGitRunner = (cwd, args, input, env) => {
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', input, env: { ...gitTextEnv(), ...env }, maxBuffer: GIT_SYNC_MAX_BUFFER, timeout: GIT_SYNC_TIMEOUT_MS });
   return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr || (r.error ? r.error.message : '') };
 };
 let activeGit: ApprovedGitRunner = nodeApprovedGit;
@@ -220,7 +226,7 @@ export function setApprovedGit(runner: ApprovedGitRunner | null): () => void {
   activeGit = runner ?? nodeApprovedGit;
   return () => { activeGit = prev; };
 }
-export const git: ApprovedGitRunner = (cwd, args, input) => activeGit(cwd, args, input);
+export const git: ApprovedGitRunner = (cwd, args, input, env) => activeGit(cwd, args, input, env);
 const short = (sha: string): string => sha.slice(0, 8);
 
 /** Generated build outputs: a rebase that rebuilds them changes the diff, not what Lime approved (card 928). */
@@ -229,8 +235,8 @@ export const GENERATED_PATHSPEC = ['--', '.', ':(exclude,glob)**/*.dll', ':(excl
 /** The merge commits in range that carry content of their own: what was committed is not git's own merge of the parents (a
  *  file added in the merge, a conflict resolved by hand), or there are more than two parents, which git cannot redo to
  *  compare. A merge that only brings the target in is none. Null when git cannot say. */
-export function ownContentMerges(repo: string, range: string, withGenerated = false): string[] | null {
-  const merges = git(repo, ['rev-list', '--merges', '--parents', range]);
+export function ownContentMerges(repo: string, range: string | readonly string[], withGenerated = false): string[] | null {
+  const merges = git(repo, ['rev-list', '--merges', '--parents', ...[range].flat()]);
   if (merges.status !== 0) return null;
   const own: string[] = [];
   for (const line of merges.stdout.split('\n').filter(Boolean)) {
@@ -246,8 +252,8 @@ export function ownContentMerges(repo: string, range: string, withGenerated = fa
 /** What the commits in range change: the patch id of each commit, and the sha of each merge commit with content of its own,
  *  which has no patch id. So two ranges that compare equal hold the same work, and such a merge equals only itself.
  *  Generated binaries are excluded unless withGenerated (the legacy ids older approvals recorded). */
-export function patchIds(repo: string, range: string, withGenerated = false, inOrder = false): string[] | null {
-  const log = git(repo, ['log', '-p', '--no-color', '--no-merges', '--no-ext-diff', '--format=medium', range, ...(withGenerated ? [] : GENERATED_PATHSPEC)]);
+export function patchIds(repo: string, range: string | readonly string[], withGenerated = false, inOrder = false): string[] | null {
+  const log = git(repo, ['log', '-p', '--no-color', '--no-merges', '--no-ext-diff', '--format=medium', ...[range].flat(), ...(withGenerated ? [] : GENERATED_PATHSPEC)]);
   if (log.status !== 0) return null;
   const ids = git(repo, ['patch-id', '--stable'], log.stdout);
   if (ids.status !== 0) return null;
@@ -257,10 +263,16 @@ export function patchIds(repo: string, range: string, withGenerated = false, inO
   return inOrder ? found : found.sort();
 }
 
-/** Whether the commits past `target` on `to` are the ones on `from`, so a review of `from` stands for `to`. */
+/** patchIds of the commits `rev` adds to `target` (cardRevs): upstream commits a behind local target lacks are not counted. */
+export function cardPatchIds(repo: string, target: string, rev: string, withGenerated = false, inOrder = false): string[] | null {
+  const revs = cardRevs(repo, target, rev, git);
+  return revs ? patchIds(repo, revs, withGenerated, inOrder) : null;
+}
+
+/** Whether the commits `to` adds to `target` are the ones `from` adds, so a review of `from` stands for `to`. */
 export function samePatches(repo: string, target: string, from: string, to: string): boolean {
-  const was = patchIds(repo, `${target}..${from}`);
-  const now = patchIds(repo, `${target}..${to}`);
+  const was = cardPatchIds(repo, target, from);
+  const now = cardPatchIds(repo, target, to);
   return !!was?.length && !!now && was.join() === now.join();
 }
 
@@ -269,7 +281,7 @@ export function samePatches(repo: string, target: string, from: string, to: stri
 export function holdsApproved(repo: string, target: string, approved: { head: string; ids: readonly string[] }, tip: string, resolutions: readonly GateResolution[] = []): boolean {
   const recorded = [...approved.ids].sort().join();
   return [tip, ...resolvedFromChain(resolutions, tip)].some((sha) => {
-    const now = patchIds(repo, `${target}..${sha}`);
+    const now = cardPatchIds(repo, target, sha);
     return !!now?.length && (now.join() === recorded || samePatches(repo, target, approved.head, sha));
   });
 }
@@ -280,7 +292,7 @@ const shortBranch = (b: string): string => b.replace(/^refs\/heads\//, '');
  *  the repo, target and branch it was for, and the card's token net at that moment. */
 export function limeApprovalFor(action: { repo: string; target: string; head: string; branch?: string }, answeredAt: string, net?: string): LimeApproval {
   return {
-    head: action.head, patchIds: patchIds(action.repo, `${action.target}..${action.head}`) ?? [], answeredAt,
+    head: action.head, patchIds: cardPatchIds(action.repo, action.target, action.head) ?? [], answeredAt,
     ...(net ? { net } : {}), repo: action.repo, target: action.target, ...(action.branch ? { branch: shortBranch(action.branch) } : {})
   };
 }
@@ -332,12 +344,12 @@ export function limeApprovalCoverage(card: ApprovalCard, repo: string, target: s
   for (const sha of [tip, ...resolvedFromChain(gateResolutionsOf(card), tip)]) {
     if (typeof head === 'string' && SHA.test(head) && sha.toLowerCase().startsWith(head.toLowerCase())) return sha === tip ? 'head' : 'rebase';
     if (!wanted) continue;
-    const now = patchIds(repo, `${target}..${sha}`);
+    const now = cardPatchIds(repo, target, sha);
     if (now && now.join() === wanted && limeApprovalCarries(card, repo, target)) return 'rebase';
-    const legacy = patchIds(repo, `${target}..${sha}`, true);
+    const legacy = cardPatchIds(repo, target, sha, true);
     if (legacy && legacy.join() === wanted && limeApprovalCarries(card, repo, target)) return 'rebase';
     // A legacy record held ids that include generated binaries a rebuild changes: judge the approved head the same way as the new one.
-    const was = typeof head === 'string' && SHA.test(head) ? patchIds(repo, `${target}..${head}`) : null;
+    const was = typeof head === 'string' && SHA.test(head) ? cardPatchIds(repo, target, head) : null;
     if (now && was && was.length && now.join() === was.join() && limeApprovalCarries(card, repo, target)) return 'rebase';
   }
   // A later head of the card: not covered once the token net moved to higher, however the head got there,
@@ -355,8 +367,9 @@ export function limeApprovalNewCommits(card: { limeApproval?: unknown } | null |
   if (!a || typeof a !== 'object') return null;
   const approved = (a as Partial<LimeApproval>).patchIds;
   if (!Array.isArray(approved) || !approved.length) return null;
-  const range = `${target}..${rev}`;
-  const log = git(repo, ['log', '--no-merges', '--format=%H %s', range]);
+  const range = cardRevs(repo, target, rev, git);
+  if (!range) return null;
+  const log = git(repo, ['log', '--no-merges', '--format=%H %s', ...range]);
   const merges = ownContentMerges(repo, range);
   const mergeLog = merges?.length ? git(repo, ['log', '--no-walk', '--format=%H %s', ...merges]) : { status: 0, stdout: '' };
   if (log.status !== 0 || !merges || mergeLog.status !== 0) return null;
@@ -381,14 +394,24 @@ export function approvalNewCommitsNote(card: { limeApproval?: unknown } | null |
 /** An attempt that has settled: the merge landed, needs the worker, or the harness gave up. */
 export type SettledAttempt =
   /** `tip`, set on a cherry-pick, is the branch head whose commits were copied to `head`. */
-  | { kind: 'merged'; head: string; before: string; mode?: 'fast-forward' | 'cherry-pick'; tip?: string; worktreeProblem?: WorktreeProblem }
+  | { kind: 'merged'; head: string; before: string; mode?: 'fast-forward' | 'cherry-pick' | 'merge'; tip?: string; worktreeProblem?: WorktreeProblem }
   | { kind: 'already-merged'; head: string; tip: string; worktreeProblem?: WorktreeProblem }
   /** `why` is why the harness could not land the commits itself (a conflict, a red test, a moved target); the worker gets it. */
   | { kind: 'needs-rebase'; approvedHead: string; patchIds: string[]; why: string }
   /** `infra`: the failure is the infrastructure's (card 5370), so Lime's approval is kept and the merge retried. */
   | { kind: 'exception'; reason: string; checks?: PreflightCheck[]; infra?: InfraCause }
   /** The Boss held the card while the tests ran: the tested commits stay off the target. */
-  | { kind: 'boss-held'; reason: string };
+  | { kind: 'boss-held'; reason: string }
+  /** The approval the run started for no longer stands on the card: nothing lands and nothing is written to it. */
+  | { kind: 'superseded'; reason: string };
+
+/** A project's own gate for a merge the harness made. `head` is the commit that lands: the candidate, or one commit of built files on it. */
+export interface MergeGate {
+  builtFiles: readonly string[];
+  run: (plan: { repo: string; base: string; candidate: string }) => Promise<{ ok: true; head: string } | { ok: false; reason: string; infra?: InfraCause }>;
+}
+/** What a caller must bring to land a branch with merge commits. gateFor is null for a repo with no gate. */
+export interface MergeLanding { gateFor: (repo: string) => MergeGate | null; stands: () => boolean }
 
 /** The cherry-picked commits are on the target and their scoped tests are running off the main thread. `done`
  *  settles once the run ends: a green run is merged, a red one is put back and comes back as needs-rebase. The
@@ -400,7 +423,7 @@ export type MergeAttempt = SettledAttempt | ReviewHold | { kind: 'tests-pending'
 export type ReviewStatus =
   | { state: 'clean' | 'pending' | 'none' | 'failed' | 'unavailable' }
   | { state: 'infra'; reason: string }
-  | { state: 'blocking'; blocking: string[] }
+  | { state: 'blocking'; blocking: string[]; noCodeChange?: true }
   | ({ state: 'writing-hold' } & WritingQuestion);
 /** Card 827: what the game-writing gate asks about a head: wording for Lime to keep or cut, or skill loads the Boss checks. */
 export interface WritingQuestion { textAsk?: string[]; unknownLoads?: string[] }
@@ -411,7 +434,7 @@ export type ReviewHold =
   | { kind: 'review-wait'; head: string; running: boolean }
   /** No engine could run the review (credit exhausted, refused): no verdict, so the merge is held and the review asked again. */
   | { kind: 'review-unrunnable'; head: string; reason: string }
-  | { kind: 'review-blocked'; head: string; blocking: string[] }
+  | { kind: 'review-blocked'; head: string; blocking: string[]; noCodeChange?: true }
   | ({ kind: 'writing-hold'; head: string } & WritingQuestion);
 
 const writingHold = (head: string, w: WritingQuestion): ReviewHold => ({ kind: 'writing-hold', head, textAsk: w.textAsk, unknownLoads: w.unknownLoads });
@@ -421,7 +444,8 @@ const writingHold = (head: string, w: WritingQuestion): ReviewHold => ({ kind: '
 function reviewHold(action: ApproveAction, tip: string, review: ReviewLookup, repo: string, target: string, resolvedFrom: readonly string[] = []): ReviewHold | { kind: 'exception'; reason: string; infra?: InfraCause } | null {
   const own = review(tip);
   if (own.state === 'clean' || own.state === 'unavailable') return null;
-  if (own.state === 'blocking') return { kind: 'review-blocked', head: tip, blocking: own.blocking };
+  const blocked = (s: { blocking: string[]; noCodeChange?: true }) => ({ kind: 'review-blocked' as const, head: tip, blocking: s.blocking, ...(s.noCodeChange ? { noCodeChange: true as const } : {}) });
+  if (own.state === 'blocking') return blocked(own);
   if (own.state === 'writing-hold') return writingHold(tip, own);
   if (own.state === 'infra') return { kind: 'review-unrunnable', head: tip, reason: own.reason };
   if (own.state === 'failed') return { kind: 'exception', reason: `the merge review of ${short(tip)} failed, so the harness did not land it`, infra: 'review-service' };
@@ -429,7 +453,7 @@ function reviewHold(action: ApproveAction, tip: string, review: ReviewLookup, re
   for (const from of resolvedFrom) {
     const earlier = review(from);
     if (earlier.state === 'clean') return null;
-    if (earlier.state === 'blocking') return { kind: 'review-blocked', head: tip, blocking: earlier.blocking };
+    if (earlier.state === 'blocking') return blocked(earlier);
     if (earlier.state === 'writing-hold') return writingHold(tip, earlier);
   }
   if (!tip.toLowerCase().startsWith(action.head.toLowerCase())) {
@@ -437,7 +461,7 @@ function reviewHold(action: ApproveAction, tip: string, review: ReviewLookup, re
     if (pinned.state === 'clean' || pinned.state === 'blocking' || pinned.state === 'writing-hold') {
       if (samePatches(repo, target, action.head, tip)) {
         if (pinned.state === 'writing-hold') return writingHold(tip, pinned);
-        return pinned.state === 'blocking' ?{ kind: 'review-blocked', head: tip, blocking: pinned.blocking } : null;
+        return pinned.state === 'blocking' ? blocked(pinned) : null;
       }
     }
   }
@@ -450,24 +474,37 @@ export const preflightIsInfra = (error: string): boolean => PREFLIGHT_INFRA.test
 /** git fetch of a branch that is gone; any other fetch failure is held as fetch infra. */
 const BRANCH_GONE = /couldn't find remote ref/i;
 
+/** The tree the approved merge's checks run in. The stored worktree can be a reviewer's detached copy that never moves to
+ *  the branch tip, which would fail worktree-tip on every retry: the worktree that has the branch checked out is used
+ *  instead, else none (a snapshot of the tip). A missing folder or one on a branch is passed through for preflight to judge. */
+function checkedWorktree(repo: string, worktree: string, branch: string): string | undefined {
+  if (!fs.existsSync(worktree) || git(worktree, ['symbolic-ref', '-q', 'HEAD']).status === 0) return worktree;
+  const ref = branch.startsWith('refs/') ? branch : `refs/heads/${branch}`;
+  const tip = git(repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]).stdout.trim();
+  if (!tip || git(worktree, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']).stdout.trim() === tip) return worktree;
+  const list = git(repo, ['worktree', 'list', '--porcelain']);
+  const owner = list.status === 0 ? list.stdout.split(/\n\n+/).find((b) => b.split('\n').includes(`branch ${ref}`)) : undefined;
+  return owner ? /^worktree (.+)$/m.exec(owner)?.[1] : undefined;
+}
+
 /** One merge attempt for an approved action: merge_preflight (no test run; the Boss
  *  reviewed the tests before asking), then `git merge --ff-only` of the fetched tip in
  *  the target repo. `expectPatchIds` is set on the retry after a rebase: the rebased
  *  commits must carry the same changes Lime approved. Does not push (the caller does). */
-export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: string[], review?: ReviewLookup, resolutions: readonly GateResolution[] = [], held?: () => boolean): MergeAttempt {
+export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: string[], review?: ReviewLookup, resolutions: readonly GateResolution[] = [], held?: () => boolean, landing?: Partial<MergeLanding>): MergeAttempt {
   const invalid = validateApproveAction(action, 'stored');
   if (invalid) return { kind: 'exception', reason: invalid };
   const { repo, worktree, branch, target } = action;
   const current = git(repo, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
   if (current !== target) return { kind: 'exception', reason: `the target repo is on ${current || 'a detached HEAD'}, not ${target}`, infra: 'target-repo' };
 
-  const pf = mergePreflight({ repo, worktree, branch, target, skipTests: true });
+  const pf = mergePreflight({ repo, worktree: checkedWorktree(repo, worktree, branch), branch, target, skipTests: true });
   // Only a worktree-type preflight error is infrastructure; a missing branch or field goes to the Boss now.
   if (pf.error) return { kind: 'exception', reason: pf.error, infra: preflightIsInfra(pf.error) ? classifyInfra('worktree', pf.error) : undefined };
   const ff = pf.checks.find((c) => c.name === 'fast-forward');
   // A branch that is gone is not a fetch outage: it goes to the Boss now rather than waiting out the cap.
   if (!ff || ff.detail.startsWith('git fetch failed')) return { kind: 'exception', reason: ff?.detail ?? 'fetch did not run', checks: pf.checks, infra: BRANCH_GONE.test(ff?.detail ?? '') ? undefined : classifyInfra('fetch', ff?.detail) };
-  const tip = git(repo, ['rev-parse', '--verify', '-q', 'FETCH_HEAD^{commit}']).stdout.trim();
+  const tip = pf.tip;
   if (!tip) return { kind: 'exception', reason: `could not read the fetched tip of ${branch}`, checks: pf.checks, infra: 'fetch' };
   const resolvedFrom = resolvedFromChain(resolutions, tip);
   if (!expectPatchIds && !tip.toLowerCase().startsWith(action.head.toLowerCase()) && !resolvedFrom.some((from) => from.startsWith(action.head.toLowerCase()))) {
@@ -502,9 +539,9 @@ export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: str
   }
   // A head resolved from one that carries the approved patch ids stands for them: its own ids are what the checks below expect.
   const same = !expectPatchIds || holdsApproved(repo, target, { head: action.head, ids: expectPatchIds }, tip, resolutions);
-  const expected = same && expectPatchIds ? patchIds(repo, `${target}..${tip}`) ?? expectPatchIds : expectPatchIds;
+  const expected = same && expectPatchIds ? cardPatchIds(repo, target, tip) ?? expectPatchIds : expectPatchIds;
   // The target moved past the branch base: the harness cherry-picks the approved commits itself, as the merge tool does.
-  if (ff.status === 'fail') return landByCherryPick(repo, target, tip, branch, expected, worktreeProblem, held);
+  if (ff.status === 'fail') return landByCherryPick(repo, target, tip, branch, expected, worktreeProblem, held, landing);
 
   if (!same) return { kind: 'exception', reason: `the rebased ${branch} (${short(tip)}) differs from the commits Lime approved, so it needs a fresh review` };
   const before = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
@@ -601,16 +638,18 @@ export function killTestRun(child: ChildProcess, platform: NodeJS.Platform = pro
 /** The target moved past the branch base. The approved commits (merge-base..tip) are cherry-picked onto the target's tip in a
  *  scratch worktree and their scoped tests run there. Only a green run fast-forwards the target to them, so the live target never
  *  holds an untested commit: a crash, a merge landing meanwhile or a red run leaves it as it was. A conflict or a red test returns
- *  needs-rebase with the reason, so the worker gets the rebase request. Does not push (the caller does). */
-function landByCherryPick(repo: string, target: string, tip: string, branch: string, expectPatchIds: string[] | undefined, worktreeProblem: WorktreeProblem | undefined, held?: () => boolean): MergeAttempt {
+ *  needs-rebase with the reason, so the worker gets the rebase request. A range with merge commits goes to landByMerge.
+ *  Does not push (the caller does). */
+function landByCherryPick(repo: string, target: string, tip: string, branch: string, expectPatchIds: string[] | undefined, worktreeProblem: WorktreeProblem | undefined, held?: () => boolean, landing?: Partial<MergeLanding>): MergeAttempt {
   const mb = git(repo, ['merge-base', target, tip]);
   const base = mb.stdout.trim();
   if (mb.status !== 0 || !base) return { kind: 'exception', reason: `could not find where ${branch} forks from ${target}` };
   const range = `${base}..${tip}`;
-  if (git(repo, ['rev-list', '--count', '--merges', range]).stdout.trim() !== '0') return { kind: 'exception', reason: `${branch} has merge commits, which the harness does not cherry-pick` };
+  if (git(repo, ['rev-list', '--count', '--merges', range]).stdout.trim() !== '0') return landByMerge(repo, target, tip, branch, expectPatchIds, worktreeProblem, held, landing);
   const ids = patchIds(repo, range);
   if (!ids) return { kind: 'exception', reason: `could not read the approved commits of ${branch}` };
-  if (expectPatchIds && ids.join() !== [...expectPatchIds].sort().join()) {
+  // Approved ids leave out upstream commits the local target lacks; the picks below still carry those.
+  if (expectPatchIds && cardPatchIds(repo, target, tip)?.join() !== [...expectPatchIds].sort().join()) {
     return { kind: 'exception', reason: `the rebased ${branch} (${short(tip)}) differs from the commits Lime approved, so it needs a fresh review` };
   }
   const start = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
@@ -675,6 +714,75 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
     }
   });
   return { kind: 'tests-pending', done };
+}
+
+/** A branch with merge commits, which cannot be cherry-picked. The target's HEAD and the approved tip are merged into an
+ *  unreferenced commit M, the project's gate (or the scoped tests, where it has none) runs on it, and only a green run on a
+ *  target that has not moved, under an approval that still stands, fast-forwards the target. What lands is what was approved:
+ *  the tip carries the approved patch ids, git wrote M with no conflict, and the gate may add only built files on top.
+ *  Design: docs/design/537-approved-merge-with-merge-commits.md. */
+function landByMerge(repo: string, target: string, tip: string, branch: string, expectPatchIds: string[] | undefined, worktreeProblem: WorktreeProblem | undefined, held?: () => boolean, landing?: Partial<MergeLanding>): MergeAttempt {
+  const { gateFor, stands } = landing ?? {};
+  if (!gateFor) return { kind: 'exception', reason: `${branch} has merge commits and the caller named no gate for them` };
+  if (!stands) return { kind: 'exception', reason: `${branch} has merge commits and the caller cannot say the approval still stands` };
+  const start = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
+  const ids = patchIds(repo, `${start}..${tip}`);
+  if (!start || !ids) return { kind: 'exception', reason: `could not read the approved commits of ${branch}` };
+  if (expectPatchIds && ids.join() !== [...expectPatchIds].sort().join()) return { kind: 'exception', reason: `the rebased ${branch} (${short(tip)}) differs from the commits Lime approved, so it needs a fresh review` };
+  const merged = git(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', start, tip]);
+  const [tree, ...files] = merged.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+  const rebase = (why: string): SettledAttempt => ({ kind: 'needs-rebase', approvedHead: tip, patchIds: ids, why });
+  if (merged.status === 1) return rebase(`${branch} does not merge cleanly into ${target} (a conflict in ${files.join(', ')})`);
+  if (merged.status !== 0 || !tree) return { kind: 'exception', reason: `git could not merge ${branch}: ${merged.stderr.trim()}` };
+  // A fixed identity and the tip's own date: the same start and tip always give the same M, so a build made for it is found again.
+  const date = git(repo, ['show', '-s', '--format=%cI', tip]).stdout.trim();
+  const made = git(repo, ['commit-tree', tree, '-p', start, '-p', tip, '-m', `Merge ${branch} into ${target}`], undefined, {
+    GIT_AUTHOR_NAME: 'Camp', GIT_AUTHOR_EMAIL: 'camp@localhost', GIT_AUTHOR_DATE: date,
+    GIT_COMMITTER_NAME: 'Camp', GIT_COMMITTER_EMAIL: 'camp@localhost', GIT_COMMITTER_DATE: date
+  });
+  const M = made.stdout.trim();
+  if (made.status !== 0 || !M) return { kind: 'exception', reason: `git could not commit the merge of ${branch}: ${made.stderr.trim()}` };
+  const touched = git(repo, ['diff', '--name-only', start, M]).stdout.split('\n').filter(Boolean);
+  const untracked = touched.length ? git(repo, ['ls-files', '--others', '--', ...touched]).stdout.split('\n').filter(Boolean) : [];
+  if (untracked.length) return { kind: 'exception', reason: `merge into ${target} blocked, not a conflict: untracked ${untracked.join(', ')} would be overwritten`, infra: 'target-repo' };
+  const gate = gateFor(repo);
+  const scoped = async (): Promise<Awaited<ReturnType<MergeGate['run']>>> => {
+    const owner = campTempDir(APPROVED_KIND);
+    const scratch = path.join(owner, APPROVED_TREE);
+    const opened = git(repo, ['worktree', 'add', '--detach', scratch, M]);
+    if (opened.status !== 0) { removeTreeSync(owner); return { ok: false, reason: opened.stderr, infra: 'worktree' }; }
+    try {
+      const nodeModules = path.join(repo, 'node_modules');
+      if (fs.existsSync(nodeModules)) fs.symlinkSync(nodeModules, path.join(scratch, 'node_modules'), 'dir');
+      const suite = await runApprovedTests(scratch, approvedTestFiles(scratch, start, M));
+      return suite.ok ? { ok: true, head: M } : { ok: false, reason: `the scoped tests are red on ${target} with the branch merged: ${suite.detail}`, ...(suite.infra ? { infra: suite.infra } : {}) };
+    } finally { dropScratch(repo, scratch); }
+  };
+  const run = async (): Promise<SettledAttempt> => {
+    let out: Awaited<ReturnType<MergeGate['run']>>;
+    try { out = gate ? await gate.run({ repo, base: start, candidate: M }) : await scoped(); }
+    catch (e) { out = { ok: false, reason: e instanceof Error ? e.message : String(e), infra: 'test-run' }; }
+    const gone = (): SettledAttempt | null => !stands() ? { kind: 'superseded', reason: 'the approval no longer stands' } : held?.() ? { kind: 'boss-held', reason: 'the Boss held the card while the gate ran' } : null;
+    const L = out.ok ? out.head : '';
+    if (!out.ok) return gone() ?? (out.infra ? { kind: 'exception', reason: out.reason, infra: out.infra } : rebase(out.reason));
+    if (L !== M) {
+      const extra = git(repo, ['diff', '--name-only', '--no-renames', M, L]).stdout.split('\n').filter((f) => f && !gate?.builtFiles.includes(f));
+      if (extra.length) return { kind: 'exception', reason: `the gate changed more than the built files: ${extra.join(', ')}` };
+      if (git(repo, ['rev-list', '--parents', '-n', '1', L]).stdout.trim() !== `${L} ${M}`) return { kind: 'exception', reason: `the gate's commit ${short(L)} is not one commit on the merge it was given` };
+    }
+    const locked = withRepoMergeLock(repo, `gate: ${branch} -> ${target}`, (): SettledAttempt | null => {
+      const stop = gone();
+      if (stop) return stop;
+      const on = git(repo, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
+      const now = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
+      if (on !== target || now !== start) return { kind: 'exception', reason: `${target} moved to ${short(now)} during the run`, infra: 'git-race' };
+      const ff = git(repo, ['merge', '--ff-only', L]);
+      return ff.status === 0 ? null : { kind: 'exception', reason: ff.stderr.trim(), infra: 'git-race' };
+    });
+    if (!locked.ok) return { kind: 'exception', reason: locked.error, infra: 'git-race' };
+    return locked.value ?? { kind: 'merged', head: L, before: start, mode: 'merge', tip, ...(worktreeProblem ? { worktreeProblem } : {}) };
+  };
+  return { kind: 'tests-pending', done: run() };
 }
 
 /** Cherry-picks `commits` in order into the scratch checkout. A commit the target already carries picks empty and is
@@ -914,10 +1022,11 @@ export function mergedWorkerMailNeeded(cleanup?: CleanupResult, worktreeProblem?
   return !!worktreeProblem || (!!cleanup && !cleanup.disabled);
 }
 
-export function mergedWorkerBody(card: CardRef, action: ApproveAction, answer: string, head: string, cleanup?: CleanupResult, worktreeProblem?: WorktreeProblem, mode: 'fast-forward' | 'cherry-pick' = 'fast-forward', pushed?: ApprovedPushOutcome): string {
+export function mergedWorkerBody(card: CardRef, action: ApproveAction, answer: string, head: string, cleanup?: CleanupResult, worktreeProblem?: WorktreeProblem, mode: 'fast-forward' | 'cherry-pick' | 'merge' = 'fast-forward', pushed?: ApprovedPushOutcome): string {
   // Camp files a failed push as an ASK ME for Lime, so the worker's mail leaves it out.
   const pushLine = pushed?.push === 'failed' ? '' : `; ${pushedText(pushed, action.target)}`;
-  const how = mode === 'cherry-pick' ? `cherry-picked onto ${action.target} (now ${short(head)}) after ${action.target} moved, and its scoped tests passed` : `fast-forward to ${short(head)}`;
+  const how = mode === 'cherry-pick' ? `cherry-picked onto ${action.target} (now ${short(head)}) after ${action.target} moved, and its scoped tests passed`
+    : mode === 'merge' ? `merged as ${short(head)} after ${action.target} moved, and the checks on the merge passed` : `fast-forward to ${short(head)}`;
   const lines = [
     `Lime answered "${answer}" on ${card.id} ("${card.title ?? ''}"). The harness merged ${action.branch} into ${action.target} (${how})${pushLine}. The card is closed as done.`
   ];

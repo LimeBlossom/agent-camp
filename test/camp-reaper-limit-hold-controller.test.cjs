@@ -40,7 +40,7 @@ function harness({ held = true, alias = false, wait = { provider: 'claude' }, do
     advanceHoldClock, idleOutsideHold,
     Date: { now: () => now },
     informGod: (...args) => notices.push(args),
-    hive: { root: () => '/unused-test-root' },
+    hive: { holdsHeldCard: () => false, root: () => '/unused-test-root' },
     renderMessageTemplate: () => 'worker lifecycle notice',
     BUNDLED_MESSAGE_TEMPLATES: {},
     preservedWorktrees: new Map(),

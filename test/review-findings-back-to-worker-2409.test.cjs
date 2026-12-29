@@ -149,6 +149,17 @@ test('blocking findings landing on a merged card still in review send it back to
   assert.equal(f.all().length, 1, 'no follow-up card');
 });
 
+test('landed findings that no commit settles send the card back with noCodeChange; one that needs a commit does not', async (t) => {
+  const allEvidence = await floor(t);
+  allEvidence.hive.recordLandedFindings(BLOCKING.map((f) => ({ ...f, noCodeChange: true })));
+  assert.equal(allEvidence.card().sentBackHead?.noCodeChange, true, allEvidence.card().notes);
+
+  const mixed = await floor(t);
+  mixed.hive.recordLandedFindings(BLOCKING.map((f, i) => (i === 0 ? { ...f, noCodeChange: true } : f)));
+  assert.ok(mixed.card().sentBackHead, mixed.card().notes);
+  assert.equal(mixed.card().sentBackHead.noCodeChange, undefined);
+});
+
 test('non-blocking findings stay verdicts the Boss owes; the card is not sent back', async (t) => {
   const f = await floor(t);
   f.hive.recordLandedFindings(NON_BLOCKING);

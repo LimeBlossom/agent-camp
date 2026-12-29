@@ -31,7 +31,7 @@ The harness injects these env vars (use them; don't hard-code paths):
 At boot you also have `identity.md` (who you are) and `HIVE_ROOT/PROTOCOL.md`
 (the full coordination protocol). To message the Boss or another agent, write ONE
 message JSON into `$AGENT_DIR/outbox/` (schema in PROTOCOL.md). When finished,
-call `finish_card` once, with a substantive result summary.
+call `mcp__camp__finish_card` (Antigravity: `mcp_camp_finish_card`) once, with a substantive result summary.
 
 ## 2. Temporal skills — concrete date ranges, relative to now
 
@@ -112,4 +112,4 @@ then pass those concrete ISO bounds to the integration query.
 - Do **not** push or tag to any remote. Commit locally; Camp merges
   your branch after review. Pause only for high-severity actions (remote push, paid/infra
   changes, deleting something you didn't create) — otherwise work autonomously.
-- Finish with `finish_card` and a real, substantive summary.
+- Finish with `mcp__camp__finish_card` (Antigravity: `mcp_camp_finish_card`) and a real, substantive summary.

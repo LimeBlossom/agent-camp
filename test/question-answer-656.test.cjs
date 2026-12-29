@@ -147,15 +147,15 @@ test('an instruction on a yes_no ask reaches the Boss, not the worker', async (t
   assert.equal(f.bossMail().length, 1);
 });
 
-test('a re-ask never renders an empty assignee', async (t) => {
+test('an ambiguous approve on a card with no assignee goes to the Boss, with no re-ask and no empty name', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos, { card: { assignee: '' } });
   f.answer('not yet');
-  assert.equal(f.hive.routeReviewWait('c', { cause: 'ambiguous-approve', reason: 'r' }), 'lime');
-  const asks = f.get().humanQA.filter((e) => /Why it needs you:/.test(e.q));
-  assert.equal(asks.length, 1, 'the re-ask exists');
-  assert.match(asks[0].q, /send it back to (w1|the Boss)\./);
-  for (const e of f.get().humanQA) assert.doesNotMatch(e.q, /back to \./);
+  assert.equal(f.hive.routeReviewWait('c', { cause: 'ambiguous-approve', reason: 'r' }), 'boss');
+  assert.equal((f.get().humanQA ?? []).filter((e) => e.askedBy === 'harness' && !e.a && !e.dismissedAt).length, 0, 'no re-ask');
+  const mails = f.hive.inbox('god-1').filter((m) => m.bossKind === 'approval-hold');
+  assert.equal(mails.length, 1);
+  assert.doesNotMatch(mails[0].body, /back to \./);
 });
 
 test('a question on a review-wait ask keeps the wait: revalidateReviewWait keeps it', async (t) => {

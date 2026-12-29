@@ -8,6 +8,9 @@ import { doneAwaitsBoss, poolKinds, poolNeeds, poolWorkError, poolStepKind, queu
 import { isBlockedByDeps } from '../shared/taskDeps';
 import { hasOpenAsk } from '../shared/taskLedger';
 import { isTestsOnlyRole } from '../shared/agentRole';
+import { isWorkerProjects, takesProject, type WorkerProjects } from '../shared/poolProjects';
+import { answeredParker } from '../shared/settleHandoff';
+import { parsePoolRoles } from '../shared/poolRoles';
 import { focusFirst } from './projectFocus';
 import { mergeOnlyHolds } from '../shared/mergeOnly';
 export { reservedFor };
@@ -18,7 +21,7 @@ export interface PoolWorker {
   dormant: boolean;
   restorable: boolean;
   kinds: readonly PoolKind[];
-  projects: readonly string[];
+  projects: WorkerProjects;
   /** Capabilities (unity, network) this worker may be claimed for; none listed = none. */
   needs?: readonly string[];
   live?: boolean;
@@ -40,6 +43,8 @@ export type DoneHeld = (workerId: string, cardId: string) => boolean;
 
 export interface PoolState {
   doneHeld: DoneHeld;
+  /** Whether a card's project is switched off. */
+  switchedOff: CardOff | undefined;
   closingTime?: boolean;
   restartPending?: boolean;
   /** Merge-only mode: a todo card with no branch or review behind it is not claimed. */
@@ -56,8 +61,70 @@ export interface PoolState {
   focus?: string | null;
   /** Registry agents absent from poolAssignment.workers; each shows in the stall reason as `<id>:notInPool`. */
   notInPool?: readonly string[];
+  /** Every worker config.json lists for a real agent, whether or not this pass can claim for it; `workers` when absent. */
+  configured?: readonly PoolFit[];
+  /** Config values that leave a worker unable to claim, for the Boss. */
+  configProblems?: readonly string[];
+  /** Configured workers this pass leaves out until someone changes something: pinned, keep-running or with no roster row. */
+  absent?: ReadonlySet<string>;
+  /** Why a worker that fits a card will never start it: it refused the card, or may not run the card's set engine.
+   *  Null for a wait that ends by itself. */
+  cannotEverStart?: (workerId: string, card: PoolCard) => 'refused' | 'engine' | null;
+  /** `unservableRepeatHours` in ms; the default when absent. */
+  repeatMs?: number;
+  /** Why cards of a project can start nowhere (no usable projects.json entry), else undefined. */
+  projectProblem?: (project: string) => string | undefined;
   /** Clock for preferredUntil reservations; Date.now() when absent. */
   now?: number;
+}
+
+/** What decides whether a worker could ever take a card, apart from how busy it is. */
+export type PoolFit = Pick<PoolWorker, 'id' | 'role' | 'projects' | 'kinds' | 'needs'>;
+
+export const POOL_UNSERVABLE_REPEAT_HOURS = 24;
+
+/** How long a standing cause stays quiet: config.json `poolAssignment.unservableRepeatHours`, at least 1. */
+export function unservableRepeat(raw: unknown): { ms: number; problem?: string } {
+  const good = typeof raw === 'number' && Number.isFinite(raw) && raw >= 1;
+  return {
+    ms: (good ? raw : POOL_UNSERVABLE_REPEAT_HOURS) * 60 * 60_000,
+    ...(good || raw === undefined ? {} : { problem: `config.json poolAssignment.unservableRepeatHours must be a number of at least 1, so ${POOL_UNSERVABLE_REPEAT_HOURS} is used` })
+  };
+}
+
+/** config.json's workers that belong to a live registry agent, and what is wrong with the pool settings. */
+export function configuredPoolWorkers(
+  assignment: { workers?: Readonly<Record<string, { kinds?: unknown; projects?: unknown; needs?: unknown } | undefined>>; roles?: unknown; unservableRepeatHours?: unknown } | undefined,
+  agents: Readonly<Record<string, { role?: string; archived?: boolean; isGod?: boolean; isAssistant?: boolean } | undefined>>,
+  godId?: string | null,
+  registered?: readonly string[]
+): { configured: PoolFit[]; problems: string[]; repeatMs: number } {
+  const configured: PoolFit[] = [];
+  const repeat = unservableRepeat(assignment?.unservableRepeatHours);
+  const problems = [...parsePoolRoles(assignment?.roles).bad, ...(repeat.problem ? [repeat.problem] : [])];
+  for (const [id, access] of Object.entries(assignment?.workers ?? {})) {
+    const agent = agents[id];
+    if (!agent || agent.archived || agent.isGod || id === godId || agent.isAssistant) continue;
+    const projects = access?.projects;
+    if (!Array.isArray(access?.kinds) || !isWorkerProjects(projects)) {
+      problems.push(`pool worker ${id} has a bad "kinds" or "projects" value in config.json, so it claims nothing`);
+      continue;
+    }
+    for (const p of 'except' in projects ? projects.except : []) {
+      if (registered && !registered.includes(p)) problems.push(`pool worker ${id} excludes "${p}", which is not a project in projects.json`);
+    }
+    const needs: unknown[] = Array.isArray(access.needs) ? access.needs : access.needs === undefined ? [] : [access.needs];
+    for (const n of needs.filter((x) => !isCardNeed(x as string))) problems.push(`pool worker ${id} lists an unknown need "${String(n)}" in config.json, which is ignored`);
+    configured.push({ id, role: agent.role, kinds: access.kinds as PoolKind[], projects, needs: needs.filter((x): x is string => isCardNeed(x as string)) });
+  }
+  return { configured, problems, repeatMs: repeat.ms };
+}
+
+/** The focus control's line for a project no configured worker can take, else undefined. */
+export function unservedProjectNote(project: string, configured: readonly PoolFit[], projectProblem?: PoolState['projectProblem']): string | undefined {
+  if (projectProblem?.(project)) return `${project} has no usable projects.json entry, so its cards will not start.`;
+  if (configured.some((w) => !isTestsOnlyRole(w.role) && takesProject(w.projects, project))) return undefined;
+  return `No pool worker takes ${project}, so its cards will not start.`;
 }
 
 /** `card:need` pairs already logged as unknown, so a claim pass that runs every tick logs each once. */
@@ -67,11 +134,13 @@ export const POOL_STALLED_MS = 15 * 60_000;
 
 const isWaitingOnLime = hasOpenAsk;
 
+export type CardOff = (card: PoolCard) => boolean;
+
 /** Whether a worker's projects, kinds and needs fit one card; planPoolClaim and diagnosePoolNoProposal both use it. */
 export function workerFitsCard(w: Pick<PoolWorker, 'projects' | 'kinds' | 'needs'>, card: PoolCard): boolean {
   const kind = poolStepKind(currentStep(card));
   const kinds = poolKinds(card);
-  return w.projects.includes(card.project as string) && kinds.every((k) => w.kinds.includes(k)) &&
+  return takesProject(w.projects, card.project as string) && kinds.every((k) => w.kinds.includes(k)) &&
     poolNeeds(card).every((n) => w.needs?.includes(n)) && kinds.some((k) => k === kind);
 }
 
@@ -79,19 +148,23 @@ export function workerFitsCard(w: Pick<PoolWorker, 'projects' | 'kinds' | 'needs
  *  A done awaiting the Boss holds no worker; card 3390 stores it todo, so that exemption no longer reads status.
  *  A held done frees its card's worker too, except a `live` session's doing card: that session cannot start another
  *  card until the done resolves (TodoNudger.startingNew). */
-export const workerHasBusyCards = (workerId: string, cards: readonly PoolCard[], doneHeld: DoneHeld | undefined, live: boolean | undefined, exceptId?: string): boolean => {
+export const workerHasBusyCards = (workerId: string, cards: readonly PoolCard[], doneHeld: DoneHeld | undefined, live: boolean | undefined, off: CardOff | undefined, exceptId?: string): boolean => {
   // Asked last: it reads the worker's outbox.
   const finished = (c: PoolCard): boolean => !(live && c.status === 'doing') && !!c.id && doneHeld?.(workerId, c.id) === true;
-  return openCards(workerId, cards).some((c) => c.id !== exceptId && !doneAwaitsBoss(c) && !(c.status === 'doing' && isWaitingOnLime(c)) && !finished(c))
-    || cards.some((c) => c.id !== exceptId && c.assignee === workerId && !isBacklogged(c) && !isCardBlocked(c, cards) && !doneAwaitsBoss(c) &&
+  // A card of a project that is off keeps no worker, whatever its state.
+  const held = (c: PoolCard): boolean => off?.(c) === true;
+  // A live session waiting on its base check is restarted to implement once it settles (card.baseCheck names its sender).
+  const checking = (c: PoolCard): boolean => !!live && c.id !== exceptId && !held(c) && c.baseCheck?.by === workerId && c.testsReady?.then === 'implement';
+  return cards.some(checking) || openCards(workerId, cards).some((c) => c.id !== exceptId && !held(c) && !doneAwaitsBoss(c) && !(c.status === 'doing' && isWaitingOnLime(c)) && !finished(c))
+    || cards.some((c) => c.id !== exceptId && !held(c) && c.assignee === workerId && !isBacklogged(c) && !isCardBlocked(c, cards) && !doneAwaitsBoss(c) &&
       ((c.status === 'doing' && !isWaitingOnLime(c)) || (c.status === 'todo' && c.assignment === 'pool' && !isWaitingOnLime(c))) && !finished(c));
 };
 
 /** True when the worker holds a doing card whose only wait is an open ask for Lime and nothing else keeps it busy.
  *  Asked only about a live session's idle state. */
-export function workerOnlyWaitsOnLime(workerId: string, cards: readonly PoolCard[], doneHeld: DoneHeld | undefined): boolean {
-  return cards.some((c) => c.assignee === workerId && c.status === 'doing' && !isBacklogged(c) && isWaitingOnLime(c)) &&
-    !workerHasBusyCards(workerId, cards, doneHeld, true);
+export function workerOnlyWaitsOnLime(workerId: string, cards: readonly PoolCard[], doneHeld: DoneHeld | undefined, off?: CardOff): boolean {
+  return cards.some((c) => c.assignee === workerId && c.status === 'doing' && !isBacklogged(c) && isWaitingOnLime(c) && off?.(c) !== true) &&
+    !workerHasBusyCards(workerId, cards, doneHeld, true, off);
 }
 
 /** A start (wake, spawn, tool call, dispatch) in flight longer than this is treated as dead (card 2173). */
@@ -120,21 +193,21 @@ export function planPoolClaim<T extends PoolCard>(cards: readonly T[], state: Po
   if (state.closingTime || state.restartPending) return null;
   const workers = state.workers.filter((w) => w.restorable && ((w.dormant && !w.live) || (w.live && w.idle)) && !w.startInFlight &&
     !w.onHold && !w.quotaHeld && !w.wakingMail && !isTestsOnlyRole(w.role) &&
-    !workerHasBusyCards(w.id, cards, state.doneHeld, w.live))
+    !workerHasBusyCards(w.id, cards, state.doneHeld, w.live, state.switchedOff))
     .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   if (!workers.length) return null;
 
   const startable = (c: PoolCard): boolean => !!c.id && typeof c.project === 'string' && !c.supersededBy && !c.heldAnswer && !isCardBlocked(c, cards) && !isWaitingOnLime(c) &&
     !(c as { workerWait?: unknown }).workerWait;
   for (const card of focusFirst(sortOpenCards(cards.filter((c) => c.status === 'todo' && queuedPoolCard(c)), cards), state.focus)) {
-    if (!startable(card) || !card.id || typeof card.project !== 'string') continue;
+    if (!startable(card) || !card.id || typeof card.project !== 'string' || state.switchedOff?.(card)) continue;
     if (mergeOnlyHolds(!!state.mergeOnly, card)) { state.onMergeOnlySkip?.(card.id); continue; }
 
     const unknownNeeds = poolNeeds(card).filter((n) => !isCardNeed(n));
     if (unknownNeeds.length) {
       for (const n of unknownNeeds) {
         const key = `${card.id}:${n}`;
-        if (!warnedUnknownNeeds.has(key)) { warnedUnknownNeeds.add(key); state.warn?.(`pool: card ${card.id} needs "${n}", which is not unity, network or chrome; it is not claimed`); }
+        if (!warnedUnknownNeeds.has(key)) { warnedUnknownNeeds.add(key); state.warn?.(`pool: card ${card.id} needs "${n}", which is not unity, network, chrome or libvirt; it is not claimed`); }
       }
       continue;
     }
@@ -154,7 +227,7 @@ export function planPoolClaim<T extends PoolCard>(cards: readonly T[], state: Po
 /** Queued cards a claim could start now, apart from which worker takes them; the diagnosis and the idle reasons both count these. */
 export function readyPoolCards<T extends PoolCard>(cards: readonly T[], state: PoolState): T[] {
   return sortOpenCards(cards.filter((c) => c.status === 'todo' && queuedPoolCard(c)), cards)
-    .filter((card) => card.id && typeof card.project === 'string' && !mergeOnlyHolds(!!state.mergeOnly, card) && !card.supersededBy && !card.heldAnswer &&
+    .filter((card) => card.id && typeof card.project === 'string' && !state.switchedOff?.(card) && !mergeOnlyHolds(!!state.mergeOnly, card) && !card.supersededBy && !card.heldAnswer &&
       !(card as { workerWait?: unknown }).workerWait && !isCardBlocked(card, cards) && !isWaitingOnLime(card) &&
       !poolNeeds(card).some((n) => !isCardNeed(n)));
 }
@@ -191,8 +264,8 @@ export function diagnosePoolNoProposal<T extends PoolCard>(cards: readonly T[], 
     const onHold = !!w.onHold;
     const quotaHeld = !!w.quotaHeld;
     const wakingMail = !!w.wakingMail;
-    const busyCards = workerHasBusyCards(w.id, cards, state.doneHeld, w.live);
-    const projectsMatch = queued.some((c) => w.projects.includes(c.project as string));
+    const busyCards = workerHasBusyCards(w.id, cards, state.doneHeld, w.live, state.switchedOff);
+    const projectsMatch = queued.some((c) => takesProject(w.projects, c.project as string));
     const kindsMatch = queued.some((c) => {
       const kinds = poolKinds(c);
       const kind = poolStepKind(currentStep(c));
@@ -291,12 +364,16 @@ const waitingPoolCard = (c: PoolCard, cards: readonly PoolCard[]): boolean =>
     !(c as { workerWait?: unknown }).workerWait;
 
 /** Unblocked todo pool cards the pool refuses outright (poolWorkError), which the claim queue never counts. */
-export const refusedPoolCount = (cards: readonly PoolCard[], mergeOnly = false): number =>
-  cards.filter((c) => c.status === 'todo' && c.assignment === 'pool' && !!poolWorkError(c) && !mergeOnlyHolds(mergeOnly, c) && waitingPoolCard(c, cards)).length;
+export const refusedPoolCount = (cards: readonly PoolCard[], mergeOnly = false, off?: CardOff): number =>
+  cards.filter((c) => !off?.(c) && c.status === 'todo' && c.assignment === 'pool' && !!poolWorkError(c) && !mergeOnlyHolds(mergeOnly, c) && waitingPoolCard(c, cards)).length;
 
-/** Why a pool card the claim pass cannot start is stuck, or null when it is not a stall cause (blocked, busy fit). */
-function stallCause(c: PoolCard, cards: readonly PoolCard[], workers: readonly PoolWorker[]): string | null {
-  if (!waitingPoolCard(c, cards)) return null;
+/** Why no configured worker could ever start a pool card, or null when it can start, or waits on something that will end
+ *  (blocked, Lime, the Boss, a busy worker). */
+function stallCause(c: PoolCard, cards: readonly PoolCard[], state: PoolState): string | null {
+  if (state.switchedOff?.(c) || !waitingPoolCard(c, cards) || doneAwaitsBoss(c as Parameters<typeof doneAwaitsBoss>[0])) return null;
+  const workers = (state.configured ?? state.workers).filter((w) => !isTestsOnlyRole(w.role));
+  // The passed-review sweep keeps the review for its busy parker and hands both back when that worker frees up.
+  if (c.reviewPassed && workers.some((w) => w.id === answeredParker(c as Parameters<typeof answeredParker>[0]))) return null;
   const project = typeof c.project === 'string' && c.project ? c.project : 'no project';
   const err = poolWorkError(c);
   if (err) {
@@ -306,37 +383,109 @@ function stallCause(c: PoolCard, cards: readonly PoolCard[], workers: readonly P
   if (!queuedPoolCard(c)) return null;
   const unknown = poolNeeds(c).filter((n) => !isCardNeed(n));
   if (unknown.length) return `cards needing ${unknown.join(', ')}, which is not a known need`;
-  if (workers.some((w) => workerFitsCard(w, c))) return null;
+  if (state.projectProblem?.(project)) return `cards in project ${project}, which has no usable projects.json entry`;
+  const fitting = workers.filter((w) => workerFitsCard(w, c));
+  if (fitting.length) {
+    const here = fitting.filter((w) => !state.absent?.has(w.id));
+    if (!here.length) return `${project} cards that only pinned, keep-running or rosterless workers can take`;
+    const why = here.map((w) => state.cannotEverStart?.(w.id, c) ?? null);
+    if (why.includes(null)) return null;
+    return why.every((x) => x === 'engine')
+      ? `${project} cards set to engine ${String((c as { engine?: unknown }).engine)}, which no worker that fits them may run`
+      : `${project} cards that every worker that fits them has refused to start`;
+  }
   const missing = poolNeeds(c).find((n) => !workers.some((w) => w.needs?.includes(n)));
   if (missing) return `cards needing ${missing}, which no pool worker has`;
-  if (!workers.some((w) => w.projects.includes(project))) return `cards in project ${project}, which no pool worker takes`;
+  if (!workers.some((w) => takesProject(w.projects, project))) return `cards in project ${project}, which no pool worker takes`;
   return `${project} cards whose kinds and needs no single pool worker covers`;
 }
 
-/** The pool's todo cards it cannot start, grouped by cause, largest first, with a few card ids each. */
-export function poolStallCauses(cards: readonly PoolCard[], state: PoolState, skipMergeOnlyHeld = false): string[] {
+/** The pool's todo cards it cannot start, grouped by cause, largest first. */
+function poolStallGroups(cards: readonly PoolCard[], state: PoolState, skipMergeOnlyHeld: boolean): Array<[string, string[]]> {
   const groups = new Map<string, string[]>();
   for (const c of cards) {
     if (skipMergeOnlyHeld && mergeOnlyHolds(!!state.mergeOnly, c)) continue;
-    const cause = stallCause(c, cards, state.workers);
+    const cause = stallCause(c, cards, state);
     if (cause) groups.set(cause, [...(groups.get(cause) ?? []), c.id as string]);
   }
-  return [...groups].sort((a, b) => b[1].length - a[1].length)
+  return [...groups].sort((a, b) => b[1].length - a[1].length);
+}
+
+/** The groups as lines with a count and a few card ids each. */
+export function poolStallCauses(cards: readonly PoolCard[], state: PoolState, skipMergeOnlyHeld = false): string[] {
+  return poolStallGroups(cards, state, skipMergeOnlyHeld)
     .map(([cause, ids]) => `${ids.length} ${cause} (${ids.slice(0, STALL_EXAMPLE_IDS).join(', ')}${ids.length > STALL_EXAMPLE_IDS ? ', ...' : ''})`);
 }
 
 const STALL_EXAMPLE_IDS = 3;
-/** A stall whose causes are unchanged mails the Boss again only after this long. */
-export const POOL_STALL_REMAIL_MS = 2 * 60 * 60_000;
+const MAIL_IDS = 10;
 
-/** Mails the Boss a stall's causes when they changed or the last mail is older than POOL_STALL_REMAIL_MS. */
+/** When the Boss was last told of each cause for each card, kept across restarts. */
+export interface ToldCauses { load(): Record<string, number>; save(told: Record<string, number>): void }
+/** A reason cards will not start; no cards for a fault or a bad setting. */
+export interface UnservableCause { cause: string; cards: readonly string[] }
+/** `fresh`: the cards not told of within the repeat interval. */
+export type DueCause = UnservableCause & { fresh: readonly string[] };
+
+const toldKeys = (c: UnservableCause): string[] => (c.cards.length ? c.cards : ['']).map((id) => `${c.cause}\n${id}`);
+
+/** Picks the causes to mail: one with a card not told of within the repeat interval. So a newly stuck card mails at
+ *  once, and a standing cause at most once per interval. */
 export class PoolStallMail {
-  private last: { key: string; at: number } | null = null;
-  due(causes: readonly string[], now: number): boolean {
-    const key = causes.map((c) => c.replace(/^\d+ | \(.*\)$/g, '')).join('\n');
-    if (this.last && this.last.key === key && now - this.last.at < POOL_STALL_REMAIL_MS) return false;
-    this.last = { key, at: now };
-    return true;
+  private memory: Record<string, number> | null = null;
+  constructor(private readonly store: ToldCauses = { load: () => ({}), save: () => {} }) {}
+
+  due(causes: readonly UnservableCause[], now: number, repeatMs: number): DueCause[] {
+    const told = (this.memory ??= this.store.load());
+    return causes.flatMap((c) => {
+      const keys = toldKeys(c);
+      const fresh = keys.filter((k) => !(now - told[k] < repeatMs));
+      return fresh.length ? [{ ...c, fresh: c.cards.filter((id) => fresh.includes(`${c.cause}\n${id}`)) }] : [];
+    });
+  }
+
+  /** Called once the mail is sent, so a failed send is tried again. */
+  markTold(causes: readonly UnservableCause[], now: number, repeatMs: number): void {
+    const next = Object.fromEntries(Object.entries(this.memory ?? this.store.load()).filter(([, at]) => now - at < repeatMs));
+    for (const c of causes) for (const k of toldKeys(c)) next[k] = now;
+    this.memory = next;
+    this.store.save(next);
+  }
+}
+
+function mailLine({ cause, cards, fresh }: DueCause): string {
+  if (!cards.length) return `- ${cause}`;
+  const ids = [...fresh, ...cards.filter((id) => !fresh.includes(id))];
+  const listed = `${ids.slice(0, MAIL_IDS).join(', ')}${ids.length > MAIL_IDS ? ', ...' : ''}`;
+  const added = fresh.length < cards.length ? `, newly stuck: ${fresh.slice(0, MAIL_IDS).join(', ')}` : '';
+  return `- ${cards.length} ${cause} (${listed}${added})`;
+}
+
+/** Mails the Boss why waiting cards will never start. Runs on every pass, however busy the workers are. */
+export function reportUnservable(d: {
+  cards: readonly PoolCard[];
+  state: PoolState;
+  now?: number;
+  stallMail?: PoolStallMail;
+  mailBoss?: (subject: string, body: string) => void;
+  log: (entry: Record<string, unknown>) => void;
+}): void {
+  if (d.state.closingTime || d.state.restartPending || !d.stallMail || !d.mailBoss) return;
+  // Side work: a failure here never stops the pool pass.
+  try {
+    const now = d.now ?? Date.now();
+    const repeatMs = d.state.repeatMs ?? unservableRepeat(undefined).ms;
+    const due = d.stallMail.due([
+      ...poolStallGroups(d.cards, d.state, true).map(([cause, cards]) => ({ cause, cards })),
+      ...(d.state.configProblems ?? []).map((cause) => ({ cause, cards: [] }))
+    ], now, repeatMs);
+    if (!due.length) return;
+    const lines = due.map(mailLine);
+    d.mailBoss('Pool cannot start some cards', `These will not start as things stand. A cause is mailed again when another card joins it, and otherwise every ${repeatMs / 3_600_000} hours while it stands.\n${lines.join('\n')}`);
+    d.stallMail.markTold(due, now, repeatMs);
+    d.log({ kind: 'pool-unservable', causes: lines });
+  } catch (e) {
+    console.error('[pool] reporting unservable cards failed:', e);
   }
 }
 
@@ -360,17 +509,18 @@ export interface PoolPassOutcomeDeps<T extends PoolCard> {
 export function settlePoolPass<T extends PoolCard>(d: PoolPassOutcomeDeps<T>): boolean {
   const claimed = !!(d.proposal && d.claim(d.proposal.card, d.proposal.assignee, d.state));
   if (claimed && d.proposal) {
-    d.promoteIdle(d.proposal.assignee, workerOnlyWaitsOnLime(d.proposal.assignee, d.cards, d.state.doneHeld));
+    d.promoteIdle(d.proposal.assignee, workerOnlyWaitsOnLime(d.proposal.assignee, d.cards, d.state.doneHeld, d.state.switchedOff));
     d.log({ kind: 'pool-claimed', card: d.proposal.cardId, agentId: d.proposal.assignee });
     d.noteTasksChanged();
   }
+  reportUnservable(d);
   // canLaunch runs a model pick per worker and card, and only the stall message's reason reads it.
   const diag = !claimed ? diagnosePoolNoProposal(d.cards, d.state, { probeLaunch: false }) : null;
   let full: PoolNoProposalDiagnosis | null = null;
   const reason = (): string => (diag ? (full ??= diagnosePoolNoProposal(d.cards, d.state)).reason : '');
   const idleWorkers = diag ? diag.workers.filter((w) => w.idle && !w.onHold && !w.quotaHeld && !w.busyCards).length : 0;
   const stallMsg = d.watch.check({
-    todoCount: diag ? diag.todoCount + refusedPoolCount(d.cards) : d.queuedCount,
+    todoCount: diag ? diag.todoCount + refusedPoolCount(d.cards, false, d.state.switchedOff) : d.queuedCount,
     idleWorkers,
     reason,
     claimed,
@@ -380,10 +530,6 @@ export function settlePoolPass<T extends PoolCard>(d: PoolPassOutcomeDeps<T>): b
     d.warn(`[pool] ${stallMsg}`);
     const causes = poolStallCauses(d.cards, d.state);
     d.log({ kind: 'pool-stalled', message: stallMsg, todoCount: diag?.todoCount ?? d.queuedCount, idleWorkers, reason: reason(), ...(causes.length ? { causes } : {}) });
-    if (causes.length && d.mailBoss && d.stallMail?.due(causes, d.now)) {
-      d.mailBoss(`Pool stalled: ${idleWorkers} idle workers, no card they can claim`,
-        `For 15 minutes no pool worker could start a card. Todo pool cards it cannot start:\n${causes.map((c) => `- ${c}`).join('\n')}`);
-    }
   }
   return claimed;
 }

@@ -59,6 +59,16 @@ test('starting a step files a todo card for the Boss and hands the step to it', 
   assert.ok(mail[0].subject.includes(r.cardId));
 });
 
+test("a card from an entry with no known closing date names the decide-by day as Camp's target", async (t) => {
+  const { hive, view, card } = await floor(t, { closes: 'unknown', decideBy: '2027-02-01' });
+  const r = startOpportunityTask(hive, { opportunityId: view().id, note: 'Draft the pitch' }, NOW);
+  assert.equal(r.ok, true, r.error);
+  const text = card(r.cardId).description;
+  assert.ok(text.includes("no known closing date, decide by 2027-02-01 (Camp's target)"), text);
+  assert.ok(text.includes('Finish by 2027-02-01'), text);
+  assert.doesNotMatch(text, /undefined|which closes/);
+});
+
 test('a related task files the note as a card and joins the entry as a step', async (t) => {
   const { hive, view, card } = await floor(t);
   const note = 'Make a press kit page\n\nThe form needs its URL.';

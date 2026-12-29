@@ -56,6 +56,7 @@ export function sizeSkipCardRefusal(card: SizeSkipCard, ctx: SizeSkipCtx): strin
   if (card.escalation) return 'the card is escalated';
   if (Array.isArray(card.escalationHistory) && card.escalationHistory.length > 0) return 'the card was escalated before';
   if (typeof card.sentBackHead === 'string' && card.sentBackHead) return 'the card was sent back';
+  if ((card.sentBackHead as { noCodeChange?: unknown } | undefined)?.noCodeChange === true) return 'the card was sent back with no code change, so its done needs a review';
   if (ctx.owed > 0) return 'the card owes merge review findings';
   if (card.review && card.review.by && card.review.by !== ROUTE_PENDING && ctx.reviewWaitValid !== false) return 'the card is already with the reviewer';
   if (ctx.limeApproval) return 'the card needs Lime\'s approval';

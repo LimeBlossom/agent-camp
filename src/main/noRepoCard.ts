@@ -9,6 +9,7 @@ export interface RepoWorkCard {
   kind?: unknown;
   steps?: unknown;
   tests?: unknown;
+  hotFile?: unknown;
 }
 
 /** Kinds whose output is commits: such a card always has repo work, even when its worker runs in the wrong directory. */
@@ -25,7 +26,10 @@ export function declaresRepoWork(card: RepoWorkCard): boolean {
  *  so the project says nothing by itself: the kind of every step decides. A card with no kind counts as code once it
  *  names a project. The fields cannot see commits: finish_card also looks for the card's branches (cardRepoWork.ts). */
 export function noRepoCard(card: RepoWorkCard | undefined): boolean {
-  if (!card || declaresRepoWork(card)) return false;
+  if (!card) return false;
+  // A hot file review is read-only by definition, project or not.
+  if (card.hotFile) return true;
+  if (declaresRepoWork(card)) return false;
   if (!isWorkKind(card.kind) && !(Array.isArray(card.steps) && card.steps.length)) return !named(card.project);
   return cardSteps(card).every((s) => s.kind !== undefined && !REPO_WORK_KINDS.includes(s.kind));
 }

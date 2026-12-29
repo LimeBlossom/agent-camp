@@ -32,6 +32,8 @@ const rows = async (f, kind) => { await f.hive.flushWrites(); return f.hive.logT
 const mergeSource = (repos) => ({ repo: repos.repo, worktree: repos.wt, branch: BRANCH, target: TARGET, head: headOf(repos) });
 const rework = (f) => f.hive.applyTaskMessage('god-1', 'task-patch', { id: 'c', rework: { fixes: 'Fix the fall.', escalate: false } });
 
+const holdMails = (f) => f.hive.inbox('god-1').filter((m) => m.bossKind === 'approval-hold');
+
 let sent = 0;
 async function done(f) {
   fs.writeFileSync(path.join(f.home, 'hive', 'agents', 'w1', 'outbox', 'done-596-' + (++sent) + '.json'),
@@ -119,15 +121,16 @@ test('Camp start withdraws a harness merge ask the posting rules now refuse and 
   assert.equal((await rows(f, 'merge-ask-withdrawn')).length, 1, 'a second start finds nothing');
 });
 
-// ---- Fix 4: the harness merge ask names the model and the agent
+// ---- Fix 4: the hand-off mail names the model and the agent
 
-test('the harness merge ask names the agent and the model that did the work', async (t) => {
+test('the approval mail to the Boss names the agent and the model that did the work', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos, { action: null, card: { humanQA: [], approvalRequired: true, models: [run('claude-sonnet-5-6')] } });
   assert.equal(f.hive.routeBossHold('c', 'approval', { reason: 'approval required', source: mergeSource(repos) }), true);
-  const q = open(f.get())[0].q;
-  assert.match(q, /Model\(s\) that did this work: claude-sonnet-5-6/);
-  assert.match(q, /\bWorker\b/, 'the agent is named');
+  assert.deepEqual(open(f.get()), []);
+  const [mail] = holdMails(f);
+  assert.match(mail.body, /Model\(s\) that did this work: claude-sonnet-5-6/);
+  assert.match(mail.body, /\bWorker\b/, 'the agent is named');
 });
 
 // ---- Fix 5: a rework withdraws the open merge ask; a question or junk reply closes a leftover one
@@ -165,17 +168,13 @@ for (const a of ['?', 'Junk ask me?']) {
   });
 }
 
-// A yes/no ask names no branch, so it has no approveAction, and posting it leaves the card doing: only a later send-back makes it a leftover.
+// A yes/no harness ask written before the hand-off: it names no branch, so it has no approveAction, and the card stayed doing.
+const YES_NO_Q = '**Goblins fall: approve the merge?**\n\nThe harness held it: approval required.\n\nAnswer yes to approve.';
 async function liveYesNoAsk(t, card = {}) {
   const repos = makeRepos(t);
-  const f = await floor(t, repos, { action: null, card: { status: 'doing', approvalRequired: true, humanQA: [], models: [run('m-strong')], ...card } });
+  const f = await floor(t, repos, { action: null, card: { status: 'doing', approvalRequired: true, humanQA: [{ q: YES_NO_Q, askedAt: '2026-12-22T11:00:00.000Z', askedBy: 'harness', answers: 'yes_no' }], models: [run('m-strong')], ...card } });
   f.hive.setModelTiersSource(() => MODELS);
-  assert.equal(f.hive.routeBossHold('c', 'approval', { reason: 'approval required' }), true);
-  const [ask] = open(f.get());
-  assert.equal(ask.answers, 'yes_no');
-  assert.equal(f.get().approveAction, undefined);
-  assert.equal(f.get().status, 'doing');
-  return { f, repos, q: ask.q };
+  return { f, repos, q: YES_NO_Q };
 }
 
 test('"No" on a live yes/no merge ask of a doing card marks the head and keeps the tier', async (t) => {
