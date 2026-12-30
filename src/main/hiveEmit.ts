@@ -1,5 +1,7 @@
 // HiveManager: message emit, terminal handoff and the router start/stop timers.
 // Each function is a HiveManager method moved verbatim (card 920); the class keeps a one-line delegate, so call it as this.name().
+import { dirname } from 'node:path';
+import { observeIdentities } from './agentIdentities';
 import type { HiveManager } from './hive';
 import { pruneApprovedScratch } from './approvedMerge';
 import { observeMemory } from './memoryGuard';
@@ -58,6 +60,7 @@ export function startRouter(this: HiveManager, intervalMs = 1500): void {
   this.routerTimer = setInterval(() => {
     try { this.routeOnce(); } catch { /* keep the loop alive */ }
     try { this.observeMemoryFiles(); } catch { /* best-effort backstop */ }
+    try { this.observeAgentIdentities(); } catch { /* best-effort backstop */ }
     void this.sweepHeldAsks().catch(() => undefined);
     void this.sweepPlayerTextHolds(HELD_ASK_SWEEP_MS).catch(() => undefined);
   }, intervalMs);
@@ -82,6 +85,14 @@ export function observeMemoryFiles(this: HiveManager, now = Date.now()): void {
       this.appendLog({ kind: 'memory-observe-failed', agentId: id, error });
     }
   }
+}
+
+/** Puts back an agent's name, id or character that something other than Camp changed (agentIdentities.ts). */
+export function observeAgentIdentities(this: HiveManager, now = Date.now()): void {
+  const root = this.root();
+  if (!root || now - this.identitiesObservedAt < MEMORY_OBSERVE_MS) return;
+  this.identitiesObservedAt = now;
+  observeIdentities({ harnessHome: dirname(root) });
 }
 
 export function stopRouter(this: HiveManager): void {

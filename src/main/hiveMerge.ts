@@ -1,5 +1,6 @@
 // HiveManager: approved merge, rebase timers, ff-merge wiring and gate holds (moved unchanged).
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
+import { agentIdMapper } from './agentRenames';
 import { APPROVED_REBASE_TIMEOUT_MS, type ApproveAction, MAX_REBASE_ROUNDS, type MergeAttempt, type MergeLanding, type ReviewLookup, type SettledAttempt, type WritingQuestion, attemptApprovedMerge, bossExceptionNote, classifyAskAnswer, limeApprovalFor, mergedWorkerBody, mergedWorkerMailNeeded, pushedText, rebaseRequestBody, rebaseTimeoutReason, samePatches } from './approvedMerge';
 import { cardAuthor, cardOwner } from '../shared/settleHandoff';
 import type { CampSuiteEvidence, CampSuitePlan, CampSuiteResult, SuiteRedFile } from './campMergeSuite';
@@ -1081,13 +1082,37 @@ export async function approvedRunsIdle(this: HiveManager): Promise<void> {
 
 
 
-/** An approved merge cannot run while another card's tests hold the repo. A yes already on the card stands, so
- *  resumeApprovedMerges lands it once they settle; one that is not recorded has to be given again. */
-export function bounceOffBusyRepo(hive: HiveManager, task: HiveTask, action: ApproveAction, answer: string, busyCard: string): { assignee: null; boss: true } {
-  const stands = liveMergeApproval(hive.cardRecord(task.id)) !== undefined;
-  if (stands) hive.approvedMergeTries.delete(approvedMergeKey(task.id, action));
-  hive.mailBossAnswer(task, action.q ?? '', answer, `${action.target} is busy: the scoped tests for ${busyCard} are still running after a cherry-pick. ${task.id} stays as it is; ${stands ? 'it merges' : 'approve again'} once that run settles.`);
-  return { assignee: null, boss: true };
+/** Another card's tests hold the repo. A yes recorded on the card stands and resumeApprovedMerges lands it when that run
+ *  settles (releaseRepo), so nobody is mailed. A yes that left no live record would be lost, so the Boss hears that one. */
+function waitForBusyRepo(hive: HiveManager, task: HiveTask, action: ApproveAction, answer: string, busyCard: string): { assignee: null; boss: boolean } {
+  if (liveMergeApproval(hive.cardRecord(task.id)) === undefined) {
+    hive.mailBossAnswer(task, action.q ?? '', answer, `${action.target} is busy: the scoped tests for ${busyCard} are still running after a cherry-pick. ${task.id} stays as it is; approve again once that run settles.`);
+    return { assignee: null, boss: true };
+  }
+  // A second yes during this card's own run keeps the key: that run's outcome is the attempt, not a reason to run it again.
+  if (busyCard !== task.id) {
+    hive.approvedMergeTries.delete(approvedMergeKey(task.id, action));
+    hive.appendLog({ kind: 'approved-merge-waiting', id: task.id, branch: action.branch, behind: busyCard });
+  }
+  return { assignee: null, boss: false };
+}
+
+/** Ends one run's hold on its repo, settles it, and starts the merges that waited. A newer run's hold stays. */
+export function releaseRepo(hive: HiveManager, repo: string, own: Promise<void>, settle: () => void): void {
+  if (hive.approvedRuns.get(repo)?.settled === own) hive.approvedRuns.delete(repo);
+  try {
+    settle();
+  } catch (e) {
+    hive.appendLog({ kind: 'approved-merge-settle-failed', repo, reason: e instanceof Error ? e.message : String(e) });
+  } finally {
+    if (!hive.quitting) {
+      try {
+        hive.resumeApprovedMerges();
+      } catch (e) {
+        hive.appendLog({ kind: 'approved-merge-resume-failed', repo, reason: e instanceof Error ? e.message : String(e) });
+      }
+    }
+  }
 }
 
 export function mergeApprovedCard(this: HiveManager, task: HiveTask, action: ApproveAction, answer: string): { assignee: string | null; boss: boolean } {
@@ -1102,7 +1127,7 @@ export function mergeApprovedCard(this: HiveManager, task: HiveTask, action: App
   const busy = this.approvedRuns.get(action.repo);
   // An infra-held retry behind a busy repo is not an attempt and mails nobody: the scan tries it again (card 5370).
   if (busy && action.infraHold) return { assignee: null, boss: false };
-  if (busy) return bounceOffBusyRepo(this, task, action, answer, busy.cardId);
+  if (busy) return waitForBusyRepo(this, task, action, answer, busy.cardId);
   this.approvedMergeTries.add(approvedMergeKey(task.id, action));
   // Card 734: one merger. This run owns the merge from here, and its own infra hold retries a dirty main tree.
   if (task.mergeWait && this.patchTask(task.id, { mergeWait: undefined })) task = { ...task, mergeWait: undefined };
@@ -1302,9 +1327,9 @@ export function holdApprovedRun(this: HiveManager, task: HiveTask, action: Appro
       this.appendLog({ kind: 'approved-merge-exception', id: task.id, branch: action.branch, target: action.target, reason: `settling the test run threw: ${e instanceof Error ? e.message : String(e)}` });
     }
   };
-  const settled = done
+  const settled: Promise<void> = done
     .catch((e): SettledAttempt => ({ kind: 'exception', reason: `the scoped test run could not finish: ${e instanceof Error ? e.message : String(e)}` }))
-    .then((attempt) => { this.approvedRuns.delete(repo); finish(attempt); });
+    .then((attempt) => releaseRepo(this, repo, settled, () => finish(attempt)));
   this.approvedRuns.set(repo, { cardId: task.id, settled });
   return { assignee: cardOwner(task) || null, boss: true };
 }
@@ -1671,7 +1696,7 @@ export function fileEngineLedgerAsk(this: HiveManager, text: string, nowMs: numb
   let costText = '';
   const hiveRoot = this.root();
   try { if (hiveRoot) costText = readFileSync(join(hiveRoot, 'cost-ledger.jsonl'), 'utf8'); } catch { /* no ledger yet: no Tokens column */ }
-  const focusMd = focusTimeTable(ledger, { sinceMs, tokens: focusTokens(ledger, costText, sinceMs) });
+  const focusMd = focusTimeTable(ledger, { sinceMs, tokens: focusTokens(ledger, costText, sinceMs, agentIdMapper(this.root())) });
   const ask = engineLedgerAsk(text, nowMs, { ...input, openAskExists, focusMd });
   if (ask.action === 'skip') { this.appendLog({ kind: 'engine-ledger-ask', action: 'skip' }); return 'skip'; }
   const now = new Date(nowMs).toISOString();

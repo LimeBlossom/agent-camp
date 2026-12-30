@@ -1,6 +1,6 @@
 import { capabilitiesOf, renameAgent } from './hiveWorkspace';
 import { JAIL_PROXY_ENV_VARS } from './agentJail';
-export { workspaceOf, capabilitiesOf, brokerAgent, setWorkspace, renameAgent } from './hiveWorkspace';
+export { workspaceOf, capabilitiesOf, brokerAgent, setWorkspace, renameAgent, cancelRename } from './hiveWorkspace';
 // HiveManager: hive and agent folder setup, shims and hook installs for Claude, Codex and Gemini.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { AGENT_MCP_IDS, type AgentMcp, type AgentMcpId, claudeMcpConfig, cleanAgentMcp, enabledAgentMcp, setCodexMcpServers } from '../shared/agentMcp';
@@ -18,6 +18,8 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { type CodexSandboxLevel, isCodexSandboxLevel, mergeHookTrust, normalizeCodexSandbox, setSandboxWorkspaceWrite, setTomlTableKey, setTopLevelTomlKey } from '../shared/codexSandbox';
 import { CreditsOnlyRouteError, creditsKeyHelper } from './creditsOnly';
 import { type ArchiveCause, archiveRefusal, causeFields, causeProblem } from './archive-cause';
+import { noteIdentities } from './agentIdentities';
+import { renameHold } from './agentRenameFiles';
 import { HIVE_ACK_CJS, hiveAckSh } from './hiveAck';
 import { HIVE_ARCHIVE_CJS } from './hiveArchive';
 import { HIVE_CARD_CJS } from './hiveCard';
@@ -47,6 +49,12 @@ import { COMMANDS_MD, GEMINI_HOOK_SHIM, HIVE_BLENDER_SH, HOOK_SHIM, PROTOCOL_MD,
 import type { HiveManager } from './hive';
 // The HiveManager delegates call these through hiveSetup: test/hive-split-surface.test.cjs holds a delegate's text to the merge base.
 export { claudeHooksForCodex, codexHookTrustSources, helperMcpEntry, trustOwnCodexHooks, withCampWorkerServer, withClaudeHelperServer, writeSubagentCatalog } from './hiveCodexSetup';
+
+/** The hive-rename-agent script: the built agentRenameCli.js with this hive's folders. */
+function renameAgentSh(nodeExe: string, cli: { script: string; userData: string }, harnessHome: string): string {
+  const quoted = [nodeExe, cli.script, harnessHome, cli.userData].map((s) => `'${s.replace(/'/g, `'\\''`)}'`).join(' ');
+  return `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ${quoted} "$@"\n`;
+}
 
 /** Write the `node` shim described above. Best-effort: on failure the dir is
  *  simply absent from PATH and behavior is exactly as before. */
@@ -96,6 +104,11 @@ export function writeRuntimeShims(this: HiveManager): void {
       const send = join(dir, 'hive-send');
       writeIfChangedIn(this.store, send, hiveSendSh(process.execPath, sendCjs));
       this.store.chmod(send, 0o755);
+      if (this.renameCli) {
+        const rename = join(dir, 'hive-rename-agent');
+        writeIfChangedIn(this.store, rename, renameAgentSh(process.execPath, this.renameCli, dirname(this.root() as string)));
+        this.store.chmod(rename, 0o755);
+      }
       // Card 2493: no wait binary; a long job's result lands on its card. Remove an older Camp's copy.
       for (const stale of [join(dir, 'hive-unity-wait'), join(dir, '..', 'hive-unity-wait.cjs')]) {
         try { this.store.remove(stale); } catch { /* not there */ }
@@ -376,6 +389,8 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   const root = this.root();
   if (!root) return { args: [], env: {} };
   this.ensureHiveOnce();
+  const hold = renameHold(root, meta.id);
+  if (hold) throw new Error(`${meta.id} may not start: ${hold}`);
 
   const dir = this.agentDir(meta.id);
   this.store.mkdirp(join(dir, 'inbox', '.done'));
@@ -425,6 +440,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   // Store the EXPANDED cwd, never the raw `~/…` the user typed — the registry is
   // read by hooks, the roster and the worker watcher, none of which run a shell.
   const cwd = this.cwdValidity(meta.cwd);
+  noteIdentities(root, 'registry', [{ id: meta.id, name: meta.name }]);
   reg.agents[meta.id] = {
     ...prev,
     ...meta,
@@ -984,7 +1000,7 @@ export function setArchived(this: HiveManager, id: string, archived: boolean, ca
     }
     const kind = archived ? 'archive' : 'unarchive';
     const problem = causeProblem(cause, kind);
-    const why = problem ?? (archived ? archiveRefusal(agent, cause as ArchiveCause, Date.now(), this.hasLivePty(id)) : null);
+    const why = problem ?? (archived ? renameHold(root, id) ?? archiveRefusal(agent, cause as ArchiveCause, Date.now(), this.hasLivePty(id)) : null);
     if (why) {
       this.appendLog({ kind: `${kind}-refused`, agentId: id, ...causeFields(cause), why });
       return false;

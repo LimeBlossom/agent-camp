@@ -1,4 +1,5 @@
 // Ops standup, heartbeat digest, breaker beat and fleet snapshot (split out of index.ts by card 4500)
+import { currentAgentId } from './agentRenames';
 import { poolClaimsOf } from '../shared/settleHandoff';
 import { stallProbe } from './stallProbeInstall';
 import { FleetInputs } from './fleetInputs';
@@ -473,7 +474,7 @@ export let crashTracker!: CrashTracker;
 /** Load-time steps of index.ts, run in their original order (index.ts calls installBeats). */
 export function installBeats(): void {
   crashTracker = new CrashTracker();
-  costTotals = new CostLedgerTotals();
+  costTotals = new CostLedgerTotals((id) => currentAgentId(hive.root(), id));
   agyContextDedupe = new AgyContextDedupe();
   fleetInputs = new FleetInputs({
     root: () => hive.root(),

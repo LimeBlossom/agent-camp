@@ -109,9 +109,9 @@ function releasedByOf(card: Card | undefined): string | null {
 
 /** Card 3523: the worker a card belongs to for a send-back: its assignee, or once a hand-off released the assignee, the
  *  author stamped on handedOff.by. '' when neither. */
-export function cardOwner(card: Card | undefined): string {
+export function cardOwner(card: Card | undefined, mapId: (id: string) => string = (id) => id): string {
   const by = (card?.handedOff as HandedOff | undefined)?.by;
-  return assigneeOf(card) ?? (typeof by === 'string' && by ? by : '');
+  return assigneeOf(card) ?? (typeof by === 'string' && by ? mapId(by) : '');
 }
 
 /** Card 3523: the worker a released card's work belongs to, for closing it: its owner, else the worker rule e released

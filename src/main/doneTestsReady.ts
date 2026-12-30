@@ -1,6 +1,9 @@
 import { isTestsStep, stepsView, type StepsCard } from '../shared/cardSteps';
 import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
 import { resolveDoneCardCached } from './doneCard';
+import { isClaudeConfigFence } from './claudeConfigFence';
+import { claudeChangeShapeError, type ClaudeChangeArg } from './claudeProposal';
+import type { HiveTask } from './hiveTypes';
 
 /** The worker-facing refusal for a done whose code card never sent testsReady for its tests step. */
 export interface DoneTestsReadyRefusal { id: string; reason: string }
@@ -25,7 +28,10 @@ export function doneTestsReadyRefusal(
   tasks: readonly unknown[],
   isBossTarget: (to: string) => boolean,
   wakeCardIds: readonly string[],
-  engine: CampToolEngine
+  engine: CampToolEngine,
+  /** `claudeChange` as the done's file was written (the router's normalized message drops it), and whether the card's
+   *  repo holds unmerged branch work for it. Without that read nothing is excused. */
+  sent: { claudeChange?: unknown; repoBranch?: (card: HiveTask) => boolean } = {}
 ): DoneTestsReadyRefusal | undefined {
   if (msg.act !== 'done' || typeof msg.to !== 'string' || !isBossTarget(msg.to)) return undefined;
   const r = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], tasks, wakeCardIds);
@@ -35,6 +41,10 @@ export function doneTestsReadyRefusal(
   if (card.testsReady) return undefined;
   const tests = stepsView(card as StepsCard).find(isTestsStep);
   if (!tests || tests.state === 'done') return undefined;
+  // A done that brings a ~/.claude change to a card with no unmerged branch work has no branch to declare tests on:
+  // they travel in the change and the reviewer runs them. A card fenced to ~/.claude can declare them in its copy.
+  if (!isClaudeConfigFence((card as { fence?: unknown }).fence) && !claudeChangeShapeError(sent.claudeChange) && (sent.claudeChange as ClaudeChangeArg).paths.length
+    && sent.repoBranch && !sent.repoBranch(card as unknown as HiveTask)) return undefined;
   const id = String(card.id);
   return {
     id,

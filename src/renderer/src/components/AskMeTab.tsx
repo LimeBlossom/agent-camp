@@ -132,11 +132,9 @@ export function useAskSort(): [AskSort, (s: AskSort) => void] {
   return [askSort, setAskSort];
 }
 
-/** The small score badge on an ask; hovering it gives the one-line breakdown. */
-export function AskPriorityBadge({ prio }: { prio: { score: number; breakdown: string } }) {
-  return (
-    <span title={prio.breakdown} style={{ flexShrink: 0, fontFamily: 'var(--cth-font-mono)', fontSize: 11, padding: '1px 6px', color: 'var(--cth-ink-700)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300, var(--cth-ink-100))' }}>{prio.score}</span>
-  );
+/** The ask's priority and why it has it, in words (shared with the phone). */
+export function AskPriorityLine({ line }: { line: string }) {
+  return <div dir="ltr" style={{ fontSize: 15, lineHeight: 1.3, color: 'var(--cth-ink-700)', overflowWrap: 'anywhere' }}>{line}</div>;
 }
 
 /** New / Oldest / Priority: the phone's ASK ME sort row in the desktop's chips, plus the computed priority (card 658). */
@@ -335,14 +333,13 @@ export function AskMeTab() {
         const asks = openAsks(t);
         const answered = (humanQA: HumanQA[]) => setTasks((all) => all.map((x) => (x.id === t.id ? { ...x, humanQA } : x)));
         const stuck = dependentsTree(t.id, tasks);
-        const prio = askPriority(t, openQuestion(t), tasks, nowMs);
+        const { line } = askPriority(t, openQuestion(t), tasks, nowMs);
         return (
           <div key={t.id} style={{
             background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)',
             display: 'flex', flexDirection: 'column'
           }}>
             <CardHeader task={t} assignee={nameFor(t.assignee)} difficulty={shownDifficulty(t)}>
-              <AskPriorityBadge prio={prio} />
               <button
                 onClick={() => void sendToBacklog(t)}
                 disabled={sending === t.id}
@@ -376,6 +373,7 @@ export function AskMeTab() {
             </CardHeader>
 
             <div style={{ padding: 9, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <AskPriorityLine line={line} />
               <CardRelations task={t} all={tasks} />
 
               {/* The question, rendered as markdown. The god writes these with

@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 let fs; // the current test's fake disk
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { NO_CGROUPS } = require('../test-support/unity-broker-mem.cjs');
 const { installFakeDisk } = require('../test-support/unity-fake-disk.cjs');
 const { fakeBrokerIo } = require('../test-support/fake-broker-io.cjs');
 const { hiveSource } = require('../test-support/main-source.cjs');
@@ -74,7 +75,7 @@ function harness(t, deps = {}) {
     unityProcesses: () => [],
     // Pinned so a loaded or low-memory test machine cannot defer a run the test expects to start.
     readMeminfo: () => 'MemAvailable:   67108864 kB\n',
-    readMemoryPressure: () => 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n',
+    cgroupIo: NO_CGROUPS,
     ...deps
   });
   let n = 0;

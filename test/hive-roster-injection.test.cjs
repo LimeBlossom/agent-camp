@@ -122,19 +122,19 @@ test('provider context reads refresh each prompt and coexist with status-line re
   assert.doesNotMatch(await prompt(), /jim-1[^;]*ctx /);
 });
 
-test('renaming changes only the display name and reaches god immediately', async (t) => {
+test('a rename that keeps the id changes only the display name and reaches god immediately', async (t) => {
   const { home, hive } = await floor(t);
   snapshot(hive);
   const agentDir = path.join(home, 'hive', 'agents', 'jim-1');
   const before = hive.registry().agents['jim-1'];
 
-  const result = hive.renameAgent('jim-1', '  Kevin  ');
+  const result = hive.renameAgent('jim-1', '  JIM  ');
 
-  assert.deepEqual(result, { ok: true, name: 'Kevin' });
-  assert.deepEqual(hive.registry().agents['jim-1'], { ...before, name: 'Kevin' },
+  assert.deepEqual(result, { ok: true, name: 'JIM' });
+  assert.deepEqual(hive.registry().agents['jim-1'], { ...before, name: 'JIM' },
     'registry metadata must be unchanged apart from the display name');
   assert.equal(fs.existsSync(agentDir), true, 'the id-derived agent directory must not move');
-  assert.match(hive.rosterContext(), /jim-1 "Kevin"/);
+  assert.match(hive.rosterContext(), /jim-1 "JIM"/);
   assert.doesNotMatch(hive.rosterContext(), /jim-1 "Jim"/);
 });
 

@@ -31,6 +31,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { watchFiles } from './watchFiles';
+import { noteRosterWrite } from './agentIdentities';
 import { rosterHasAgent } from './rosterHasAgent';
 import { reconcileDormantLaunch } from '../shared/dormantLaunch';
 import { foldGoalIntoDescription } from '../shared/hire';
@@ -187,6 +188,7 @@ export class RosterStore {
       };
       // Temp + rename: `rename` is atomic within a filesystem, so a crash leaves
       // either the old file or the new one, never half of either.
+      noteRosterWrite(home, existing, body);
       const tmp = `${p}.tmp`;
       writeFileSync(tmp, JSON.stringify(body, null, 2), 'utf8');
       renameSync(tmp, p);

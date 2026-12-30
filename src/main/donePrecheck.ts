@@ -13,6 +13,7 @@ import {
 } from './donePrecheckVerdict';
 import { newStaticFailures, staticTestList, type StaticRunResult } from './donePrecheckStatic';
 import { removeWorktreeGuarded } from './worktreeGuard';
+import { fenceHost } from './hostFence';
 
 export interface PrecheckJob {
   repo: string;
@@ -77,7 +78,9 @@ function runDetached(file: string, args: string[], opts: { cwd: string; env: Nod
     const keep = (b: Buffer) => { output += b.toString('utf8'); if (output.length > RUN_OUTPUT_KEEP_CHARS * 2) output = output.slice(-RUN_OUTPUT_KEEP_CHARS); };
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(file, args, { cwd: opts.cwd, env: opts.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      // Every caller runs the branch's tests, or the target's.
+      const run = fenceHost(file, args);
+      child = spawn(run.file, run.args, { cwd: opts.cwd, env: opts.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) {
       resolve({ code: null, timedOut: false, output: '', spawnError: e instanceof Error ? e : new Error(String(e)) });
       return;

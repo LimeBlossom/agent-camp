@@ -24,6 +24,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { homedir } from 'node:os';
 import { execFile, spawn } from 'node:child_process';
 import { inUnityScope, unityGamingProperties } from './agentScope';
+import { CappedScopeWatch, memoryShortageReason, readSignal, type CgroupIo } from './cgroupMemory';
 import { expandTilde } from './fs';
 import { BUNDLED_MESSAGE_TEMPLATES, renderMessageTemplate } from './messageTemplates';
 import { UNITY_DISPLAY_HELPER } from './unityDisplayHelper';
@@ -732,11 +733,13 @@ export interface BrokerDeps extends SharedLibraryBrokerDeps {
   earlyoomJournal?(sinceMs: number): Promise<string>;
   /** Raw /proc/meminfo text; defaults to the real file. May throw. */
   readMeminfo?(): string;
-  /** Raw /proc/pressure/memory text; defaults to the real file. May throw. */
-  readMemoryPressure?(): string;
+  /** The cgroup and /proc files about memory; defaults to the real ones. May throw. */
+  cgroupIo?: CgroupIo;
+  /** The Boss, who is never sent a memory-limit notice. */
+  bossId?(): string | null;
   /** Hold new runs below this MemAvailable (GB); read at each request. 0 disables. Unset = default. */
   minMemAvailableGb?(): number | undefined;
-  /** Hold new runs above this memory PSI some avg10; read at each request. 0 disables. Unset = default. */
+  /** Hold new runs above this unity.slice memory PSI some avg10; read at each request. 0 disables. Unset = default. */
   maxMemPressureAvg10?(): number | undefined;
   /** Minutes without log growth before a run is killed as hung; read at each check. Unset = UNITY_STALL_MINUTES_DEFAULT. */
   stallMinutes?(): number | undefined;
@@ -802,12 +805,6 @@ export function parseMemAvailableGb(text: string): number | null {
   return m ? Number(m[1]) / KB_PER_GB : null;
 }
 
-/** The `some avg10=` value from /proc/pressure/memory text, or null when absent. */
-export function parseMemPsiSomeAvg10(text: string): number | null {
-  const m = /^some\b[^\n]*\bavg10=(\d+(?:\.\d+)?)/m.exec(text);
-  return m ? Number(m[1]) : null;
-}
-
 export type HandleOutcome =
   | { status: 'done'; resultPath: string; result: UnityResult }
   | { status: 'deferred'; reason: string };
@@ -846,7 +843,7 @@ export class UnityBroker {
   private readonly memory = new UnityMemory({
     cgroup: () => this.deps.unityCgroup,
     settings: () => this.deps.memorySettings?.(),
-    availableGb: () => this.readSignal('MemAvailable', this.deps.readMeminfo ?? (() => disk.readFileSync('/proc/meminfo', 'utf8')), parseMemAvailableGb),
+    availableGb: () => this.memAvailableGb(),
     reserveGb: () => nonNegativeNumber(this.deps.minMemAvailableGb?.(), UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT),
     root: () => this.deps.hiveRoot(),
     disk: () => disk,
@@ -902,7 +899,12 @@ export class UnityBroker {
 
   private readonly mounts = new AssetMountPlanner((project) => this.deps.gitignoredAssets?.(project) ?? null);
   private readonly art: ArtLayers;
+  private readonly cgroupIo: CgroupIo;
+  private readonly capped: CappedScopeWatch;
+
   constructor(private readonly deps: BrokerDeps) {
+    this.cgroupIo = deps.cgroupIo ?? { read: (p) => disk.readFileSync(p, 'utf8'), list: (d) => disk.readdirSync(d) };
+    this.capped = new CappedScopeWatch(this.cgroupIo, (id, line) => deps.notify(id, 'You are at your memory limit', line));
     this.art = deps.artLayers ?? new PrivateAssets({
       hive: () => { const root = deps.hiveRoot(); return root ? realHiveRoot(root) : null; },
       resultsRoot: () => deps.resultsRoot?.(), now: () => this.now(), log: (row) => deps.log(row)
@@ -947,6 +949,7 @@ export class UnityBroker {
       const agentsDir = join(root, 'agents');
       let ids: string[] = [];
       try { ids = disk.readdirSync(agentsDir); } catch { /* no agents dir yet */ }
+      this.checkCappedWorkers(ids);
       if (!this.recovered) {
         this.recovered = true;
         const orphaned = this.reapOrphans(root);
@@ -1605,35 +1608,29 @@ export class UnityBroker {
     return { load1: l.load1, cpuPressure: l.cpuPressure, ioPressure: l.ioPressure, unityInstances: outside + this.running.size };
   }
 
-  /** Holds a start while the machine is short of memory. A signal that cannot be read is
-   *  skipped with a warning, so a missing /proc never blocks runs. */
-  private memoryBusyReason(): string | null {
-    const minGb = nonNegativeNumber(this.deps.minMemAvailableGb?.(), UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT);
-    const maxPsi = nonNegativeNumber(this.deps.maxMemPressureAvg10?.(), UNITY_MAX_MEM_PSI_AVG10_DEFAULT);
-    if (minGb > 0) {
-      const gb = this.readSignal('MemAvailable', this.deps.readMeminfo ?? (() => disk.readFileSync('/proc/meminfo', 'utf8')), parseMemAvailableGb);
-      if (gb !== null && gb < minGb) {
-        return `memory is tight: MemAvailable ${gb.toFixed(1)} GB < ${minGb} GB; this one starts when memory frees`;
-      }
+  /** Side work of the tick: a failed reading is logged and never stops the queue. */
+  private checkCappedWorkers(ids: readonly string[]): void {
+    const maxPsi = nonNegativeNumber(this.deps.maxMemPressureAvg10?.(), UNITY_MAX_MEM_PSI_AVG10_DEFAULT) || UNITY_MAX_MEM_PSI_AVG10_DEFAULT;
+    const boss = this.deps.bossId?.();
+    try { this.capped.check(this.now(), ids.filter((id) => id !== boss), maxPsi); } catch (err) {
+      this.deps.log({ kind: 'unity-broker-warn', message: `capped-worker check failed (${err instanceof Error ? err.message : String(err)})` });
     }
-    if (maxPsi > 0) {
-      const psi = this.readSignal('memory PSI', this.deps.readMemoryPressure ?? (() => disk.readFileSync('/proc/pressure/memory', 'utf8')), parseMemPsiSomeAvg10);
-      if (psi !== null && psi > maxPsi) {
-        return `memory is tight: PSI some avg10 ${psi.toFixed(1)} > ${maxPsi}; this one starts when pressure eases`;
-      }
-    }
-    return null;
   }
 
-  private readSignal(name: string, read: () => string, parse: (t: string) => number | null): number | null {
-    try {
-      const v = parse(read());
-      if (v === null) this.deps.log({ kind: 'unity-broker-warn', message: `mem gate: ${name} unparseable; signal skipped` });
-      return v;
-    } catch (err) {
-      this.deps.log({ kind: 'unity-broker-warn', message: `mem gate: ${name} unreadable (${err instanceof Error ? err.message : String(err)}); signal skipped` });
-      return null;
-    }
+  /** Holds a start while the machine is short of memory. */
+  private memoryBusyReason(): string | null {
+    return memoryShortageReason({
+      minGb: nonNegativeNumber(this.deps.minMemAvailableGb?.(), UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT),
+      maxPsi: nonNegativeNumber(this.deps.maxMemPressureAvg10?.(), UNITY_MAX_MEM_PSI_AVG10_DEFAULT),
+      availableGb: () => this.memAvailableGb(),
+      io: this.cgroupIo,
+      warn: (message) => this.deps.log({ kind: 'unity-broker-warn', message }),
+    });
+  }
+
+  private memAvailableGb(): number | null {
+    const text = this.deps.readMeminfo ?? (() => disk.readFileSync('/proc/meminfo', 'utf8'));
+    return readSignal('MemAvailable', () => parseMemAvailableGb(text()), (message) => this.deps.log({ kind: 'unity-broker-warn', message }));
   }
 
   /** Defers a request and tells its agent once per request file, not on every tick. */

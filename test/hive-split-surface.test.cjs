@@ -146,6 +146,8 @@ test('HiveManager method bodies moved out of the class are unchanged from the me
     // Edited in place (another card's change) or untouched: not part of the move.
     if (kept.length && kept.every((b) => !DELEGATE.test(b))) continue;
     const moved = functions.get(name) || [];
+    // Already moved on the base: the class method there only wrapped the moved function, so dropping the wrapper moves nothing.
+    if (bodies.every((b) => b.includes(`.${name}.call(this`))) continue;
     // Deleted outright (no body left and nothing calls it, card 2237): a removal, not a changed move.
     if (!kept.length && !moved.length && !sources.some((s) => s.sf.text.includes(`.${name}(`))) continue;
     for (const body of bodies) {

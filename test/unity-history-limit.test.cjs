@@ -64,7 +64,6 @@ function harness(t, { deps = {}, warm = true } = {}) {
     agentCooldownSec: () => 0,
     unityProcesses: () => [],
     readMeminfo: () => 'MemAvailable:   67108864 kB\n',
-    readMemoryPressure: () => 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n',
     ...deps
   }));
   let n = 0;

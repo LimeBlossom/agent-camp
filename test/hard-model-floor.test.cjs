@@ -163,6 +163,8 @@ test('hard restart walks top after escalation, falls to strong, then waits for e
   assert.deepEqual(choose(OPUS).entry, SOL);
 });
 
+const { renameHold } = loadTs('src/main/agentRenameFiles.ts');
+
 function mainFunction(name, bindings, extra = []) {
   const source = indexSource();
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
@@ -185,7 +187,8 @@ test('direct worker resume cannot reach process setup with a model below the har
     isLocalOnlyAgent: loadTs('src/main/localEngine.ts').isLocalOnlyAgent,
     inferAgentProvider,
     isClaudeProvider: (p) => p === 'claude',
-    hive: { launchCard: () => ({ difficulty: 'hard' }) },
+    hive: { root: () => null, launchCard: () => ({ difficulty: 'hard' }) },
+    renameHold,
     cardWalkFields: loadTs('src/shared/modelTiers.ts').cardWalkFields,
     isGodAgent: () => false,
     agentWalk: () => choose().walk,
@@ -217,7 +220,8 @@ test('direct stale local-only launch refuses before setup, including strict Code
     expandTilde: (s) => s,
     readConfig: () => ({ localOnlyAgents: ['w'], sandboxedAgents: ['w'] }),
     inferAgentProvider,
-    hive: { enabled: () => true, registry: () => ({ agents: { w: { provider: 'codex' } } }), appendLog: (entry) => logs.push(entry) },
+    hive: { root: () => null, enabled: () => true, registry: () => ({ agents: { w: { provider: 'codex' } } }), appendLog: (entry) => logs.push(entry) },
+    renameHold,
     SDK_AGENT_SPAWN_REFUSAL: 'sdk-agent-refusal',
     spawnStallWatch: { refusedSpawn: (agentId, reason) => logs.push({ kind: 'spawn-refused', agentId, reason }) },
     isJailed: loadTs('src/main/agentJail.ts').isJailed,
@@ -244,7 +248,8 @@ test('Boss startup is behaviorally refused and logged when explicit model select
   const launch = mainFunction('spawnAgentProcess', {
     expandTilde: (s) => s,
     readConfig: () => ({ godModelSelectionRequired: true }),
-    hive: { appendLog: (entry) => logs.push(entry) },
+    hive: { root: () => null, appendLog: (entry) => logs.push(entry) },
+    renameHold,
     SDK_AGENT_SPAWN_REFUSAL: 'sdk-agent-refusal',
     spawnStallWatch: { refusedSpawn: (agentId, reason) => logs.push({ kind: 'spawn-refused', agentId, reason }) }
   }, ['logSpawnRefusal']);

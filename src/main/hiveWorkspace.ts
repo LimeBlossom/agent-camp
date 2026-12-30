@@ -4,10 +4,14 @@
 import { type AgentMcp, cleanAgentMcp, enabledAgentMcp } from '../shared/agentMcp';
 import { CARD_NEEDS, type CardNeed, cardNeedsOf } from '../shared/cardNeeds';
 import { spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { existsSync, mkdirSync } from 'node:fs';
 import { cleanExtraDirs, extraDirsOf } from '../shared/workspace';
 import { expandTilde } from './fs';
+import { renamedId } from '../shared/agentRenameId';
+import { noteIdentities } from './agentIdentities';
+import { renameHold } from './agentRenameFiles';
+import { dropRenameRequest, requestAgentRename } from './agentRenameRequest';
 import type { HiveManager } from './hive';
 
 /** The agent's main folder, extra folders and Unity flag, from the registry entry. */
@@ -76,20 +80,38 @@ export function setWorkspace(this: HiveManager, id: string, patch: { cwd?: unkno
   }
 }
 
-export function renameAgent(this: HiveManager, id: string, name: string): { ok: boolean; name?: string; error?: string } {
+export interface RenameReply { ok: boolean; name?: string; queued?: boolean; newId?: string; error?: string }
+
+/** Takes back the rename that waits for the next start. The agent's own name cannot stand for this: an agent whose id does
+ *  not match its name asks for a new id with it. */
+export function cancelRename(this: HiveManager, id: string): RenameReply {
+  const root = this.root();
+  if (!root) return { ok: false, error: 'hive disabled (no harnessHome)' };
+  try { dropRenameRequest(root, id); return { ok: true }; } catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
+}
+
+/** A name that gives a new id waits for the next start of Camp, which moves the id, the folders and every record at once
+ *  (agentRename.ts); until then nothing changes. A name that keeps the id is written now. */
+export function renameAgent(this: HiveManager, id: string, name: string, character?: string): RenameReply {
   const root = this.root();
   if (!root) return { ok: false, error: 'hive disabled (no harnessHome)' };
 
   const nextName = name.trim();
   if (!nextName) return { ok: false, error: 'Name is required' };
 
+  if (renamedId(id, nextName) !== id) return { name: nextName, ...requestAgentRename({ harnessHome: dirname(root) }, { id, name: nextName, character }) };
+
   try {
     const reg = this.registry();
     const agent = reg.agents[id];
     if (!agent) return { ok: false, error: 'Agent not found' };
+    const hold = renameHold(root, id);
+    if (hold) return { ok: false, error: `Cannot rename now: ${hold}` };
+    dropRenameRequest(root, id); // the last name asked for wins
     if (agent.name === nextName) return { ok: true, name: nextName };
 
     const previousName = agent.name;
+    noteIdentities(root, 'registry', [{ id, name: nextName }]);
     agent.name = nextName;
     this.writeJson(join(root, 'registry.json'), reg);
 

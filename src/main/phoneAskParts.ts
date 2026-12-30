@@ -1,4 +1,4 @@
-/** Page script for parts of a phone ask card: the closed "Show the code" and the priority breakdown. Runs inside PHONE_PAGE, which gives it el(). */
+/** Page script for parts of a phone ask card: the closed "Show the code". Runs inside PHONE_PAGE, which gives it el(). */
 export const PHONE_ASK_PARTS = `// Which asks have their code open: the card is rebuilt as its "asked ... ago" line moves on.
   var codeOpen = {};
   function codeNode(q) {
@@ -13,13 +13,4 @@ export const PHONE_ASK_PARTS = `// Which asks have their code open: the card is 
     d.appendChild(head);
     d.appendChild(pre);
     return d;
-  }
-  // A phone has no hover, so a tap on the score shows its breakdown. Kept by card id, so every row of the card opens and a redraw leaves it open.
-  var prioOpen = {};
-  function showPrio(node, q) {
-    var p = node.prio;
-    p.badge.textContent = String(q.prio.score);
-    p.badge.setAttribute('aria-label', 'Priority score ' + q.prio.score + ': ' + q.prio.breakdown);
-    p.why.textContent = q.prio.breakdown;
-    p.why.hidden = !prioOpen[q.id];
   }`;

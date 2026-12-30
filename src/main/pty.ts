@@ -714,7 +714,8 @@ export class PtyManager {
         }
       }
       if (opts.jail && !Array.isArray(spawnArgs)) return { ok: false, error: 'the agent sandbox cannot wrap a cmd.exe spawn' };
-      if (Array.isArray(spawnArgs)) {
+      // An agent's session, jailed or not; Lime's own terminal carries no AGENT_ID and is left alone.
+      if (Array.isArray(spawnArgs) && (opts.jail || opts.env?.AGENT_ID)) {
         ({ file, args: spawnArgs } = withJail(file, spawnArgs, opts.jail));
       }
       // Inherited env minus the parent Claude session's identity markers, then the app's defaults

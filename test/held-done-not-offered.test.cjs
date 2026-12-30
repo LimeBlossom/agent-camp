@@ -29,6 +29,7 @@ const { batchConfig } = loadTs('src/shared/smallLane.ts');
 const { workerNeeds } = loadTs('src/shared/cardNeeds.ts');
 const { isOpenAsk } = loadTs('src/shared/taskLedger.ts');
 const { poolWakeRefusal, releasableClaimCards, poolClaimReleasePatch } = loadTs('src/main/poolWakeRetry.ts');
+const { writeProjectSwitches } = loadTs('src/main/projectSwitches.ts');
 
 const card = (id, extra = {}) => ({
   id, title: id, status: 'todo', assignee: 'w1', dependsOn: [], priority: 'medium', project: 'PokeCamp', kind: 'code',
@@ -615,4 +616,32 @@ test('releasing a refused claim leaves a held card where it is', async (t) => {
   assert.notEqual(assignees().y, 'w1');
   assert.equal(release('w1', 'claim-1'), false, 'nothing left to release, so no hold and no retry pass');
   assert.equal(assignees().x, 'w1');
+});
+
+// camp-switched-off-cards-block-pool-worker: "all its cards are off" means nothing to wake for, not held off the pool.
+const onlyPokeCamp = (hive) => writeProjectSwitches(hive.root(), { only: 'PokeCamp' }, ['PokeCamp', 'WWR'], 'lime');
+const offCards = () => [card('off-todo', { project: 'WWR', priority: 'high' }), card('off-done', { project: 'WWR', status: 'done' })];
+
+test('a worker whose own cards are all of switched-off projects claims a ready card of one that is on', async (t) => {
+  const { hive } = await floor(t, [...offCards(), poolY()]);
+  onlyPokeCamp(hive);
+  const wake = wakeRig(hive);
+  wake.runPoolPass();
+  const y = byId(hive, 'y');
+  assert.equal(y.assignee, 'w1');
+  assert.equal(wake.dormantWakeModeFor('w1'), 'normal');
+  assert.equal(wake.poolClaimOf('w1'), y.claimId);
+  assert.equal(wake.poolWakeError({ id: 'pty', hive: { id: 'w1' }, poolClaimId: y.claimId }), undefined);
+  assert.equal(byId(hive, 'off-todo').status, 'todo');
+});
+
+test('with no ready card that is on, that worker is still not woken or nudged for its off cards', async (t) => {
+  const { hive } = await floor(t, offCards());
+  onlyPokeCamp(hive);
+  const wake = wakeRig(hive);
+  wake.runPoolPass();
+  assert.equal(wake.wakeModeFor('w1'), 'skip');
+  assert.equal(wake.dormantWakeModeFor('w1'), 'skip');
+  sendMail(hive);
+  assert.equal(wake.wakeModeFor('w1'), 'normal');
 });

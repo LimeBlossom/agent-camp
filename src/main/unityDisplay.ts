@@ -4,16 +4,19 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { disk, groupAlive, os_ } from './unityBrokerOs';
 import { parseDisplayLine } from './unityLaunch';
+import { fenceHides } from './hostFence';
 
 /** The broker's default wait between SIGTERM and SIGKILL for a run's process group. */
 export const UNITY_KILL_GRACE_DEFAULT_SEC = 10;
 
 /** The user's PipeWire and PulseAudio sockets under XDG_RUNTIME_DIR, so bwrapArgv can cover
- *  them. Only paths that exist are returned: bwrap fails on a mount target that is missing. */
+ *  them. Only paths bwrap will find are returned: it fails on a mount target that is missing, and
+ *  what the host fence hides is already out of Unity's reach. */
 export function audioMounts(runtimeDir: string | undefined): { audioSockets: string[]; audioDirs: string[] } {
   if (!runtimeDir) return { audioSockets: [], audioDirs: [] };
-  const audioSockets = ['pipewire-0', 'pipewire-0-manager'].map((n) => join(runtimeDir, n)).filter((s) => disk.existsSync(s));
-  const audioDirs = [join(runtimeDir, 'pulse')].filter((d) => disk.existsSync(d));
+  const there = (p: string) => disk.existsSync(p) && !fenceHides(p);
+  const audioSockets = ['pipewire-0', 'pipewire-0-manager'].map((n) => join(runtimeDir, n)).filter(there);
+  const audioDirs = [join(runtimeDir, 'pulse')].filter(there);
   return { audioSockets, audioDirs };
 }
 

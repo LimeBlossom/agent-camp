@@ -118,18 +118,18 @@ describe('one test per case (rework, close, decline, reassign, new ask, hold) wi
     for (const [ending, verdict] of [['green', () => GREEN], ['red', () => RED], ['throwing', throws]]) {
       test(`a new head is asked about and approved during a run that ends ${ending}: the new approval is untouched and lands`, async (t) => {
         let renewed;
+        let atSettle;
         const { repos, f, gate, start } = await gated(t, (plan) => {
-          if (renewed) return GREEN;
+          if (renewed) { atSettle = { action: f.get().approveAction, mail: f.hive.inbox('w1').length, head: f.head() }; return GREEN; }
           commit(repos.wt, 'src/fix.txt', 'fixed\n');
           renewed = approveAgain(f, repos);
           return verdict(plan);
         });
         await approve(f);
-        assert.equal(gate.runs.length, 1);
-        assert.equal(f.head(), start, 'the old head did not land');
-        assert.deepEqual(f.get().approveAction, renewed, 'the old run wrote nothing to the new approval');
-        assert.equal(f.hive.inbox('w1').length, 0);
-        await resume(f);
+        assert.equal(gate.runs.length, 2, 'the old run settling started the new approval');
+        assert.equal(atSettle.head, start, 'the old head did not land');
+        assert.deepEqual(atSettle.action, renewed, 'the old run wrote nothing to the new approval');
+        assert.equal(atSettle.mail, 0);
         assertLanded(f, repos, start, renewed.head);
       });
     }

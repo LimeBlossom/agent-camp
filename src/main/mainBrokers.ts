@@ -83,6 +83,7 @@ export function installBrokers(): void {
   unityBroker = new UnityBroker({
     hiveRoot: () => hive.root(),
     agent: (id) => hive.brokerAgent(id),
+    bossId: () => hive.registry().godId ?? null,
     notify: (id, subject, body, opts) => {
       hive.send({ to: id, act: 'inform', subject, body, requires_reply: false, ...(opts?.progress ? { progress: true } : {}), ...(opts?.cardId ? { cardId: opts.cardId } : {}) }, 'unity-broker');
     },

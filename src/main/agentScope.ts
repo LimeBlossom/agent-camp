@@ -3,6 +3,7 @@ import { randomBytes } from 'crypto';
 import { existsSync } from 'fs';
 import { delimiter, join } from 'path';
 import { UNITY_SLICE, systemdGb, unitySliceLimits, type UnitySliceLimits } from './unitySlice';
+import { fenceHost } from './hostFence';
 
 /**
  * Linux only: start agent work in its own systemd scope under `agents.slice`, so the
@@ -223,7 +224,9 @@ export interface GateCommand { file: string; args: string[]; unit: string | null
 
 /** The merge gate's own scope at BUILD_PRIORITY, with the live probes. Run it with execGateJob (gateJob.ts), which kills the scope. */
 export function inGateScope(file: string, args: string[], cpuWeight: number): GateCommand {
-  const inner = wrapForBackgroundPriority(file, args, backgroundPriorityTools(), BUILD_PRIORITY);
+  const low = wrapForBackgroundPriority(file, args, backgroundPriorityTools(), BUILD_PRIORITY);
+  // A gate runs the unmerged branch. The fence goes inside the scope: systemd-run needs the user bus it hides.
+  const inner = fenceHost(low.file, low.args);
   if (!agentScopeAvailable()) return { ...inner, unit: null };
   const unit = jobScopeUnit('gate', randomBytes(8).toString('hex'));
   return { file: 'systemd-run', args: [...gateScopePrefix(cpuWeight, unit), inner.file, ...inner.args], unit };
@@ -233,7 +236,10 @@ export function inGateScope(file: string, args: string[], cpuWeight: number): Ga
 export function inUnityScope(
   unit: string, gamingMode: boolean, file: string, args: string[], limits?: UnitySliceLimits
 ): { file: string; args: string[]; scoped: boolean } {
-  const inner = wrapForBackgroundPriority(file, args, backgroundPriorityTools(), AGENT_PRIORITY);
+  // Unity runs the project's own code. Fenced inside the scope, as a gate step is. The fence sees the bwrap itself,
+  // not the priority wrapper: on its fallback it adds its covers to that bwrap.
+  const fenced = fenceHost(file, args);
+  const inner = wrapForBackgroundPriority(fenced.file, fenced.args, backgroundPriorityTools(), AGENT_PRIORITY);
   if (!agentScopeAvailable()) return { ...inner, scoped: false };
   return { file: 'systemd-run', args: [...unityScopePrefix(unit, gamingMode, limits), inner.file, ...inner.args], scoped: true };
 }

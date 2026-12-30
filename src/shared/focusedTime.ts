@@ -230,7 +230,7 @@ function callsByModel(models: unknown): Map<string, number> {
  *  session, so each row's growth over the session's previous row is what it spent. That growth goes to the card
  *  the row names (a helper's) or else the card whose model run for that agent covers its time (an open run, end
  *  equal to start, covers everything after it), at the card's difficulty. */
-export function focusTokens(cards: readonly TableCard[], costLedgerText: string, sinceMs: number): Array<{ difficulty: string; model: string; tokens: number }> {
+export function focusTokens(cards: readonly TableCard[], costLedgerText: string, sinceMs: number, mapId: (id: string) => string = (id) => id): Array<{ difficulty: string; model: string; tokens: number }> {
   const byId = new Map<string, TableCard>();
   const runs = new Map<string, Array<{ start: number; end: number; model: string; card: TableCard }>>();
   for (const c of cards) {
@@ -255,7 +255,8 @@ export function focusTokens(cards: readonly TableCard[], costLedgerText: string,
     let l: Record<string, unknown>;
     try { l = JSON.parse(line); } catch { continue; }
     if (!l || typeof l.agent_id !== 'string' || typeof l.ts !== 'number') continue;
-    const key = `${l.agent_id}\u0000${typeof l.session_id === 'string' ? l.session_id : ''}`;
+    const agent = mapId(l.agent_id);
+    const key = `${agent}\u0000${typeof l.session_id === 'string' ? l.session_id : ''}`;
     const total = n(l.input) + n(l.output) + n(l.cache_read) + n(l.cache_creation);
     const spent = total - (prev.get(key) ?? 0);
     prev.set(key, total);
@@ -265,13 +266,13 @@ export function focusTokens(cards: readonly TableCard[], costLedgerText: string,
     if (typeof l.card === 'string') card = byId.get(l.card);
     else {
       const ts = l.ts;
-      const run = (runs.get(l.agent_id) ?? []).filter((r) => r.start <= ts && ts <= r.end).sort((a, b) => b.start - a.start)[0];
+      const run = (runs.get(agent) ?? []).filter((r) => r.start <= ts && ts <= r.end).sort((a, b) => b.start - a.start)[0];
       card = run?.card;
       runModel = run?.model;
     }
     const model = typeof l.model === 'string' && l.model ? l.model : runModel;
     if (!card || !model) continue;
-    const seg = segmentAt(card, l.agent_id, l.ts);
+    const seg = segmentAt(card, agent, l.ts);
     const difficulty = seg ? segDifficulty(seg, card) : typeof card.difficulty === 'string' ? card.difficulty : 'unrated';
     const row = sums.get(`${difficulty}|${model}`) ?? { difficulty, model, tokens: 0 };
     row.tokens += spent;

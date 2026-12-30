@@ -183,7 +183,7 @@ export const KEEPER_MCP_TOOLS: WorkerToolDefinition[] = [
 export const VISUAL_REVIEWER_MCP_TOOLS: WorkerToolDefinition[] = [
   {
     name: 'visual_verdict',
-    description: 'Record your visual PASS or FAIL on a card at its current branch head against an exact still image. The harness hashes the image, checks it postdates the head commit, and stores the verdict on the card. For art that depicts a thing, the harness itself asks fresh blind viewers what blindImagePath shows (up to 40 s): too few naming it records a FAIL, and the same image is never asked again. Judge the whole picture afresh on every re-gate, not only the last fix list.',
+    description: 'Record your visual PASS or FAIL on a card at its current branch head against an exact still image. The harness hashes the image, checks it postdates the last commit that changed a drawn file, and stores the verdict on the card. For art that depicts a thing, the harness itself asks fresh blind viewers what blindImagePath shows (up to 40 s): too few naming it records a FAIL, and the same image is never asked again. Judge the whole picture afresh on every re-gate, not only the last fix list.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -2,6 +2,7 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DEFAULT_CODEX_SANDBOX, normalizeCodexSandbox } from '@shared/codexSandbox';
 import { cleanExtraDirs } from '@shared/workspace';
+import { waitingRename, type QueuedRename } from '@shared/agentRenameId';
 import { agentMcpSupported } from '@shared/agentMcp';
 import { entryExclusion, entryLabel, type AgentModelEntry } from '@shared/modelBalance';
 import { AGENT_TIERS, TIER_LABEL, agentTierOf, parseModelTiers, resolveAgentWalk, walkStepLabel, type Tier } from '@shared/modelTiers';
@@ -65,6 +66,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
   const [extraDirs, setExtraDirs] = useState('');
   const [unity, setUnity] = useState(false);
   const [blender, setBlender] = useState(false);
+  const [queued, setQueued] = useState<QueuedRename | null>(null);
   const [error, setError] = useState<string | undefined>();
   const [saving, setSaving] = useState(false);
   useEffect(() => {
@@ -73,7 +75,8 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
       setExtraDirs(ws ? ws.extraDirs.join('\n') : '');
       setUnity(ws?.unity === true);
       setBlender(ws?.mcp?.blender === true);
-    }).catch(() => { setExtraDirs(''); setUnity(false); setBlender(false); });
+      setQueued(ws?.queuedRename ?? null);
+    }).catch(() => { setQueued(null); setExtraDirs(''); setUnity(false); setBlender(false); });
   }, [agent.id]);
 
   const pickFolder = async (apply: (path: string) => void) => {
@@ -136,6 +139,15 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
   const pinKey = (e: AgentModelEntry) => `${e.provider}:${e.model ?? ''}`;
   const pinExclusion = pin ? entryExclusion(pin, placement) : undefined;
 
+  const renameNotice = waitingRename(agent, { name, character }, queued);
+  const cancelRename = async () => {
+    setError(undefined);
+    const undone = await window.cth.hiveCancelRename(agent.id).catch((e: unknown) => ({ ok: false, error: String(e) }));
+    if (!undone.ok) { setError(undone.error ?? 'Could not cancel the rename'); return; }
+    setQueued(null);
+    setName(agent.name);
+  };
+
   const save = async () => {
     if (saving) return;
     setError(undefined);
@@ -152,9 +164,11 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
     const trimmedName = name.trim() || agent.name;
     const trimmedDescription = description.trim() || 'a fresh harness';
     // The floor re-reads name and role from the hive registry on every registry change, so a roster-only edit reverts.
+    let waits = false;
     if (trimmedName !== agent.name) {
-      const renamed = await useStore.getState().renameAgent(agent.id, trimmedName);
+      const renamed = await useStore.getState().renameAgent(agent.id, trimmedName, character !== agent.character ? character : undefined);
       if (!renamed.ok) { setSaving(false); setError(renamed.error ?? 'Could not rename the agent'); return; }
+      waits = renamed.queued === true;
     }
     if (trimmedDescription !== agent.description && isDurableRole(trimmedDescription)) {
       const role = await window.cth.hivePatchAgentRole(agent.id, trimmedDescription).catch((e: unknown) => ({ ok: false, error: String(e) }));
@@ -163,8 +177,8 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
     if (agent.isGod && tier) void window.cth.updateConfig({ godTier: tier });
 
     updateAgent(agent.id, {
-      name: trimmedName,
-      character,
+      // A queued rename changes both at the next restart, together with the id.
+      ...(waits ? {} : { name: trimmedName, character }),
       accent,
       description: trimmedDescription,
       ...(agent.isGod ? {} : { keepRunning: keepRunning || undefined }),
@@ -204,14 +218,23 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
             }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
             <Section label="Identity" hint="name · character · color">
-              <Row label="Name">
+              <Row label="Name" plain>
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Stanley"
+                  aria-label="Name"
                   style={inputStyle}
                   autoFocus
                 />
+                {renameNotice && (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }} data-testid="agent-rename-queued">
+                    <span style={{ fontSize: 12, color: 'var(--cth-ink-500)' }}>
+                      Renames at next restart, to {renameNotice.name}{renameNotice.character ? `, character ${renameNotice.character}` : ''}
+                    </span>
+                    {queued && <button type="button" onClick={() => void cancelRename()} style={chipStyle(false, accent)}>cancel rename</button>}
+                  </div>
+                )}
               </Row>
 
               <Row label="Character">

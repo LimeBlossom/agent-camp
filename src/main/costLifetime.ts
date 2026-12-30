@@ -58,6 +58,8 @@ const EPS = 1e-9;
 const MAX_BYTES_PER_PASS = 8 * 1024 * 1024;
 
 export class CostLedgerTotals {
+  /** `mapId` gives the id an agent has now for the one a row was written with (agentRenames.ts). */
+  constructor(private readonly mapId: (id: string) => string = (id) => id) {}
   /** Bytes of the ledger already folded. */
   private offset = 0;
   /** Trailing partial line, kept as BYTES so a multi-byte character split
@@ -175,7 +177,7 @@ export class CostLedgerTotals {
     if (!row || typeof row.agent_id !== 'string') return;
     const usd = typeof row.usd === 'number' && Number.isFinite(row.usd) ? row.usd : 0;
 
-    const key = `${row.agent_id}\t${row.session_id ?? ''}`;
+    const key = `${this.mapId(row.agent_id)}\t${row.session_id ?? ''}`;
     let s = this.seg.get(key);
     if (!s) { s = { committed: 0, peak: 0 }; this.seg.set(key, s); }
 
@@ -210,14 +212,14 @@ export class CostLedgerTotals {
  * One-shot fold of a ledger already in memory. Used by tests and by any caller
  * that wants the number without holding an incremental reader.
  */
-export function lifetimeUsdBySessionFromLedger(text: string): Map<string, number> {
-  const t = new CostLedgerTotals();
+export function lifetimeUsdBySessionFromLedger(text: string, mapId?: (id: string) => string): Map<string, number> {
+  const t = new CostLedgerTotals(mapId);
   (t as unknown as { consume(b: Buffer): void }).consume(Buffer.from(text.endsWith('\n') ? text : `${text}\n`));
   return t.bySession();
 }
 
-export function lifetimeUsdFromLedger(text: string): Map<string, number> {
-  const t = new CostLedgerTotals();
+export function lifetimeUsdFromLedger(text: string, mapId?: (id: string) => string): Map<string, number> {
+  const t = new CostLedgerTotals(mapId);
   // Reuse the exact same fold path so the two can never disagree.
   (t as unknown as { consume(b: Buffer): void }).consume(Buffer.from(text.endsWith('\n') ? text : `${text}\n`));
   (t as unknown as { recompute(): void }).recompute();

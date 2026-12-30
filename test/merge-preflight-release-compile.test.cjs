@@ -11,6 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { NO_CGROUPS } = require('../test-support/unity-broker-mem.cjs');
 const { until } = require('../test-support/wait.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
@@ -136,7 +137,7 @@ ${unityScript}
     startDisplay: async () => ({ display: 42, socket: '/nonexistent/X42', stop: async () => {} }),
     unityProcesses: () => [],
     readMeminfo: () => 'MemAvailable:   67108864 kB\n',
-    readMemoryPressure: () => 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+    cgroupIo: NO_CGROUPS,
   });
 
   const timer = setInterval(() => { if (!noBroker) void broker.tick(); }, 25);

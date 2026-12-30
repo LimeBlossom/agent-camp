@@ -82,6 +82,8 @@ export default defineConfig({
           jailProxyChild: resolve(__dirname, 'src/main/jailProxyChild.ts'),
           // The router's merge evaluation (card 3045): forked under ELECTRON_RUN_AS_NODE, so no electron imports.
           mergeEvalChild: resolve(__dirname, 'src/main/mergeEvalChild.ts'),
+          // hive-rename-agent and the search after a rename: forked under ELECTRON_RUN_AS_NODE, so no electron imports.
+          agentRenameCli: resolve(__dirname, 'src/main/agentRenameCli.ts'),
           // Outside sessions' propose-only MCP; runs under plain node, so no electron imports.
           campProposeMcpServer: resolve(__dirname, 'src/main/campProposeMcpServer.ts'),
           // Opportunity alerts, run by a timer outside Camp under plain node, so no electron imports.

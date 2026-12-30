@@ -23,7 +23,8 @@ function fundingOf(row: Event): string {
   return 'unknown';
 }
 
-export function buildClaudeQuotaReport(input: { from: string; to: string; timezone?: string; quotaHistory: Event[]; events: Event[]; usage: Event[] }) {
+export function buildClaudeQuotaReport(input: { from: string; to: string; timezone?: string; quotaHistory: Event[]; events: Event[]; usage: Event[]; mapId?: (id: string) => string }) {
+  const mapId = input.mapId ?? ((id: string) => id);
   const timezone = input.timezone ?? 'UTC';
   const quotaHistory = input.quotaHistory.filter((r) => inRange(r, input.from, input.to, timezone)).sort((a, b) => timestamp(a) - timestamp(b));
   const allEvents = input.events;
@@ -33,7 +34,7 @@ export function buildClaudeQuotaReport(input: { from: string; to: string; timezo
   // Cost ledger rows are cumulative; latest observed totals per agent/session win.
   const usageBySession = new Map<string, Event>();
   for (const row of input.usage.filter((r) => inRange(r, input.from, input.to, timezone))) {
-    const agent = row.agent_id ?? row.agentId ?? '';
+    const agent = mapId(row.agent_id ?? row.agentId ?? '');
     const session = row.session_id ?? row.sessionId ?? '';
     const key = `${agent}\0${session}`;
     const prior = usageBySession.get(key);

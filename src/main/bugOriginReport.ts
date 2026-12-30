@@ -23,7 +23,7 @@ type CardLike = { id: string; bugOrigin?: BugOrigin; sendBackHistory?: unknown[]
 const empty = (): Bucket => ({ bugs: 0, fixUsd: 0, declined: 0, reworks: 0 });
 const add = (t: Totals, usd: number): void => { t.bugs += 1; t.fixUsd += usd; };
 
-export function buildBugOriginReport(i: { cards: readonly CardLike[]; cardUsd: ReadonlyMap<string, number>; agentUsd: ReadonlyMap<string, number>; resolve?: (origin: BugOrigin, sha: string) => OriginCandidate | null }): BugOriginReport {
+export function buildBugOriginReport(i: { cards: readonly CardLike[]; cardUsd: ReadonlyMap<string, number>; agentUsd: ReadonlyMap<string, number>; resolve?: (origin: BugOrigin, sha: string) => OriginCandidate | null; mapId?: (id: string) => string }): BugOriginReport {
   const r: BugOriginReport = { byAgent: {}, byModel: {}, byStepKind: {}, unconfirmed: { bugs: 0, fixUsd: 0 }, unknown: { bugs: 0, fixUsd: 0 }, unattributed: { bugs: 0, fixUsd: 0 } };
   const byId = new Map(i.cards.map((c) => [c.id, c]));
   const bump = (b: Bucket, usd: number, declined: boolean, reworks: number): void => { b.bugs += 1; b.fixUsd += usd; if (declined) b.declined += 1; b.reworks += reworks; };
@@ -37,7 +37,8 @@ export function buildBugOriginReport(i: { cards: readonly CardLike[]; cardUsd: R
     if (!hit || !hit.agent) { add(r.unattributed, usd); continue; }
     const declined = o.declinedCard !== undefined;
     const reworks = declined ? (byId.get(o.declinedCard as string)?.sendBackHistory?.length ?? 0) : 0;
-    const agent = (r.byAgent[hit.agent] ??= { ...empty(), ownUsd: i.agentUsd.get(hit.agent) ?? 0 });
+    const id = i.mapId?.(hit.agent) ?? hit.agent;
+    const agent = (r.byAgent[id] ??= { ...empty(), ownUsd: i.agentUsd.get(id) ?? 0 });
     bump(agent, usd, declined, reworks);
     if (hit.model) bump((r.byModel[hit.model] ??= empty()), usd, declined, reworks);
     if (hit.stepKind) bump((r.byStepKind[hit.stepKind] ??= empty()), usd, declined, reworks);
@@ -48,20 +49,20 @@ export function buildBugOriginReport(i: { cards: readonly CardLike[]; cardUsd: R
 type SpendCard = { id: string; models?: Array<{ session?: unknown }> };
 
 /** A card's spend is the lifetime usd of the sessions in its models[]; an agent's is its lifetime ledger total. */
-export function foldSpend(ledgerText: string, cards: readonly SpendCard[]): { cardUsd: Map<string, number>; agentUsd: Map<string, number> } {
-  const bySession = lifetimeUsdBySessionFromLedger(ledgerText);
+export function foldSpend(ledgerText: string, cards: readonly SpendCard[], mapId: (id: string) => string = (id) => id): { cardUsd: Map<string, number>; agentUsd: Map<string, number> } {
+  const bySession = lifetimeUsdBySessionFromLedger(ledgerText, mapId);
   const cardUsd = new Map<string, number>();
   for (const c of cards) {
     const sessions = new Set((c.models ?? []).map((m) => m?.session).filter((s): s is string => typeof s === 'string' && s !== ''));
     cardUsd.set(c.id, [...sessions].reduce((n, s) => n + (bySession.get(s) ?? 0), 0));
   }
-  return { cardUsd, agentUsd: lifetimeUsdFromLedger(ledgerText) };
+  return { cardUsd, agentUsd: lifetimeUsdFromLedger(ledgerText, mapId) };
 }
 
 /** The whole report from the hive files' text: tasks.json cards, cost-ledger.jsonl and log.jsonl. */
-export function reportFromHive(i: { cards: readonly CardLike[]; ledgerText: string; logText: string; git?: OriginGit }): BugOriginReport {
+export function reportFromHive(i: { cards: readonly CardLike[]; ledgerText: string; logText: string; git?: OriginGit; mapId?: (id: string) => string }): BugOriginReport {
   const git = i.git ?? defaultOriginGit;
-  const { cardUsd, agentUsd } = foldSpend(i.ledgerText, i.cards as unknown as readonly SpendCard[]);
+  const { cardUsd, agentUsd } = foldSpend(i.ledgerText, i.cards as unknown as readonly SpendCard[], i.mapId);
   const links = mergeLinksOf(i.cards);
   const info = cardInfoFrom(i.cards, i.logText);
   const indexes = new Map<string, ReturnType<typeof buildCommitIndex>>();
@@ -71,5 +72,5 @@ export function reportFromHive(i: { cards: readonly CardLike[]; ledgerText: stri
     if (!indexes.has(key)) indexes.set(key, buildCommitIndex(links.filter((l) => l.repo === o.repo && l.target === o.target).slice(-ORIGIN_INDEX_LINKS), git));
     return resolveOrigin(sha, indexes.get(key) as ReturnType<typeof buildCommitIndex>, info);
   };
-  return buildBugOriginReport({ cards: i.cards, cardUsd, agentUsd, resolve });
+  return buildBugOriginReport({ cards: i.cards, cardUsd, agentUsd, resolve, mapId: i.mapId });
 }

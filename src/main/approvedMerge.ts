@@ -874,6 +874,8 @@ export interface CloseoutOptions {
   enabled?: boolean;
   /** The ledger after the merge: an open card naming the tree keeps it. */
   tasks?: readonly unknown[];
+  /** The hive, whose rename record gives the paths a card used before an agent was renamed. */
+  hiveRoot?: string | null;
   /** Registered agents: one working in the tree keeps it. */
   agents?: Array<{ id: string; cwd?: string }>;
   /** The branch was cherry-picked onto the target (its tip is not the merged head): it is clean when every commit it adds
@@ -957,7 +959,7 @@ export function cleanupMergedWorktree(o: CloseoutOptions): CleanupResult {
   const procs = processCwdsUnder(wt);
   if ('error' in procs) return keep(procs.error);
   if (procs.pids.length) return { ...keep(`process ${procs.pids.slice(0, 5).join(', ')} has its cwd in it (in use)`), inUse: true };
-  const cards = openCardsReferencing(o.tasks ?? [], o.worktree);
+  const cards = openCardsReferencing(o.tasks ?? [], o.worktree, o.hiveRoot);
   if (cards.length) return keep(`open card ${cards.join(', ')} still references it`);
   const ignored = listNonCache(wt, (args) => {
     const r = git(wt, args);

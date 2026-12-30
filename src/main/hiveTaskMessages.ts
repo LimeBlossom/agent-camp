@@ -116,7 +116,7 @@ export function closeDroppedWorktree(this: HiveManager, card: HiveTask): void {
     const agents = Object.entries(this.registry().agents ?? {}).map(([aid, a]) => ({ id: aid, cwd: a.cwd }));
     const cleanup = cleanupMergedWorktree({
       repo: main, worktree: ready.worktree, branch: ready.branch, target: '', head: '', dropped: true, workerId,
-      enabled: this.approvedMergeDeps.cleanup?.() === true, scratchRoot: this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), tasks: ledger, agents, mainCopies: this.mainCopies
+      enabled: this.approvedMergeDeps.cleanup?.() === true, scratchRoot: this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), tasks: ledger, agents, hiveRoot: this.root(), mainCopies: this.mainCopies
     });
     this.appendLog({ kind: 'dropped-cleanup', id: card.id, worktree: ready.worktree, removed: cleanup.removed, reason: cleanup.reason, ...(cleanup.comparing ? { retry: true } : {}) });
     const root = this.root();

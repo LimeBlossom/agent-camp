@@ -8,6 +8,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const { installFakeDisk } = require('../test-support/unity-fake-disk.cjs');
 const { fakeBrokerIo } = require('../test-support/fake-broker-io.cjs');
+const { fakeCgroup, pressure } = require('../test-support/fake-cgroup.cjs');
 
 const {
   UnityBroker,
@@ -94,10 +95,11 @@ function harness(t, deps = {}) {
 // Raw /proc text, as the kernel prints it. The broker parses these; tests inject them.
 const GB_KB = 1024 * 1024;
 const meminfo = (availGb) => `MemTotal:       32616704 kB\nMemFree:         1000000 kB\nMemAvailable:   ${Math.round(availGb * GB_KB)} kB\nBuffers:          100000 kB\n`;
-const psi = (avg10) => `some avg10=${avg10.toFixed(2)} avg60=1.00 avg300=0.50 total=123456\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1234\n`;
-const ample = { readMeminfo: () => meminfo(20), readMemoryPressure: () => psi(0) };
+/** A cgroup tree whose unity.slice alone reports this pressure. */
+const slicePsi = (avg10) => { const cg = fakeCgroup(); cg.group('unity.slice', { avg10, highGb: 12 }); return cg.io; };
+const ample = { readMeminfo: () => meminfo(20), cgroupIo: slicePsi(0) };
 
-test('defaults: hold under 8 GB MemAvailable or memory PSI some avg10 over 10', () => {
+test('defaults: hold under 8 GB MemAvailable or unity.slice pressure some avg10 over 10', () => {
   assert.equal(UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT, 8);
   assert.equal(UNITY_MAX_MEM_PSI_AVG10_DEFAULT, 10);
 });
@@ -114,13 +116,13 @@ test('MemAvailable under the threshold defers, leaves the request queued, and na
   assert.equal(h.ranCount(), 0, 'Unity never started');
 });
 
-test('memory PSI some avg10 over the threshold defers, naming value and threshold', linuxOnly, async (t) => {
-  const h = harness(t, { ...ample, readMemoryPressure: () => psi(14.2) });
+test('unity.slice pressure over the threshold defers, naming the signal, value and threshold', linuxOnly, async (t) => {
+  const h = harness(t, { ...ample, cgroupIo: slicePsi(14.2) });
   h.letGo();
   const f = h.request('a1', h.projects[0]);
   const out = await h.broker.handle('a1', f);
   assert.equal(out.status, 'deferred');
-  assert.match(out.reason, /PSI some avg10 14\.2 > 10/);
+  assert.match(out.reason, /unity\.slice pressure some avg10 14\.2 > 10/);
   assert.equal(fs.existsSync(f), true);
   assert.equal(h.ranCount(), 0);
 });
@@ -149,7 +151,7 @@ test('starts when both signals clear, and a deferred request is released once me
 });
 
 test('exactly at the thresholds does not hold (below / above only)', linuxOnly, async (t) => {
-  const h = harness(t, { readMeminfo: () => meminfo(8), readMemoryPressure: () => psi(10) });
+  const h = harness(t, { readMeminfo: () => meminfo(8), cgroupIo: slicePsi(10) });
   h.letGo();
   h.letGo();
   const out = await h.broker.handle('a1', h.request('a1', h.projects[0]));
@@ -167,7 +169,7 @@ test('the existing cooldown and cap checks answer before the memory gate', linux
 test('a reader that throws never blocks a run: it logs a warning and falls back to the existing checks', linuxOnly, async (t) => {
   const h = harness(t, {
     readMeminfo: () => { throw new Error('ENOENT: /proc/meminfo'); },
-    readMemoryPressure: () => { throw new Error('ENOENT: /proc/pressure/memory'); }
+    cgroupIo: { read: () => { throw new Error('EACCES: cgroup'); }, list: () => [] }
   });
   h.letGo();
   const out = await h.broker.handle('a1', h.request('a1', h.projects[0]));
@@ -177,7 +179,7 @@ test('a reader that throws never blocks a run: it logs a warning and falls back 
 });
 
 test('unparseable /proc text is treated like a reader error, not as zero memory', linuxOnly, async (t) => {
-  const h = harness(t, { readMeminfo: () => 'garbage\n', readMemoryPressure: () => '' });
+  const h = harness(t, { readMeminfo: () => 'garbage\n', cgroupIo: { read: () => '', list: () => [] } });
   h.letGo();
   h.letGo();
   const out = await h.broker.handle('a1', h.request('a1', h.projects[0]));
@@ -185,18 +187,18 @@ test('unparseable /proc text is treated like a reader error, not as zero memory'
 });
 
 test('one failing reader leaves the other signal in force', linuxOnly, async (t) => {
-  const h = harness(t, { readMeminfo: () => { throw new Error('boom'); }, readMemoryPressure: () => psi(30) });
+  const h = harness(t, { readMeminfo: () => { throw new Error('boom'); }, cgroupIo: slicePsi(30) });
   h.letGo();
   const out = await h.broker.handle('a1', h.request('a1', h.projects[0]));
   assert.equal(out.status, 'deferred');
-  assert.match(out.reason, /PSI some avg10 30(\.0)? > 10/);
+  assert.match(out.reason, /unity\.slice pressure some avg10 30(\.0)? > 10/);
 });
 
 test('config thresholds are read at each request and override the defaults', linuxOnly, async (t) => {
   const cfg = { gb: 4, psi: 50 };
   const h = harness(t, {
     agentCooldownSec: () => 0,
-    readMeminfo: () => meminfo(5.2), readMemoryPressure: () => psi(14.2),
+    readMeminfo: () => meminfo(5.2), cgroupIo: slicePsi(14.2),
     minMemAvailableGb: () => cfg.gb, maxMemPressureAvg10: () => cfg.psi
   });
   h.letGo();
@@ -211,11 +213,11 @@ test('config thresholds are read at each request and override the defaults', lin
   cfg.gb = 4; cfg.psi = 12;
   const third = await h.broker.handle('a2', f2);
   assert.equal(third.status, 'deferred');
-  assert.match(third.reason, /PSI some avg10 14\.2 > 12/);
+  assert.match(third.reason, /unity\.slice pressure some avg10 14\.2 > 12/);
 });
 
 test('a threshold of 0 disables that signal', linuxOnly, async (t) => {
-  const h = harness(t, { readMeminfo: () => meminfo(0.5), readMemoryPressure: () => psi(99),
+  const h = harness(t, { readMeminfo: () => meminfo(0.5), cgroupIo: slicePsi(99),
     minMemAvailableGb: () => 0, maxMemPressureAvg10: () => 0 });
   h.letGo();
   h.letGo();
@@ -231,4 +233,80 @@ test('the two memory thresholds reach the broker from the live config', () => {
   assert.equal(deps.maxMemPressureAvg10(), 25);
   cfg = { ...cfg, unityMinMemAvailableGb: 8 };
   assert.equal(deps.minMemAvailableGb(), 8);
+});
+
+const MACHINE_PSI = () => pressure(80); // /proc/pressure/memory while one worker sat at its own limit; no longer read
+const WORKER = 'agents.slice/camp-agent-a1-100-200-3.scope';
+
+test('a worker scope at its own limit with plenty free does not hold Unity, whatever the machine-wide pressure reads', linuxOnly, async (t) => {
+  const cg = fakeCgroup();
+  cg.group(WORKER, { avg10: 80, gb: 8 });
+  const h = harness(t, { readMeminfo: () => meminfo(20), readMemoryPressure: MACHINE_PSI, cgroupIo: cg.io });
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).status, 'done');
+});
+
+test('pressure in unity.slice that comes only from a run at its own limit does not hold the next one', linuxOnly, async (t) => {
+  const cg = fakeCgroup();
+  cg.group('unity.slice', { avg10: 40, gb: 6, highGb: 12 });
+  cg.group('unity.slice/unity-broker-1-a.scope', { avg10: 45, gb: 4, highGb: 4 });
+  cg.group('unity.slice/unity-broker-2-b.scope', { avg10: 0, gb: 1, highGb: 4 });
+  const h = harness(t, { ...ample, cgroupIo: cg.io });
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).status, 'done');
+});
+
+test('unity.slice at its own limit, or a stalled run below its limit, still holds', linuxOnly, async (t) => {
+  for (const [sliceGb, scopeGb] of [[12, 4], [6, 2]]) {
+    const cg = fakeCgroup();
+    cg.group('unity.slice', { avg10: 40, gb: sliceGb, highGb: 12 });
+    cg.group('unity.slice/unity-broker-1-a.scope', { avg10: 45, gb: scopeGb, highGb: 4 });
+    const h = harness(t, { ...ample, cgroupIo: cg.io });
+    const out = await h.broker.handle('a1', h.request('a1', h.projects[0]));
+    assert.equal(out.status, 'deferred', `slice ${sliceGb} GB, run ${scopeGb} GB`);
+    assert.match(out.reason, /unity\.slice pressure some avg10 40\.0 > 10/);
+  }
+});
+
+const MINUTE_MS = 60_000;
+
+/** A worker at its limit running a test runner group of 3 processes beside its own shell. */
+function cappedWorker(avg = 60) {
+  const cg = fakeCgroup();
+  cg.group(WORKER, { avg10: avg, gb: 8 });
+  cg.proc(WORKER, 11, { pgrp: 11, gb: 0.5, cmd: 'claude --resume' });
+  for (const pid of [21, 22, 23]) cg.proc(WORKER, pid, { pgrp: 21, gb: 2, cmd: 'node --test test/a.test.cjs' });
+  return cg;
+}
+
+async function ticks(h, minutes) {
+  for (let i = 0; i < minutes; i++) { await h.broker.tick(); h.clock.now += MINUTE_MS; }
+}
+
+test('a worker that stays at its own limit is told once, with its largest process group', linuxOnly, async (t) => {
+  const cg = cappedWorker();
+  const h = harness(t, { ...ample, cgroupIo: cg.io });
+  await ticks(h, 4);
+  assert.deepEqual(h.notes, [], 'a few minutes at the limit is not yet worth a mail');
+  await ticks(h, 20);
+  assert.equal(h.notes.length, 1, JSON.stringify(h.notes));
+  assert.equal(h.notes[0].id, 'a1');
+  assert.match(h.notes[0].body, /8 GB/);
+  assert.match(h.notes[0].body, /node --test test\/a\.test\.cjs.*3 processes, 6\.0 GB/);
+  assert.equal(h.notes[0].body.includes('\n'), false, 'one line');
+});
+
+test('a scope that drops below its limit starts its count again, and the Boss gets no notice', linuxOnly, async (t) => {
+  const cg = cappedWorker();
+  const h = harness(t, { ...ample, cgroupIo: cg.io });
+  await ticks(h, 4);
+  cg.group(WORKER, { avg10: 0, gb: 3 });
+  await ticks(h, 1);
+  cg.group(WORKER, { avg10: 60, gb: 8 });
+  await ticks(h, 4);
+  assert.deepEqual(h.notes, []);
+
+  const boss = harness(t, { ...ample, cgroupIo: cappedWorker().io, bossId: () => 'a1' });
+  await ticks(boss, 20);
+  assert.deepEqual(boss.notes, []);
 });

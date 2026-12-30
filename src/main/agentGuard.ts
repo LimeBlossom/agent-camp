@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { enclosingRepo } from './gitDirs';
+import { disableFsmonitor } from './gitNoFsmonitor';
 
 export interface GuardContext {
   cwd: string | null;
@@ -471,6 +472,7 @@ const SAFE_PUSH_SHORT_FLAGS = new Set(['q', 'v', 'u', 'n', '4', '6']);
 function runGit(gitArgs: string[], args: string[]): string | null {
   const env = { ...process.env };
   for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT']) delete env[k];
+  disableFsmonitor(env);
   try {
     return execFileSync('git', [...gitArgs, ...args], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'ignore'] });
   } catch {

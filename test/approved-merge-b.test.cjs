@@ -263,8 +263,9 @@ test('target moved, the picked tests run in a child process: the answer returns 
   assert.equal(f.head(), moved, 'the target is untouched while the picked tests run');
   assert.equal(f.get().status, 'blocked', 'the card is not closed until the run ends');
 
-  assert.deepEqual(f.answer('good'), { assignee: null, boss: true });
-  assert.match(f.bossMail().at(-1).body, /busy/i, 'a second approve on the held repo goes to the Boss');
+  const mailed = f.bossMail().length;
+  assert.deepEqual(f.answer('good'), { assignee: null, boss: false });
+  assert.equal(f.bossMail().length, mailed, 'a second approve on the held repo mails nobody');
 
   await f.idle();
   assert.equal(f.get().status, 'done');

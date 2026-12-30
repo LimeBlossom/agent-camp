@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { removeTreeSync } from './removeTree';
+import { fenceHost } from './hostFence';
 
 type GitCmd = (cwd: string, args: string[]) => { status: number; stdout: string; stderr: string };
 
@@ -173,7 +174,8 @@ async function renderAsync(repo: string, sha: string, gitCmd: GitCmd): Promise<v
     symlinkSync(join(repo, 'node_modules'), join(tree, 'node_modules'));
     const script = join(dir, 'render.cjs');
     writeFileSync(script, RENDER_SCRIPT);
-    const run = await runAsync(process.execPath, [script, tree], { cwd: tree, env: renderChildEnv(process.env, dir) });
+    const fenced = fenceHost(process.execPath, [script, tree]);
+    const run = await runAsync(fenced.file, fenced.args, { cwd: tree, env: renderChildEnv(process.env, dir) });
     const total = run.status === 0 ? totalOf(run.stdout) : undefined;
     renderedCache.set(sha, total ?? UNRENDERABLE);
   } catch {
@@ -217,7 +219,8 @@ export function renderedPromptChars(repo: string, sha: string, gitCmd: GitCmd): 
     symlinkSync(join(repo, 'node_modules'), join(tree, 'node_modules'));
     const script = join(dir, 'render.cjs');
     writeFileSync(script, RENDER_SCRIPT);
-    const run = spawnSync(process.execPath, [script, tree], { cwd: tree, encoding: 'utf8', timeout: RENDER_TIMEOUT_MS, env: renderChildEnv(process.env, dir), maxBuffer: 1024 * 1024 });
+    const fenced = fenceHost(process.execPath, [script, tree]);
+    const run = spawnSync(fenced.file, fenced.args, { cwd: tree, encoding: 'utf8', timeout: RENDER_TIMEOUT_MS, env: renderChildEnv(process.env, dir), maxBuffer: 1024 * 1024 });
     const total = run.status === 0 ? totalOf(run.stdout) : undefined;
     renderedCache.set(sha, total ?? UNRENDERABLE);
     return total;

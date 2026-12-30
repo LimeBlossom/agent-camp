@@ -11,6 +11,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { removeTree, removeTreeSync } from './removeTree';
 import { auditWorktree, lastTouched, realLeftoverDeps, scanLeftovers, unityCheckouts, type Leftover, type LeftoverDeps, type ScanOptions } from './leftovers';
 import { gitDirsOf } from './gitDirs';
+import { idsInRename } from './agentRenameFiles';
+import { currentAgentId } from './agentRenames';
 import { agentsWithCwdUnder, openCardsReferencing, processCwdsUnder, realpathOrNull } from './worktreeCloseout';
 import { describeChanges, realChanges } from './unityNoise';
 import { scratchWaits, type ScratchWaits } from '../shared/scratchWaits';
@@ -274,7 +276,7 @@ async function removalBlockers(l: Leftover, o: ReclaimOptions, d: LeftoverDeps, 
     if (!block) why.push('git does not list it as a worktree');
     else if (/^locked\b/m.test(block)) why.push('it is locked');
   }
-  const audit = await auditWorktree(d, l.path, { agents: o.agents, tasks: o.tasks });
+  const audit = await auditWorktree(d, l.path, { agents: o.agents, tasks: o.tasks, hiveRoot: o.hiveRoot });
   why.push(...audit.issues);
   why.push(...unityWaitBlockers(l.path, o));
   why.push(...processesNaming(l.path).slice(0, 1).map(() => 'a process names it on its command line'));
@@ -588,7 +590,10 @@ export async function runScratchHolding(o: HoldingOptions, d: ReclaimDeps = real
 
   const today = new Date(o.nowMs).toISOString().slice(0, 10);
   const cutoff = o.nowMs - HOLD_IDLE_DAYS * DAY_MS;
+  const renaming = idsInRename(o.hiveRoot);
   for (const owner of o.agentIds) {
+    // Half of a renamed agent's files may lie under either id until its rename is finished or undone.
+    if (!renaming || renaming.has(owner)) continue;
     const own = join(o.scratchRoot, owner);
     for (const name of listDir(own)) {
       if (name.startsWith('.')) continue;
@@ -596,7 +601,7 @@ export async function runScratchHolding(o: HoldingOptions, d: ReclaimDeps = real
       try { if (lstatSync(p).isSymbolicLink()) continue; } catch { continue; }
       if (isProtected(p, o.cited)) { r.protected.push(p); continue; }
       if ((await d.findHit(p, cutoff)) !== 'none') continue;
-      if (inUse(p, o).length || openCardsReferencing(o.tasks ?? [], p).length) continue;
+      if (inUse(p, o).length || openCardsReferencing(o.tasks ?? [], p, o.hiveRoot).length) continue;
       const to = freeName(join(holding, today, owner, name));
       const sizeBytes = await d.leftover.sizeOf(p);
       if (!o.dryRun) {
@@ -689,8 +694,9 @@ function markdownFiles(root: string): string[] {
 
 /** Absolute scratch paths the vault's notes cite (in any spelling of the scratch root),
  *  braces expanded. Throws when a note or folder cannot be read. A bare agent folder or the root itself names the convention, not a
- *  thing to keep, and is skipped; so is anything climbing out with `..`. */
-export function vaultCitedScratchPaths(vaultRoots: string[], scratchRoot: string, agentIds: string[]): string[] {
+ *  thing to keep, and is skipped; so is anything climbing out with `..`. A path under a renamed agent's old folder
+ *  is returned where the file is now. */
+export function vaultCitedScratchPaths(vaultRoots: string[], scratchRoot: string, agentIds: string[], hiveRoot: string): string[] {
   const agents = new Set(agentIds);
   const out = new Set<string>();
   for (const root of vaultRoots) {
@@ -699,6 +705,7 @@ export function vaultCitedScratchPaths(vaultRoots: string[], scratchRoot: string
       if (!text.includes(SCRATCH_MARK)) continue;
       for (const rel of citedIn(text)) {
         const parts = rel.split('/').filter(Boolean);
+        if (parts.length) parts[0] = currentAgentId(hiveRoot, parts[0]);
         if (!parts.length || parts.includes('..') || (parts.length === 1 && agents.has(parts[0]))) continue;
         out.add(join(scratchRoot, ...parts));
       }

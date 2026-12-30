@@ -72,6 +72,7 @@ const ALLOWED = {
   'test/hive-seams-floor-unit.test.cjs': 1,
   'test/jsonl-follow.test.cjs': 1,
   'test/merge-review-by-model.test.cjs': 1,
+  'test/old-value-sweep.test.cjs': 2, // names in a sweep result, no read
   'test/palace-compact.test.cjs': 1,
   'test/session-dies-with-camp.electron.test.cjs': 1,
   'test/snip-4-context.test.cjs': 2,
@@ -79,6 +80,7 @@ const ALLOWED = {
   'test/standup-scan-off-main-2421.test.cjs': 1,
   'test/suite-flake-log.test.cjs': 2,
   'test/worker-context-measure.test.cjs': 3,
+  'test-support/agent-rename-floor.cjs': 1, // no hive runs there: the log is hand-written and the rename appends synchronously
 };
 
 function directReads(text) {

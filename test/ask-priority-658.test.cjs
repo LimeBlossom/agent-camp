@@ -127,19 +127,6 @@ test('score: combined, the worked example from the design', () => {
   assert.equal(askPriority(dog, dog.humanQA[0], [dog, due], NOW).score, 10 + 12 + 30);
 });
 
-test('breakdown is one line naming date, priority, merge and blocked count', () => {
-  const open = ask();
-  const c = card('a', { priority: 'high', humanQA: [open], deadline: '2027-01-05T18:00:00.000Z', approveAction: { q: open.q, askedAt: open.askedAt } });
-  const dep = { id: 'b', status: 'todo', dependsOn: ['a'] };
-  const r = askPriority(c, open, [c, dep], NOW);
-  assert.ok(!r.breakdown.includes('\n'));
-  assert.match(r.breakdown, /due Jan 5/);
-  assert.match(r.breakdown, /high/);
-  assert.match(r.breakdown, /merge/);
-  assert.match(r.breakdown, /blocks 2/);
-  assert.ok(!/due/.test(askPriority(card('a'), ask(), [card('a')], NOW).breakdown));
-});
-
 test('sortAsksByPriority: highest first, ties newest askedAt first, undated last, input untouched', () => {
   const t1 = card('t1', { humanQA: [ask('2026-12-01T00:00:00.000Z')] });
   const t2 = card('t2', { humanQA: [ask('2026-12-10T00:00:00.000Z')] });
@@ -171,14 +158,15 @@ const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { renderer, transpile } = require('../test-support/open-ask-answer-harness.cjs');
 
 const loadTab = new Function('exports', 'require', 'window', transpile(read('src/renderer/src/components/AskMeTab.tsx')));
-function mountTab(saved) {
+function mountTab(saved, tasks = []) {
   const storage = new Map(saved ? [['cth.askMeSort', saved]] : []);
   const window = {
     localStorage: {
       getItem: (k) => storage.get(k) ?? null,
       setItem: (k, v) => { storage.set(k, v); },
       removeItem: (k) => { storage.delete(k); }
-    }
+    },
+    cth: { hiveTasks: async () => ({ tasks }), hiveProjects: async () => [] }
   };
   const ui = renderer();
   const exports = {};
@@ -189,18 +177,18 @@ function mountTab(saved) {
       'react-i18next': { useTranslation: () => ({ t: (key) => key }) },
       './AskCode': { AskCode: 'AskCode' },
       './PixelBadge': { PixelBadge: 'PixelBadge' },
-      '@/store/store': { useStore: () => undefined },
+      '@/store/store': { useStore: (pick) => pick({ agents: [], restorableAgents: [] }) },
       '@/markdown/MarkdownPreview': { MarkdownPreview: 'MarkdownPreview' },
-      './TasksKanban': { openQuestion: () => null, waitsOnHuman: () => false },
+      './TasksKanban': { openQuestion: (t) => t.humanQA?.find((e) => !e.a), waitsOnHuman: (t) => !!t.humanQA?.some((e) => !e.a) },
       '@shared/askPriority': loadTs('src/shared/askPriority.ts'),
       '@shared/tasksFilter': tasksFilter,
       '@shared/difficulty': { shownDifficulty: () => null },
       '@shared/mergeAsk': { hasMergeAction: () => false },
-      '@shared/backlog': { backlogMailBody() {}, backlogPatch() {}, dependentsTree() {} },
+      '@shared/backlog': { backlogMailBody() {}, backlogPatch() {}, dependentsTree: () => [] },
       '@shared/cardNickname': { cardNickname: () => '' },
-      '@/markdown/mdLinks': { siblingRoots: () => [] },
+      '@/markdown/mdLinks': { siblingRoots: () => [], linkCardIds: (text) => text },
       '@/i18n/useDirection': { useRtl: () => false },
-      './cardFiles': { useCardFiles: () => ({}) },
+      './cardFiles': { useCardFiles: () => ({ rootsFor: () => [], openFile() {} }) },
       './OpenAskAnswer': { OpenAskAnswer: 'OpenAskAnswer' },
       './UnsentReplies': { UnsentReplies: 'UnsentReplies' },
       './CardRelations': { CardRelations: 'CardRelations' }
@@ -215,16 +203,16 @@ function* walk(node) {
   if (node && typeof node === 'object') { yield node; if (node.props) yield* walk(node.props.children); }
 }
 
-test('badge: the real AskPriorityBadge renders the score with the breakdown as its hover title', () => {
-  const { exports } = mountTab();
-  const c = card('a', { priority: 'high', deadline: inDays(3) });
-  const prio = askPriority(c, c.humanQA[0], [c], NOW);
-  const node = exports.AskPriorityBadge({ prio });
-  assert.equal(node.props.children, prio.score);
-  assert.ok(prio.score > 0);
-  assert.equal(node.props.title, prio.breakdown);
-  assert.match(prio.breakdown, /high/);
-  assert.match(prio.breakdown, /due/);
+test('desktop: each ask card shows its priority line without a click', async (t) => {
+  t.mock.method(global, 'setInterval', () => 0); // the tab's refresh timer would hold the run open
+  const c = card('a', { priority: 'high', title: 'Pick a name' });
+  const { exports, ui } = mountTab(undefined, [c]);
+  const tree = await ui.settle(() => exports.AskMeTab());
+  const lines = [...walk(tree)].filter((n) => n.type === exports.AskPriorityLine);
+  assert.equal(lines.length, 1);
+  const drawn = lines[0].type(lines[0].props);
+  assert.equal(drawn.props.children, askPriority(c, c.humanQA[0], [c], Date.now()).line);
+  assert.equal(drawn.props.title, undefined);
 });
 
 test('sort control: the real AskSortControl offers every sort and a click reports it', () => {

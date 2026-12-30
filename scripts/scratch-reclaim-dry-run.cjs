@@ -60,7 +60,7 @@ async function main() {
 
   // Same order as the standup (scanForStandup).
   at('reading vault citations');
-  const cited = vaultCitedScratchPaths(registered.filter((r) => fs.existsSync(path.join(r, '.obsidian'))), scratch, agentIds);
+  const cited = vaultCitedScratchPaths(registered.filter((r) => fs.existsSync(path.join(r, '.obsidian'))), scratch, agentIds, hiveDir);
   at('freeing Unity caches');
   const cachePass = await reclaimUnityCaches({ scratchRoot: scratch, extraRoots: sessionRoots, hiveRoot: hiveDir, agents, cited, dryRun: true, nowMs: Date.now(), waits: cacheWaits, log });
   const list = await scanLeftovers(roots, agentNames, { copiesSinceMs, tasks, agents, onPhase: at });

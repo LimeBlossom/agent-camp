@@ -280,7 +280,6 @@ export const PHONE_ONLY: Record<string, string> = {
   'restartNode.setRestart(false,null)': 'The desktop has it in the banner above every screen.',
   'feedbackCard/option Boss decides': 'The first row of the agent picker: feedbackCard.set picks.',
   'feedbackCard.api(/api/feedback/note)': 'Saves the note on leaving the field, as the desktop does: feedbackCard.set notes.',
-  'askCard.set prioOpen': 'Folds the priority reasons, which the desktop shows on hover.',
   'modelPicker.api(/api/agent-model)': 'The desktop has it in the Edit agent window.',
   'modelPicker.set ui': 'The desktop has it in the Edit agent window.',
   'modelPicker/option Switch to...': 'The desktop has it in the Edit agent window.',

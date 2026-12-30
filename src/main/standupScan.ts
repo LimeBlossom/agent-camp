@@ -64,7 +64,7 @@ export async function scanForStandup(input: StandupScanInput, log: (row: LogRow)
   let holding: HoldingReport | null = null;
   /** Null when the vault cannot be read; `step` is the part of the clean-up that then does not run. */
   const readCited = (step: string): string[] | null => {
-    try { return vaultCitedScratchPaths(obsidianVaults(registered), scratch, agentIds); } catch (e) {
+    try { return vaultCitedScratchPaths(obsidianVaults(registered), scratch, agentIds, hiveRoot); } catch (e) {
       skipped.push(`${step} skipped: the vault could not be read for cited paths (${String((e as Error).message ?? e)}).`);
       return null;
     }
@@ -83,7 +83,7 @@ export async function scanForStandup(input: StandupScanInput, log: (row: LogRow)
       skipped.push(`Unity cache clean-up failed: ${String((e as Error).message ?? e)}.`);
     }
     if (input.cachesOnly) return { head: headNow(), tail: null };
-    const list = await scanLeftovers(roots, agentNames, { copiesSinceMs, tasks, agents, onPhase: at });
+    const list = await scanLeftovers(roots, agentNames, { copiesSinceMs, tasks, agents, hiveRoot, onPhase: at });
     const nowMs = Date.now();
     at('removing finished worktrees');
     // Read again: a note written during a long scan may cite a path the steps below would remove.
@@ -98,7 +98,7 @@ export async function scanForStandup(input: StandupScanInput, log: (row: LogRow)
     let sessionSafe = 0;
     at('checking session worktrees');
     try {
-      const { others, sessions } = await splitSessionLeftovers(sessionRoots, rest, agentNames, { copiesSinceMs, tasks, agents });
+      const { others, sessions } = await splitSessionLeftovers(sessionRoots, rest, agentNames, { copiesSinceMs, tasks, agents, hiveRoot });
       rest = others;
       const file = join(hiveRoot, SESSION_WORKTREES_FILE);
       const report = formatSessionWorktrees(sessions, home, file, nowMs, waits.finishedMs);

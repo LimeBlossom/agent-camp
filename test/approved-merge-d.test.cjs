@@ -150,7 +150,7 @@ test('target moved, the second of three picked commits conflicts: the target is 
   assert.deepEqual(scratchTrees(repos.repo), [], 'the scratch worktree is removed');
 });
 
-test('an approve bounced off a busy repo records no Lime approval on a net-higher card', async (t) => {
+test('an approve on a busy repo records the Lime approval on a net-higher card and mails nobody', async (t) => {
   const repos = makeRepos(t);
   commit(repos.wt, 'test/feature.test.cjs', SLOW_TEST);
   const f = await floor(t, repos);
@@ -163,11 +163,12 @@ test('an approve bounced off a busy repo records no Lime approval on a net-highe
   const { limeApproval: _held, ...rest } = c;
   const higher = { ...TOKENS_FIELD, net: 'higher' };
   f.hive.writeTasks([c, { ...rest, id: 'd', tokens: higher, humanQA: [{ q: q2, askedAt: '2026-11-12T00:00:00Z', a: 'good', answeredAt: new Date().toISOString() }], approveAction: { ...c.approveAction, q: q2, tokensAtAsk: higher } }]);
-  assert.deepEqual(f.hive.routeHumanAnswer('d', q2, 'good'), { assignee: null, boss: true });
-  assert.match(f.bossMail().at(-1).body, /busy/i);
+  const mailed = f.bossMail().length;
+  assert.deepEqual(f.hive.routeHumanAnswer('d', q2, 'good'), { assignee: null, boss: false });
+  assert.equal(f.bossMail().length, mailed);
   const d = f.hive.tasks().tasks.find((x) => x.id === 'd');
-  assert.equal(d.tokens.limeApproval, undefined, 'the bounced approve does not stand as Lime approving a net-higher cost');
-  assert.equal(d.limeApproval, undefined, 'nor as an approval of the merge');
+  assert.ok(d.tokens.limeApproval, 'the yes stands for the net-higher cost, as on a free repo');
+  assert.equal(d.limeApproval?.head, c.approveAction.head, 'and as an approval of the merge');
   await f.idle();
 });
 

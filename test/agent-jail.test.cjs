@@ -13,6 +13,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 
 const { jailPlan, jailArgv, withJail, isJailed, JAIL_BWRAP } = loadTs('src/main/agentJail.ts');
+const { fenceHost } = loadTs('src/main/hostFence.ts');
 
 const ID = 'quaxly-test01';
 
@@ -101,15 +102,15 @@ test('argv order: read-only root first, writable binds, read-only overlays, hidd
   assert.deepEqual(a.slice(a.lastIndexOf('--')), ['--', '/usr/bin/agy', '-i', 'multi\nline']);
 });
 
-test('withJail wraps the resolved file in bwrap; no plan leaves it untouched', () => {
+test('withJail wraps the resolved file in bwrap; no plan gets the host fence', () => {
   const plan = { writable: [], readOnly: [], hidden: [], cwd: '/c' };
   const r = withJail('/usr/bin/agy', ['-i', 'x'], plan);
   assert.equal(r.file, JAIL_BWRAP);
   assert.deepEqual(r.args.slice(-4), ['--', '/usr/bin/agy', '-i', 'x']);
   const args = ['-i', 'x'];
   const n = withJail('/usr/bin/agy', args, undefined);
-  assert.equal(n.file, '/usr/bin/agy');
-  assert.equal(n.args, args);
+  assert.deepEqual(n, fenceHost('/usr/bin/agy', args));
+  assert.deepEqual([n.file, ...n.args].slice(-3), ['/usr/bin/agy', '-i', 'x']); // unwrapped inside a jail
 });
 
 test('config: sandboxedAgents unset jails nobody; it names agents one by one', () => {

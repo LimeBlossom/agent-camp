@@ -339,7 +339,7 @@ export interface HarnessConfig {
   unityMaxConcurrent?: number;
   /** Unity broker holds new runs below this MemAvailable in GB; 0 disables. Unset = 8. */
   unityMinMemAvailableGb?: number;
-  /** Unity broker holds new runs above this memory PSI some avg10; 0 disables. Unset = 10. */
+  /** Unity broker holds new runs above this unity.slice memory PSI some avg10; 0 disables. Unset = 10. */
   unityMaxMemPressureAvg10?: number;
   /** Minutes without log, console or Library activity before a Unity run is killed as hung; 0 disables. Unset = 15 (45 for -runTests). */
   unityStallMinutes?: number;

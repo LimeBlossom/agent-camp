@@ -63,6 +63,7 @@ export const HOST_CHANNELS: readonly string[] = [
   'hive:registry',
   'hive:reviewWaits',
   'hive:renameAgent',
+  'hive:cancelRename',
   'hive:setCodexSandbox',
   'hive:getWorkspace',
   'hive:setWorkspace',

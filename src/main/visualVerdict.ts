@@ -406,6 +406,20 @@ const UNDRAWN_PATHSPEC = [
   ':(exclude,glob)**/test/**', ':(exclude,glob)**/tests/**', ':(exclude,glob)**/Tests/**'
 ];
 
+/** The last commit at or before `tip` that changed a drawn file (UNDRAWN_PATHSPEC), with one such file. Walks first parents
+ *  and diffs a merge against the first, so a merge that brings in drawn files counts. 'none' when no commit ever drew;
+ *  null when git cannot say, which the caller refuses. */
+export function lastDrawnCommit(repo: string, tip: string, gitCmd?: VisualGitRunner): { sha: string; ms: number; file: string } | 'none' | null {
+  const res = runGit(repo, ['-c', 'core.quotepath=false', 'log', '-1', '--first-parent', '--diff-merges=first-parent',
+    '--no-renames', '--no-show-signature', '--name-only', '--format=%H %cI', tip, ...UNDRAWN_PATHSPEC], gitCmd);
+  if (!res.ok) return null;
+  if (!res.out) return 'none';
+  const [head, ...files] = res.out.split('\n').filter(Boolean);
+  const [sha, date] = head.split(' ');
+  const ms = Date.parse(date);
+  return Number.isFinite(ms) && files.length ? { sha, ms, file: files[0] } : null;
+}
+
 /** The card note for a carried PASS. */
 export function carriedPassNote(carry: VisualCarry): string {
   return `Snivy's visual PASS was carried from ${carry.from.slice(0, 7)} to ${carry.to.slice(0, 7)}: the drawn files are the ones judged, and the new base changed none of them.`;

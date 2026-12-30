@@ -116,6 +116,8 @@ export interface BootResumeDeps {
   /** Writes agents/<id>/handoff.md when it is missing, so the fresh session knows where things stood. */
   ensureHandoff(agentId: string, record: RestartResumeRow): Promise<void>;
   readLedger(): readonly LedgerRow[];
+  /** The id an agent has now, for the one a ledger row was written with. */
+  mapId?(id: string): string;
   setTimer(fn: () => void, ms: number): unknown;
   clearTimer(handle: unknown): void;
 }
@@ -197,7 +199,7 @@ export class BootResume {
   noteCostRow(row: LedgerRow): void {
     const r = this.resumed.get(row.agent_id);
     if (!r || r.costLogged || r.launchedAtMs == null || row.session_id !== r.record.sessionId || row.ts < r.launchedAtMs) return;
-    const rows = this.deps.readLedger().filter((x) => x.agent_id === row.agent_id);
+    const rows = this.deps.readLedger().filter((x) => (this.deps.mapId ? this.deps.mapId(x.agent_id) : x.agent_id) === row.agent_id);
     const split = firstTurnCache(rows.some((x) => x.ts === row.ts && x.session_id === row.session_id) ? rows : [...rows, row], row.session_id as string, r.launchedAtMs);
     if (!split || COUNTS.every((k) => split[k] === 0)) return;
     r.costLogged = true;

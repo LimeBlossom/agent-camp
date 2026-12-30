@@ -49,6 +49,8 @@ import { type CurrentStep, currentStep } from '../shared/cardSteps';
 import { formatAgentUsage7d } from '../shared/usageFormat';
 import { type ExhaustionMap, noteExhaustion, spentUntil } from './providerLimits';
 import { ledgerSummaryMarkdown, summarizeLedger } from './engineLedger';
+import { renameHold } from './agentRenameFiles';
+import { queuedRename } from './agentRenameRequest';
 import { type HarnessConfig, readConfig, writeConfig, configPath, setAgentTokenCap, setAgentAutoCompactAt, setContextLimit, ensureHarnessHome } from './config';
 import { expandTilde, listDir, readFileText, readFileBinary, writeFileText, statAbs } from './fs';
 import { isRepo, mainRepoRoot, getBranch, getStatus, getLog, getBranches, getAheadBehind, getDiff, getLogGraph, getCommitFiles, getFileAtRev, compareRefs, listWorktrees, checkoutRef } from './git';
@@ -494,18 +496,22 @@ export function installIpc(): void {
 
   // ─── IPC: hive (multi-agent coordination) ───────────────────────────────────
   ipcMain.handle('hive:registry', () => hive.registry());
-  ipcMain.handle('hive:renameAgent', (_evt, id: unknown, name: unknown) => {
-    if (typeof id !== 'string' || typeof name !== 'string') {
+  ipcMain.handle('hive:renameAgent', (_evt, id: unknown, name: unknown, character: unknown) => {
+    if (typeof id !== 'string' || typeof name !== 'string' || (character !== undefined && typeof character !== 'string')) {
       return { ok: false, error: 'Invalid rename request' };
     }
-    return hive.renameAgent(id, name);
+    return hive.renameAgent(id, name, character);
   });
+  ipcMain.handle('hive:cancelRename', (_evt, id: unknown) => (typeof id === 'string' && id ? hive.cancelRename(id) : { ok: false, error: 'Invalid rename request' }));
   ipcMain.handle('hive:setCodexSandbox', (_evt, id: unknown, level: unknown) => {
     if (typeof id !== 'string' || !id) return { ok: false, error: 'Invalid sandbox request' };
     return hive.setCodexSandbox(id, level);
   });
-  ipcMain.handle('hive:getWorkspace', (_evt, id: unknown) =>
-    typeof id === 'string' && id ? hive.workspaceOf(id) : null);
+  ipcMain.handle('hive:getWorkspace', (_evt, id: unknown) => {
+    const root = hive.root();
+    const ws = typeof id === 'string' && id ? hive.workspaceOf(id) : null;
+    return ws && root ? { ...ws, queuedRename: queuedRename(root, id as string) } : ws;
+  });
   ipcMain.handle('hive:setWorkspace', (evt, id: unknown, patch: unknown) => {
     if (isDesktopSender(evt.sender)) return { ok: false, error: 'Edit the workspace from the main window' };
     if (typeof id !== 'string' || !id || !patch || typeof patch !== 'object') return { ok: false, error: 'Invalid workspace request' };
@@ -741,6 +747,8 @@ export function installIpc(): void {
   ipcMain.handle('hive:setArchived', (_evt, id: unknown, archived: unknown) => {
     if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
     if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
+    const hold = archived === true ? renameHold(hive.root(), id) : null;
+    if (hold) return { ok: false, error: hold };
     // A stale renderer roster must not retire an agent that was unarchived or respawned since (card 5570).
     const verdict = archived === true
       ? ipcRetireVerdict(hive, id, { hasLivePty: [...ptyToAgent.values()].includes(id) })

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { inBuildPriority } from './agentScope';
+import { fenceHost } from './hostFence';
 import { campTempDir } from './campTempDir';
 import { removeTreeSync } from './removeTree';
 import { cardBase, cardRevs } from './cardRange';
@@ -199,9 +200,9 @@ function readTap(file: string): string {
   } finally { fs.closeSync(fd); }
 }
 
-/** Runs one command inside the live supervisor process: the node suite and a testCommand both go through it. The supervisor is the leader of its own process group (the caller
- *  starts it with setsid) and stays alive until it has killed that group, so the group id it signals always
- *  belongs to it: the numeric id is never used after its leader is gone. It enforces the timeout itself and
+/** Runs one command inside the live supervisor process: the node suite and a testCommand both go through it. The caller starts it with setsid, so its process group holds only this run
+ *  (led by the supervisor, or by the fence's bwrap when that is the fallback). It stays alive until it has killed
+ *  that group, and signals it as "my own group", never by a numeric id. It enforces the timeout itself and
  *  records the outcome in a status file the caller reads. */
 const SUPERVISOR_SOURCE = `'use strict';
 const { spawn } = require('node:child_process');
@@ -215,15 +216,15 @@ for (const k of ${JSON.stringify(STRIPPED_GIT_ENV_VARS)}) delete env[k];
 let timedOut = false;
 // Containment if this supervisor is killed without cleaning up: a watchdog in the same group holds the read end of
 // a pipe whose write end only this process has. EOF means we are gone; it then signals the group. The watchdog is a
-// live member of the group, so the kernel cannot reuse that group id for anything else while it signals.
-const dog = spawn(process.execPath, ['-e', "process.stdin.resume(); process.stdin.on('end', () => { try { process.kill(-Number(process.argv[1]), 'SIGKILL'); } catch {} process.exit(0); });", String(process.pid)], { stdio: ['pipe', 'ignore', 'ignore'] });
+// live member of the group and signals its own (pid 0): the leader is this process, or the fence's bwrap above it.
+const dog = spawn(process.execPath, ['-e', "process.stdin.resume(); process.stdin.on('end', () => { try { process.kill(0, 'SIGKILL'); } catch {} process.exit(0); });"], { stdio: ['pipe', 'ignore', 'ignore'] });
 dog.unref(); dog.stdin.unref();
 dog.on('error', () => {});
 const child = spawn(file, args, { cwd, env, stdio: ['ignore', out, out] });
 const finish = (status, signal) => {
   try { fs.writeFileSync(statusFile, JSON.stringify({ status, signal, timedOut }), { mode: 0o600 }); } catch {}
   // Last act: kill everything left in this process group, then the supervisor itself.
-  try { process.kill(-process.pid, 'SIGKILL'); } catch {}
+  try { process.kill(0, 'SIGKILL'); } catch {}
   process.exit(0);
 };
 const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, Number(timeoutMs));
@@ -283,7 +284,10 @@ function runSupervisor(launch: { file: string; args: string[] }, statusFile: str
   run: ReturnType<typeof spawnSync>;
   st?: { status?: number | null; signal?: string | null; timedOut?: boolean; error?: string };
 } {
-  const run = spawnSync(launch.file, launch.args,
+  // What runs here is the branch's own code. The supervisor goes behind the fence with it, so it stays the leader of a
+  // process group its command can still inspect.
+  const fenced = fenceHost(launch.file, launch.args);
+  const run = spawnSync(fenced.file, fenced.args,
     { cwd, env, stdio: 'ignore', detached: true, timeout: Math.min((timeoutSec + 15) * 1000, MAX_TIMER_MS), killSignal: 'SIGKILL' } as SpawnSyncOptions); // detached works in spawnSync but is missing from its typings
   try { return { run, st: JSON.parse(fs.readFileSync(statusFile, 'utf8')) }; } catch { return { run }; }
 }
@@ -477,9 +481,10 @@ function typecheckRunAsync(worktree: string): Promise<TypecheckOutcome> {
       resolve(classifyTypecheck({ ...end, timedOut, output: tail, durationMs: Date.now() - startedAt }));
     };
     const keep = (b: Buffer): void => { tail = (tail + b.toString('utf8')).slice(-OUTPUT_TAIL_CHARS); };
-    const run = inBuildPriority('sh', ['-c', 'npm run typecheck']);
     let child: ReturnType<typeof spawn>;
     try {
+      const low = inBuildPriority('sh', ['-c', 'npm run typecheck']);
+      const run = fenceHost(low.file, low.args);
       child = spawn(run.file, run.args, { cwd: worktree, env: cleanGitEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     } catch (e) {
       finish({ status: null, signal: null, error: e instanceof Error ? e.message : String(e) });

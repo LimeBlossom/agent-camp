@@ -1,7 +1,7 @@
 'use strict';
 // Stays real-disk and real-process: it scans the real test/ directory and runs nested node test processes to prove broker tests ignore host memory.
 // No Camp test's result may depend on this host's free memory. UnityBroker's start gate reads /proc/meminfo and
-// /proc/pressure/memory unless its deps supply readMeminfo and readMemoryPressure, and this box sits near the 8 GB
+// the memory cgroups unless its deps supply readMeminfo and cgroupIo, and this box sits near the 8 GB
 // default, so a broker test that leaves them out flips between pass and "memory is tight" from run to run.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -61,7 +61,7 @@ test('every test that builds a UnityBroker gives it a fixed memory reading', () 
   for (const f of brokerTestFiles()) {
     const src = fs.readFileSync(path.join(testDir, f), 'utf8');
     if (OWN_READINGS.has(f)) {
-      for (const dep of ['readMeminfo', 'readMemoryPressure']) {
+      for (const dep of ['readMeminfo', 'cgroupIo']) {
         if (!src.includes(dep)) offenders.push(`${f}: tests the gate but injects no ${dep}`);
       }
       continue;
@@ -84,11 +84,11 @@ test('withFixedMemory keeps a test\'s own readings and fills the rest', () => {
   const own = () => 'MemAvailable: 1 kB\n';
   const deps = withFixedMemory({ readMeminfo: own, log: () => {} });
   assert.equal(deps.readMeminfo, own);
-  assert.equal(typeof deps.readMemoryPressure, 'function');
+  assert.equal(typeof deps.cgroupIo.read, 'function');
   assert.equal(typeof deps.log, 'function');
   const filled = withFixedMemory({});
   assert.match(filled.readMeminfo(), /MemAvailable:\s+\d+ kB/);
-  assert.match(filled.readMemoryPressure(), /^some avg10=0\.00 /);
+  assert.throws(() => filled.cgroupIo.read('/proc/self/cgroup'), { code: 'ENOENT' });
 });
 
 // A child started inside node --test inherits NODE_TEST_CONTEXT and then reports to this runner instead of running.

@@ -1,5 +1,6 @@
 import { parsePhoneMarkdown, phoneMediaNode } from './phoneMarkdown';
 import { PHONE_ASK_PARTS } from './phoneAskParts';
+import { PHONE_PROJECT_SWITCHES } from './phoneProjectSwitches';
 import { DEFAULT_APP_TITLE } from '../shared/themePack';
 import { askSortOrDefault, compareByDate, ASK_SORTS, SORT_LABELS } from '../shared/tasksFilter';
 import { DAILY_REVIEW_KIND, DAILY_REVIEW_LABEL } from '../shared/cardOrigin';
@@ -96,8 +97,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
 .mochips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 .mochip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
 .mochip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-.prio-line { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
-.prio-badge { padding: 2px 10px; border: 1px solid var(--line); background: transparent; color: var(--ink2); font: 13px ui-monospace, monospace; min-width: 40px; min-height: 32px; }
+.prio-line { margin: 4px 0; overflow-wrap: anywhere; }
 .pchip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .err { color: var(--warn); font-size: 13px; margin-top: 4px; }
 .gate { text-align: center; padding: 48px 16px; }
@@ -707,48 +707,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
       done(r && r.ok ? '' : ((r && r.error) || 'Focus not changed'));
     }).catch(function () { done('Focus not changed'); });
   }
-  var switchesOpen = false;
-  function putProjectSwitches() {
-    var state = data.projectSwitches || null;
-    if (!state) return;
-    put('t:switches:' + JSON.stringify([state, errors.projectSwitches || '', switchesOpen]), function () { return projectSwitchesNode(state, errors.projectSwitches || ''); });
-  }
-  function projectSwitchesNode(state, err) {
-    var box = el('details', 'focusbox');
-    box.open = switchesOpen;
-    box.ontoggle = function () { switchesOpen = box.open; };
-    var on = state.projects.filter(function (p) { return state.off.indexOf(p) < 0; }).length;
-    var summary = state.holdAll ? 'Projects: none on' : on === state.projects.length ? 'Projects: all on' : 'Projects: ' + on + ' of ' + state.projects.length + ' on';
-    box.appendChild(el('summary', null, summary));
-    var all = el('button', 'tailbtn', 'All on');
-    all.onclick = function () { setProjectSwitch({ allOn: true }); };
-    box.appendChild(all);
-    state.projects.forEach(function (p) {
-      var row = el('div', 'row');
-      var label = el('label');
-      var sw = el('input');
-      sw.type = 'checkbox';
-      sw.setAttribute('role', 'switch');
-      sw.checked = !state.holdAll && state.off.indexOf(p) < 0;
-      sw.disabled = !!state.holdAll;
-      sw.onchange = function () { setProjectSwitch({ project: p, on: sw.checked }); };
-      label.appendChild(sw);
-      label.appendChild(el('span', null, ' ' + p));
-      var only = el('button', 'tailbtn', 'Only this one');
-      only.onclick = function () { setProjectSwitch({ only: p }); };
-      row.appendChild(label);
-      row.appendChild(only);
-      box.appendChild(row);
-    });
-    if (err || state.fault) box.appendChild(el('div', 'err', err || state.fault));
-    return box;
-  }
-  function setProjectSwitch(change) {
-    function done(err) { errors.projectSwitches = err; lastJson = ''; render(); refresh(); }
-    api('/api/project-switch', change).then(function (r) {
-      done(r && r.ok ? '' : ((r && r.error) || 'Switch not changed'));
-    }).catch(function () { done('Switch not changed'); });
-  }
+  ${PHONE_PROJECT_SWITCHES}
   function setRestart(on, kind) {
     api('/api/restart-pending', on ? { on: true, kind: kind } : { on: false }).then(function (r) {
       errors['restart'] = r && r.ok ? '' : ((r && r.error) || 'Not changed');
@@ -1033,10 +992,10 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
         return compareByDate(a.askedAt, b.askedAt, askSort);
       });
     shown.forEach(function (q) {
-      // The score moves with other cards and the clock. A rebuild would lose a pasted key, so it is written onto the reused node.
+      // The priority line moves with other cards and the clock. A rebuild would lose a pasted key, so it is written onto the reused node.
       var shape = Object.assign({}, q, { prio: !!q.prio });
       var node = put('a:' + JSON.stringify([shape, fmtWhen(q.askedAt), errors['ans:' + q.id + ':' + q.q] || '', errors['bl:' + q.id] || '', draftMoves]), function () { return askCard(q); });
-      if (q.prio) showPrio(node, q);
+      if (q.prio) node.prio.textContent = q.prio;
     });
   }
   // Which result row has an action box open: 'reply' | 'followup' | 'reopen', by cardId|at.
@@ -1147,16 +1106,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     head.appendChild(titleLink('name', q.id, q.title));
     if (q.difficulty) head.appendChild(el('span', 'muted', q.difficulty));
     c.appendChild(head);
-    if (q.prio) {
-      var badge = el('button', 'prio-badge');
-      var why = el('span', 'muted prio-why');
-      badge.onclick = function () { prioOpen[q.id] = !prioOpen[q.id]; render(); };
-      c.prio = { badge: badge, why: why };
-      var line = el('div', 'prio-line');
-      line.appendChild(badge);
-      line.appendChild(why);
-      c.appendChild(line);
-    }
+    if (q.prio) { c.prio = el('div', 'prio-line'); c.appendChild(c.prio); }
     if (q.assignee) c.appendChild(el('div', 'muted', q.assignee));
     (q.relations || []).forEach(function (line) { c.appendChild(el('div', 'muted', line)); });
     var asked = fmtWhen(q.askedAt);

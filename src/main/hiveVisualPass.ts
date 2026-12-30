@@ -24,6 +24,7 @@ import {
   visualVerdictRequest,
   depictsObject,
   sameTreeCommitMs,
+  lastDrawnCommit,
   type VisualImage,
   type VisualBlindHeard,
   blindAnswersPass,
@@ -90,8 +91,11 @@ export function voidVisualVerdict(this: HiveManager, cardId: string, cause: Visu
   return !!prior;
 }
 
+/** The earliest capture time a still may have, and what an older one is refused for. */
+type CaptureBound = { ms: number; since: string };
+
 /** The card and branch tip a visual verdict may be recorded on, or why not. */
-function visualVerdictTarget(hive: HiveManager, check: VisualVerdictRequest): { error: string } | { card: HiveTask; tip: string; commitMs: number } {
+function visualVerdictTarget(hive: HiveManager, check: VisualVerdictRequest): { error: string } | { card: HiveTask; tip: string; bound: CaptureBound } {
   const ledger = (hive.readLedger() ?? []) as HiveTask[];
   const card = ledger.find((c) => c?.id === check.id);
   if (!card) return { error: `no live card ${check.id}` };
@@ -104,14 +108,20 @@ function visualVerdictTarget(hive: HiveManager, check: VisualVerdictRequest): { 
   if (!tip.startsWith(check.head)) return { error: `head ${check.head.slice(0, 8)} does not match current branch tip ${tip.slice(0, 8)}` };
   const headMs = commitTimestampMs(repo, tip);
   if (headMs === null) return { error: `could not read commit timestamp for ${tip.slice(0, 8)} in ${repo}` };
-  // A commit remade with the same tree (e.g. a tests commit split out) shows the same files: the earliest such commit bounds the capture.
-  const sameTree = sameTreeCommitMs(repo, branch, tip, undefined, src?.target);
-  const commitMs = sameTree === null ? headMs : Math.min(headMs, sameTree);
-  return { card, tip, commitMs };
+  // Commits that draw nothing (tests, docs, rules, built outputs) leave a still showing the same picture: the last drawn change bounds.
+  const drawn = lastDrawnCommit(repo, tip);
+  if (drawn === null) return { error: `could not read the last drawn change under ${tip.slice(0, 8)} in ${repo}` };
+  const last = drawn === 'none' ? { sha: tip, ms: headMs, since: `head commit ${tip.slice(0, 8)}` }
+    : { ...drawn, since: `${drawn.sha.slice(0, 8)}, which changed ${drawn.file}` };
+  // A commit remade with the same tree (e.g. a tests commit split out) shows the same files: the earliest such commit bounds
+  // the capture. Asked of the drawn commit (amended under a later test commit) and of the tip (split into drawn and test).
+  const remade = [last.sha, tip].map((sha) => sameTreeCommitMs(repo, branch, sha, undefined, src?.target));
+  const ms = Math.min(last.ms, ...remade.filter((t): t is number => t !== null));
+  return { card, tip, bound: { ms, since: last.since } };
 }
 
-/** Hash an image the reviewer named. `notBefore` (the head commit) refuses a capture older than the code it shows. */
-function visualImage(imagePath: string, tip: string, notBefore?: number): { error: string } | VisualImage {
+/** Hash an image the reviewer named. `notBefore` refuses a capture older than the drawn files it shows. */
+function visualImage(imagePath: string, notBefore?: CaptureBound): { error: string } | VisualImage {
   let mtimeMs: number;
   try {
     const st = statSync(imagePath);
@@ -120,15 +130,15 @@ function visualImage(imagePath: string, tip: string, notBefore?: number): { erro
   } catch {
     return { error: `imagePath ${imagePath} cannot be read` };
   }
-  if (notBefore !== undefined && mtimeMs < notBefore) {
-    return { error: `image predates head commit ${tip.slice(0, 8)} (image mtime ${new Date(mtimeMs).toISOString()} < commit ${new Date(notBefore).toISOString()})` };
+  if (notBefore !== undefined && mtimeMs < notBefore.ms) {
+    return { error: `image predates ${notBefore.since} (image mtime ${new Date(mtimeMs).toISOString()} < commit ${new Date(notBefore.ms).toISOString()})` };
   }
   const imageSha256 = sha256File(imagePath);
   return imageSha256 ? { imagePath, imageSha256 } : { error: `failed to hash image ${imagePath}` };
 }
 
 /** Harness-owned visual verdict recording (card 650): validates visual-reviewer role, open card, exact current
- *  branch tip, image mtime >= commit timestamp (fail-closed on git/stat error), and stores SHA-256 on the card.
+ *  branch tip, image mtime >= the last drawn commit (fail-closed on git/stat error), and stores SHA-256 on the card.
  *  A PASS on art that depicts a thing also runs the blind naming (card 582), so it settles later: the returned promise. */
 export function applyVisualVerdictMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): Promise<void> | void {
   const check = visualVerdictRequest(body);
@@ -144,8 +154,8 @@ export function applyVisualVerdictMessage(this: HiveManager, sender: string, bod
   if (!isVisualReviewerRole(this.registry().agents[sender]?.role)) return settle('only a visual reviewer (e.g. Snivy) may record visual verdicts');
   const target = visualVerdictTarget(this, check);
   if ('error' in target) return settle(target.error);
-  const { card, tip, commitMs } = target;
-  const still = visualImage(check.imagePath, tip, commitMs);
+  const { card, tip, bound } = target;
+  const still = visualImage(check.imagePath, bound);
   if ('error' in still) return settle(still.error);
   // A PASS must rest on an image Lime's ask will read: the same check ask_lime runs, with its size-test exemption. A FAIL never reaches Lime.
   if (check.verdict === 'PASS') { const unreadable = imageReadabilityError(check.imagePath, check.question); if (unreadable) return settle(unreadable); }
@@ -158,14 +168,14 @@ export function applyVisualVerdictMessage(this: HiveManager, sender: string, bod
   };
   const save = (v: VisualVerdict): string | undefined => (this.patchTask(check.id, verdictPatch(this.readLedger() ?? [], check.id, v)) ? undefined : `card ${check.id} could not be saved`);
   if (object) {
-    const reference = visualImage(check.referenceImagePath, tip);
+    const reference = visualImage(check.referenceImagePath);
     if ('error' in reference) return settle(reference.error);
     if (reference.imageSha256 === still.imageSha256) return settle('the reference must be a different image from the judged one: a real photo or the approved concept');
     stored.reference = reference;
   }
   if (!object || check.verdict === 'FAIL') return settle(save(stored), stored);
 
-  const small = visualImage(check.blindImagePath, tip, commitMs);
+  const small = visualImage(check.blindImagePath, bound);
   if ('error' in small) return settle(small.error);
   if (small.imageSha256 === still.imageSha256) return settle('the blind image must be a different image from the judged one: the judged still can carry the title and labels');
   if (small.imageSha256 === stored.reference?.imageSha256) return settle('the reference must be a different image from the blind one');

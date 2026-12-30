@@ -8,6 +8,7 @@
  * and aggregates them into per-agent, per-engine token rows and formatted markdown tables.
  */
 
+import { currentAgentId } from './agentRenames';
 import { promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -158,14 +159,17 @@ export function ingestAgyUsage(
   };
 }
 
-function costRecord(l: Record<string, any>): UsageRecord | null {
+/** The id an agent has now, for the one a row was written with. */
+type MapId = (id: string) => string;
+
+function costRecord(l: Record<string, any>, mapId: MapId): UsageRecord | null {
   if (typeof l.agent_id !== 'string') return null;
   const input = num(l.input);
   const output = num(l.output);
   const cacheRead = num(l.cache_read);
   const cacheCreation = num(l.cache_creation);
   return {
-    agentId: l.agent_id,
+    agentId: mapId(l.agent_id),
     sessionId: typeof l.session_id === 'string' ? l.session_id : null,
     engine: 'claude',
     model: typeof l.model === 'string' ? l.model : null,
@@ -180,11 +184,11 @@ function costRecord(l: Record<string, any>): UsageRecord | null {
 const costKey = (r: UsageRecord): string => `${r.agentId}\0${r.sessionId ?? ''}`;
 
 /** Parse Claude cost-ledger.jsonl text into UsageRecords. */
-export function parseCostLedger(text: string): UsageRecord[] {
+export function parseCostLedger(text: string, mapId: MapId = (id) => id): UsageRecord[] {
   // Lines are cumulative samples, so the last one per session wins.
   const latest = new Map<string, UsageRecord>();
   for (const l of parseLines(text)) {
-    const r = costRecord(l);
+    const r = costRecord(l, mapId);
     if (r) latest.set(costKey(r), r);
   }
   return [...latest.values()];
@@ -262,10 +266,10 @@ class RolloutUsage {
 class CostSamples {
   private latest = new Map<string, { ts: number; record: UsageRecord }>();
   private readonly follower: JsonlFollower;
-  constructor(path: string) {
+  constructor(path: string, mapId: MapId) {
     this.follower = new JsonlFollower(path, ['"agent_id"'], (text) => {
       for (const line of parseLines(text)) {
-        const record = costRecord(line);
+        const record = costRecord(line, mapId);
         const ts = num(line.ts);
         if (record && ts >= (this.latest.get(costKey(record))?.ts ?? 0)) this.latest.set(costKey(record), { ts, record });
       }
@@ -349,7 +353,7 @@ export async function gatherUsageLedger(opts: GatherUsageOptions): Promise<Usage
   // the session cwd names the agent's workspace.
   for (const file of await recentRollouts(join(userCodexHome, 'sessions'))) {
     const agentId = hiveRoot ? await rolloutAgent(file) : null;
-    if (agentId) await addRollout(file, agentId);
+    if (agentId) await addRollout(file, currentAgentId(hiveRoot, agentId));
   }
 
   if (hiveRoot) {
@@ -364,10 +368,10 @@ export async function gatherUsageLedger(opts: GatherUsageOptions): Promise<Usage
       const db = join(agyHome, 'conversations', `${sessionId}.db`);
       if (!(await inWindow(db))) continue;
       const totals = readTotals(db);
-      if (totals) records.push(ingestAgyUsage(agentId, totals, { sessionId }));
+      if (totals) records.push(ingestAgyUsage(currentAgentId(hiveRoot, agentId), totals, { sessionId }));
     }
     const ledger = join(hiveRoot, 'cost-ledger.jsonl');
-    records.push(...await kept(costSamples, ledger, () => new CostSamples(ledger)).since(cutoff));
+    records.push(...await kept(costSamples, ledger, () => new CostSamples(ledger, (id) => currentAgentId(hiveRoot, id))).since(cutoff));
   }
   return summarizeUsageLedger({ records });
 }

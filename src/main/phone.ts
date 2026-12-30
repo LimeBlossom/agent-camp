@@ -407,11 +407,11 @@ export function phoneSnapshot(deps: PhoneDeps, build: string, view: TasksView = 
   const askOrder = sortAsksByPriority(waitingCards, tasks, nowMs, openQuestion).map((t) => t.id);
   const asks = waitingCards
     .flatMap((t) => {
-      const { score, breakdown } = askPriority(t, openQuestion(t), tasks, nowMs);
+      const { line: prio } = askPriority(t, openQuestion(t), tasks, nowMs);
       const relations = cardRelationLines(t, tasks);
       const difficulty = shownDifficulty(t);
       return openQuestions(t).map((e) => ({
-        id: t.id, title: t.title ?? '', assignee: t.assignee ?? '', project: realProject(deps, t), q: e.q as string, askedAt: e.askedAt, prio: { score, breakdown },
+        id: t.id, title: t.title ?? '', assignee: t.assignee ?? '', project: realProject(deps, t), q: e.q as string, askedAt: e.askedAt, prio,
         ...(typeof e.secret === 'string' ? { secret: e.secret } : {}),
         // A config ask's diff, which the question only summarises (an older ask already holds it).
         ...askCode(e),

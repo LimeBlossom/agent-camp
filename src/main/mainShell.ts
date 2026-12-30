@@ -7,6 +7,7 @@ import { relaunchElectron } from './campRelaunch';
 import { app, BrowserWindow, clipboard, nativeImage, dialog, globalShortcut, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, shell, webContents, ipcMain } from 'electron';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { applyQueuedRenames } from './agentRename';
 import { readConfig } from './config';
 import { PersistStore } from './db';
 import { RosterStore } from './roster';
@@ -45,6 +46,8 @@ export function installMainShell(): void {
     app.setAsDefaultProtocolClient('munderdifflin');
   }
   if (!app.requestSingleInstanceLock()) { setAllowQuit(true); app.quit(); return; }
+  // Before any store is read: a queued agent rename moves the files the stores load.
+  applyQueuedRenames(readConfig().harnessHome, app.getPath('userData'), join(__dirname, 'agentRenameCli.js'));
 
   const startCheck = createStartCheck();
   process.on('uncaughtException', (err) => { console.error('[main] uncaught exception:', err); startCheck.fail(err); });

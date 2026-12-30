@@ -20,7 +20,7 @@ import { doneTokensRefusal } from './doneTokens';
 import { noRepoCard } from './noRepoCard';
 import { isClaudeConfigFence } from './claudeConfigFence';import { fileHandledInbox } from './inboxFiling';
 import { gateResolutionsOf } from './gateResolution';
-import { holdGateLane, mergeLandingFor } from './hiveMerge';
+import { holdGateLane, mergeLandingFor, releaseRepo } from './hiveMerge';
 import { hiveScratchRoot } from './workspacePaths';
 import { isBossMailTarget } from './bossMail';
 import { answerHeldReceipt, clearHeldReceipt, symptomHoldSweep, heldTodoSweep, symptomPieceLanded, heldReadSince, inTodo, sendBackCount } from './symptomHold';
@@ -71,7 +71,7 @@ function removeMergedTrees(this: HiveManager, o: MergedWork, kind: string, id: s
   const agents = Object.entries(this.registry().agents ?? {}).map(([aid, a]) => ({ id: aid, cwd: a.cwd }));
   const cleanup = cleanupMergedWorktree({
     ...o, enabled: this.approvedMergeDeps.cleanup?.() === true,
-    scratchRoot: this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), tasks: ledger, agents, mainCopies: this.mainCopies
+    scratchRoot: this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), tasks: ledger, agents, hiveRoot: this.root(), mainCopies: this.mainCopies
   });
   this.appendLog({ kind, id, worktree: o.worktree, removed: cleanup.removed, reason: cleanup.reason, ...(canRetryCleanup(cleanup) ? { retry: true } : {}) });
   const root = this.root();
@@ -85,7 +85,7 @@ function removeMergedTrees(this: HiveManager, o: MergedWork, kind: string, id: s
   if (handoff) {
     const h = cleanupMergedWorktree({
       repo: o.repo, worktree: handoff.worktree, branch: handoff.branch, target: o.target, head: o.head, source: o.source, workerId: handoff.workerId,
-      enabled: true, handoff: true, scratchRoot, tasks: ledger, agents, mainCopies: this.mainCopies
+      enabled: true, handoff: true, scratchRoot, tasks: ledger, agents, hiveRoot: this.root(), mainCopies: this.mainCopies
     });
     this.appendLog({ kind: 'handoff-closeout', id, worktree: handoff.worktree, removed: h.removed, reason: h.reason, ...(h.comparing ? { retry: true } : {}) });
     if (h.comparing && root) {
@@ -112,7 +112,7 @@ export function retryInUseCleanups(this: HiveManager, nowMs: number): void {
   for (const o of retryPendingCleanups(root, nowMs, (p) => {
     // A reopened card voids the closeout decided for it: nothing is removed until it closes again.
     if (p.id && tasks.some((t) => { const c = t as Partial<HiveTask> | null; return c?.id === p.id && OPEN_STATUSES.has(String(c?.status)); })) return { removed: false, reason: `card ${p.id} is open`, inUse: true };
-    return cleanupMergedWorktree({ ...p, enabled, scratchRoot, tasks, agents, mainCopies: this.mainCopies });
+    return cleanupMergedWorktree({ ...p, enabled, scratchRoot, tasks, agents, hiveRoot: this.root(), mainCopies: this.mainCopies });
   })) {
     this.appendLog({ kind: 'merge-cleanup-retry', id: o.entry.id, worktree: o.entry.worktree, removed: o.result?.removed ?? false, reason: o.gaveUp ? 'gave up: still in use or being compared after the retry window' : o.result?.reason ?? '', ...(o.result && canRetryCleanup(o.result) ? { retry: true } : {}) });
     if (o.entry.id && o.result?.removed) pruneDoneCardBranches(this.cardRecord(o.entry.id) as unknown as Record<string, unknown> | null, { bases: this.ffRepoDeps().bases, log: (e) => this.appendLog(e) });
@@ -215,17 +215,16 @@ export function mergeReviewPassedOnDone(this: HiveManager, sender: string, msg: 
 /** A cherry-picked passed review: the repo is held while its tests run off the main thread; the outcome closes the card. */
 export function holdReviewPassedRun(this: HiveManager, cardId: string, rp: ReviewPassed, sender: string, done: Promise<ReviewPassedAttempt>): void {
   const fallback = (reason: string): void => this.appendLog({ kind: 'review-passed-fallback', id: cardId, branch: rp.branch, reviewedHead: rp.head, reason });
-  const settled = done
+  const settled: Promise<void> = done
     .catch((e): ReviewPassedAttempt => ({ kind: 'fallback', reason: `the scoped test run could not finish: ${e instanceof Error ? e.message : String(e)}` }))
-    .then((attempt) => {
-      this.approvedRuns.delete(rp.repo);
+    .then((attempt) => releaseRepo(this, rp.repo, settled, () => {
       try {
         if (attempt.kind === 'merged') this.finishReviewPassed(cardId, rp, sender, attempt);
         else if (attempt.kind === 'fallback') fallback(attempt.reason);
       } catch (e) {
         fallback(`settling the test run threw: ${e instanceof Error ? e.message : String(e)}`);
       }
-    });
+    }));
   this.approvedRuns.set(rp.repo, { cardId, settled });
 }
 
@@ -610,6 +609,15 @@ export function worktreeHead(this: HiveManager, worktree: string, branch?: strin
 
 
 
+/** The fields of a held done's own file that decide whether it owes a testsReady; none when the file cannot be read.
+ *  `subject` and `body` may name its branch. */
+function heldDoneChange(held: PieceHeldDone): { claudeChange?: unknown; subject?: string; body?: string } {
+  try {
+    const { claudeChange, subject, body } = JSON.parse(readFileSync(held.archived, 'utf8'));
+    return { claudeChange, subject, body };
+  } catch { return {}; }
+}
+
 /** Whether the piece a held done waits for is on the card now. */
 export function pieceLanded(this: HiveManager, held: PieceHeldDone, card: HiveTask, ledger: readonly unknown[]): boolean {
   const godId = this.registry().godId ?? 'god';
@@ -617,7 +625,11 @@ export function pieceLanded(this: HiveManager, held: PieceHeldDone, card: HiveTa
   const isBossTarget = (to: string): boolean => isBossMailTarget(to, godId);
   const engine = campToolEngine(this.registry().agents[held.from]?.provider);
   if (held.piece === 'tokens') return !doneTokensRefusal(held.from, probe, ledger, isBossTarget, [], engine);
-  if (held.piece === 'testsReady') return !doneTestsReadyRefusal(held.from, probe, ledger, isBossTarget, [], engine);
+  if (held.piece === 'testsReady') {
+    const file = heldDoneChange(held);
+    const repoBranch = (c: HiveTask): boolean => !!this.reviewMergeInfo(c, { ...file, from: held.from }).branch;
+    return !doneTestsReadyRefusal(held.from, probe, ledger, isBossTarget, [], engine, { ...file, repoBranch });
+  }
   if (held.piece === 'symptomCheck') return symptomPieceLanded.call(this, held, card);
   if (held.piece === 'ruleCheck') return rulePieceLanded.call(this, card);
   const worktree = card.testsReady?.worktree;
@@ -843,14 +855,22 @@ export function refuseDoneDuringBaseCheck(this: HiveManager, msg: HiveMessage, p
 
 /** A worker's done on a card with a tests step and no testsReady is refused back to the worker at once: the done is
  *  not routed to the Boss, the card is not parked, nothing merges. True when it refused the done. */
-export function refuseDoneWithoutTestsReady(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean {
+export function refuseDoneWithoutTestsReady(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean | 'pending' {
   const sender = msg.from;
   const reg = this.registry();
   if (sender === reg.godId || reg.agents[sender]?.isGod) return false;
   this.openLedgerBatch();
   const godId = reg.godId ?? 'god';
   const isBossTarget = (to: string): boolean => isBossMailTarget(to, godId);
-  const refusal = doneTestsReadyRefusal(sender, msg, this.ledgerBatch?.tasks ?? [], isBossTarget, this.wakeCardsForDone(sender, msg, writtenAtMs), campToolEngine(reg.agents[sender]?.provider));
+  // Only the ~/.claude excuse reads git, so no other done waits on a read here.
+  let pending = false;
+  const repoBranch = (card: HiveTask): boolean => {
+    let held = true;
+    pending = this.gitPends(writtenAtMs, () => { held = !!this.reviewMergeInfo(card, msg).branch; });
+    return held;
+  };
+  const refusal = doneTestsReadyRefusal(sender, msg, this.ledgerBatch?.tasks ?? [], isBossTarget, this.wakeCardsForDone(sender, msg, writtenAtMs), campToolEngine(reg.agents[sender]?.provider), { ...(partial as { claudeChange?: unknown }), repoBranch });
+  if (pending) return 'pending';
   if (!refusal) return false;
   this.appendLog({ kind: 'done-refused-tests-ready', from: sender, id: refusal.id, reason: refusal.reason });
   this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason: refusal.reason });

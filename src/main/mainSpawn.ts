@@ -27,6 +27,7 @@ import { worktreeRoot } from './worktreeRoot';
 import { projectBases } from './projects';
 import type { AgentMeta } from './hive';
 import { CardContextError } from './cardClone';
+import { renameHold } from './agentRenameFiles';
 import { providerKeyRef, backendKeyEnvFor, setBackendKey, BACKEND_KEY_ENV } from './backendKeys';
 import { CreditsOnlyNotices, type EngineEntry, isCreditsOnly, sameEngine, creditsOnlySpawnCheck, CreditsOnlyRouteError, creditsOnlyClaudeEnv } from './creditsOnly';
 import { bossPushScope } from './hooks';
@@ -780,6 +781,9 @@ export function bootAttachable(provider: AgentProvider, sessionId: string, cwd: 
 }
 
 export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<AgentSpawnResult> {
+  // A start under either id of a half-done rename, or under an old id, would make an empty agent folder.
+  const hold = opts.hive ? renameHold(hive.root(), opts.hive.id) : null;
+  if (hold) return { ok: false, error: `${opts.hive?.id} may not start: ${hold}` };
   // ── cwd INGESTION — expand `~` exactly once, here ───────────────────────────
   // This is the single door every agent spawn comes through (`pty:spawn` IPC and
   // the god-triggered ephemeral-worker watcher), so it is where a user-typed

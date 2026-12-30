@@ -3,7 +3,8 @@ import { screen, app, ipcMain, dialog, inHiveHost } from './electronBridge';
 import { newlyDoneSlackCards } from '../shared/doneArchiveRead';
 import { readFileSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { applyQueuedRenames } from './agentRename';
 import { readConfig } from './config';
 import type { HiveTask } from './hive';
 import { SlackWebhookServer, SlackReplyServer, postSlackReply } from './slack';
@@ -724,6 +725,8 @@ export function installSlack(): void {
     setAllowQuit(true);
     app.quit();
   } else {
+    // Before any store is read. The shell has done it before it starts a hive host.
+    if (!inHiveHost) applyQueuedRenames(readConfig().harnessHome, app.getPath('userData'), join(__dirname, 'agentRenameCli.js'));
     app.on('second-instance', (_evt, argv) => {
       if (mainWindow) {
         if (mainWindow.isMinimized()) mainWindow.restore();

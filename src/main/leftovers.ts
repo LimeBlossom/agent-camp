@@ -249,7 +249,7 @@ export async function auditWorktree(d: LeftoverDeps, path: string, opts: ScanOpt
   const procs = processCwdsUnder(path);
   if ('error' in procs) issues.push(procs.error);
   else if (procs.pids.length) issues.push(`process ${procs.pids.slice(0, 5).join(', ')} has its cwd in it`);
-  const cards = openCardsReferencing(opts.tasks ?? [], path);
+  const cards = openCardsReferencing(opts.tasks ?? [], path, opts.hiveRoot);
   if (cards.length) issues.push(`open card ${cards.join(', ')} references it`);
   const top = await d.git(path, IGNORED_DIRS_ARGS);
   if (top === null) issues.push('git could not list its ignored files');
@@ -275,6 +275,8 @@ export interface ScanOptions {
   only?(path: string): boolean;
   /** The ledger: an open card naming a merged tree keeps it out of the safe list. */
   tasks?: readonly unknown[];
+  /** The hive, whose rename record gives the paths a card used before an agent was renamed. */
+  hiveRoot?: string | null;
   /** Registered agents: one working in a merged tree keeps it out of the safe list. */
   agents?: Array<{ id: string; cwd?: string }>;
 }

@@ -4,6 +4,7 @@
  * Each check fails closed: anything it cannot read keeps the tree.
  */
 
+import { formerAgentIds } from './agentRenames';
 import { lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import { differingNow, type MainCopyMemory } from './mainCopies';
@@ -210,9 +211,16 @@ export function agentsWithCwdUnder(dir: string, agents: Array<{ id: string; cwd?
   }).map((a) => a.id);
 }
 
-/** Ids of todo/doing/blocked cards whose text names the tree (either spelling of its path). */
-export function openCardsReferencing(tasks: readonly unknown[], dir: string): string[] {
-  const needles = [...new Set([dir, realpathOrNull(dir) ?? dir])].map((p) => JSON.stringify(p).slice(1, -1));
+/** The spellings of `dir` from before its agent was renamed: a card may name it through any link to the scratch folder, so
+ *  each starts at the folder that holds the agents'. */
+function formerPaths(dir: string, hiveRoot: string | null | undefined): string[] {
+  const parts = dir.split(path.sep);
+  return parts.flatMap((part, i) => (i ? formerAgentIds(hiveRoot, part).map((old) => ['', parts[i - 1], old, ...parts.slice(i + 1)].join(path.sep)) : []));
+}
+
+/** Ids of todo/doing/blocked cards whose text names the tree (either spelling of its path, also as it was before a rename). */
+export function openCardsReferencing(tasks: readonly unknown[], dir: string, hiveRoot: string | null | undefined): string[] {
+  const needles = [...new Set([dir, realpathOrNull(dir) ?? dir, ...formerPaths(dir, hiveRoot)])].map((p) => JSON.stringify(p).slice(1, -1));
   const ids: string[] = [];
   for (const t of tasks) {
     if (!t || typeof t !== 'object') continue;

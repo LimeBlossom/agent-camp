@@ -15,7 +15,7 @@ import { createServer, type Server } from 'node:net';
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { Notification } from './electronBridge';
+import { app, Notification } from './electronBridge';
 import { type WebContents } from 'electron';
 import type { HiveManager } from './hive';
 import type { HarnessConfig } from './config';
@@ -42,6 +42,7 @@ import { protectedKeeperFiledCopies, verifiedKeeperOriginals } from './vaultKeep
 import { memoryWriteConflict } from './hiveSendReceipt';
 import { matchingLines } from './jsonlFollow';
 import { MEMORY_GUARD_ID, memoryInPlaceEditDeny, memoryWriteEnded, memoryWriteStarted } from './memoryGuard';
+import { IDENTITY_GUARD_ID, identityEditDeny } from './identityGuard';
 import { MempalaceUse } from './mempalaceUse';
 import { checkBossStopGuard } from './bossStopGuard';
 import { LostSendWatch, denyReasonFor } from './lostSend';
@@ -470,6 +471,20 @@ export class HookServer {
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
   }
 
+  /** PreToolUse deny for a hand edit of an agent's name, id or character (identityGuard.ts). For the Boss too, and
+   *  HIVE_GUARD_OVERRIDE does not lift it: a half-changed identity is what the rename exists to prevent. */
+  private identityDecisionFor(agentId: string, p: HookPayload): unknown {
+    const root = this.hive.root();
+    if (!root) return null;
+    let userData: string | null = null;
+    try { userData = app.getPath('userData'); } catch { /* no app outside Camp: config.json is not guarded */ }
+    const env = { HOME: homedir(), AGENT_ID: agentId, HIVE_ROOT: root, AGENT_DIR: join(root, 'agents', agentId) };
+    const reason = identityEditDeny({ hiveRoot: root, userData, tool: p.tool_name, input: p.tool_input, cwd: p.cwd ?? null, env });
+    if (!reason) return null;
+    this.hive.appendLog({ kind: 'guard-deny', agentId, tool: p.tool_name, reason, guard: IDENTITY_GUARD_ID });
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+  }
+
   /** The merge reviewer, always jailed (card 2932); test hives may lack the method. */
   private reviewerId(): string | undefined {
     return this.hive.reviewerId?.();
@@ -792,7 +807,7 @@ export class HookServer {
     // tools reach this same server through the cth-hook shim.
     if (event === 'PreToolUse' && !agentId) discardShimSaves(p.saved_output);
     if (event === 'PreToolUse' && agentId && actor) {
-      const denied = this.truncatedCommandDecisionFor(p) ?? this.bossAskToolDecisionFor(actor, p) ?? this.bossWebDecisionFor(actor, p) ?? this.bossTaskEditDecisionFor(actor, p) ?? this.guardDecision(actor, p) ?? this.jailShellDecisionFor(actor, p) ?? this.netDecisionFor(actor, p);
+      const denied = this.truncatedCommandDecisionFor(p) ?? this.bossAskToolDecisionFor(actor, p) ?? this.bossWebDecisionFor(actor, p) ?? this.bossTaskEditDecisionFor(actor, p) ?? this.identityDecisionFor(actor, p) ?? this.guardDecision(actor, p) ?? this.jailShellDecisionFor(actor, p) ?? this.netDecisionFor(actor, p);
       if (denied) { this.emit(actor, event, p); return denied; }
       const provider = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';
       if (provider !== 'claude' || this.hive.isGod(agentId)) discardShimSaves(p.saved_output);

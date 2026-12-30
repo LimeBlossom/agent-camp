@@ -1,7 +1,7 @@
 'use strict';
 
 // camp-phone-ask-priority-sort: the phone's ASK ME offers the desktop's Newest / Oldest / Priority sort,
-// orders and scores through src/shared/askPriority.ts, and shows the breakdown on a tap.
+// orders and scores through src/shared/askPriority.ts, and shows the priority line on each ask.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -46,7 +46,6 @@ const titleOf = (card) => card.all((n) => n.className && n.className.split(' ').
 /** A card's rows sit together, so the per-card order is the titles with repeats folded. */
 const order = (p) => cards(p).map(titleOf).filter((t, i, all) => all[i - 1] !== t);
 const sortBtn = (p, mode) => p.all('asort-btn').find((b) => b.dataset.sort === mode);
-const badges = (p) => p.all('prio-badge');
 
 test('the phone offers every ASK_SORTS entry', async () => {
   const p = await boot();
@@ -75,25 +74,16 @@ test('the Priority choice survives a reload', async () => {
   assert.deepEqual(order(again), desktopOrder());
 });
 
-test('each ask shows the desktop score, and a tap opens the breakdown', async () => {
+const lines = (card) => card.all((n) => n.className === 'prio-line').map((n) => n.textContent);
+
+test('each ask shows the desktop priority line without a tap', async () => {
   const p = await boot();
-  const card = cards(p).find((c) => titleOf(c) === 'Blocks two');
-  const badge = card.all((n) => n.className === 'prio-badge')[0];
-  const prio = prioOf('c-blk');
-  assert.equal(badge.textContent, String(prio.score));
-  const why = card.all((n) => n.className === 'muted prio-why')[0];
-  assert.equal(why.hidden, true);
-  badge.onclick();
-  assert.equal(why.hidden, false);
-  assert.equal(why.textContent, prio.breakdown);
-  assert.match(why.textContent, /blocks 3/);
-  // Another redraw of the list keeps it open.
-  sortBtn(p, 'priority').onclick();
-  const moved = cards(p).find((c) => titleOf(c) === 'Blocks two');
-  assert.equal(moved.all((n) => n.className === 'muted prio-why')[0].hidden, false);
-  moved.all((n) => n.className === 'prio-badge')[0].onclick();
-  assert.equal(moved.all((n) => n.className === 'muted prio-why')[0].hidden, true);
-  assert.equal(badges(p).length, 6);
+  const blocks = cards(p).find((c) => titleOf(c) === 'Blocks two');
+  assert.deepEqual(lines(blocks), [prioOf('c-blk').line]);
+  assert.match(lines(blocks)[0], /holds up 2 other cards/);
+  // Both asks of a card carry it.
+  assert.deepEqual(cards(p).filter((c) => titleOf(c) === 'Due soon').flatMap(lines), [prioOf('c-due').line, prioOf('c-due').line]);
+  assert.equal(p.all('prio-line').length, 6);
 });
 
 test('a score change keeps the ask node, so a pasted key survives the poll', async () => {
@@ -104,29 +94,13 @@ test('a score change keeps the ask node, so a pasted key survives the poll', asy
   const p = page([snap(before), snap(after)]);
   await tick(); await tick();
   p.tab('ask');
-  const badge = () => badges(p)[0];
+  const shown = () => p.all('prio-line')[0].textContent;
   const input = () => p.main.all((n) => n.tagName === 'INPUT')[0];
-  const oldScore = badge().textContent;
+  const old = shown();
   input().value = 'sk-pasted';
-  badge().onclick();
   await p.poll();
-  const now = askPriority(secret, openEntry(secret), after, Date.now());
-  assert.notEqual(String(now.score), oldScore);
+  const now = askPriority(secret, openEntry(secret), after, Date.now()).line;
+  assert.notEqual(now, old);
+  assert.equal(shown(), now);
   assert.equal(input().value, 'sk-pasted');
-  assert.equal(badge().textContent, String(now.score));
-  assert.match(badge().attrs['aria-label'], new RegExp(now.breakdown));
-  const why = p.all('prio-why')[0];
-  assert.equal(why.textContent, now.breakdown);
-  assert.equal(why.hidden, false);
-});
-
-test('a tap on one ask of a card opens and closes the breakdown on all of its rows', async () => {
-  const p = await boot();
-  const rows = () => cards(p).filter((c) => titleOf(c) === 'Due soon');
-  const hidden = () => rows().map((c) => c.all((n) => n.className === 'muted prio-why')[0].hidden);
-  const tap = (i) => rows()[i].all((n) => n.className === 'prio-badge')[0].onclick();
-  tap(0);
-  assert.deepEqual(hidden(), [false, false]);
-  tap(1);
-  assert.deepEqual(hidden(), [true, true]);
 });

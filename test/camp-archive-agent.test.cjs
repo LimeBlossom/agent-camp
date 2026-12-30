@@ -311,11 +311,13 @@ test('the setArchived handler sends agentUnarchived on false and agentArchived o
   const calls = [];
   let handler;
   const ipcMain = { handle: (_ch, fn) => { handler = fn; } };
-  const hive = { enabled: () => true, setArchived: (id, a) => calls.push([id, a]) };
+  const hive = { root: () => null, enabled: () => true, setArchived: (id, a) => calls.push([id, a]) };
+  const renameHold = (_root, id) => (id === 'moving' ? 'its rename is unfinished' : null);
   const liveWebContents = () => ({ send: (ch, p) => sent.push([ch, p]) });
   const js = ts.transpileModule(stmt, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const ipcRetireVerdict = (h, id) => { h.setArchived(id, true); return { ok: true }; };
-  new Function('ipcMain', 'hive', 'liveWebContents', 'ipcRetireVerdict', 'ptyToAgent', js)(ipcMain, hive, liveWebContents, ipcRetireVerdict, new Map());
+  new Function('ipcMain', 'hive', 'liveWebContents', 'ipcRetireVerdict', 'ptyToAgent', 'renameHold', js)(ipcMain, hive, liveWebContents, ipcRetireVerdict, new Map(), renameHold);
+  assert.deepEqual(handler({}, 'moving', true), { ok: false, error: 'its rename is unfinished' });
   assert.deepEqual(handler({}, 'a1', true), { ok: true });
   assert.deepEqual(handler({}, 'a1', false), { ok: true });
   assert.deepEqual(calls, [['a1', true], ['a1', false]]);

@@ -199,10 +199,11 @@ function retryAcceptClose(this: HiveManager, t: HiveTask): void {
 
 /** Card 658: lands every merge Lime approved that nothing in this process is landing. What the merge waited on lived in
  *  memory (reviewWaits, unrunnableReviews, approvedRuns), so after a restart the card is the only record of it. Runs at
- *  startup and on the credits job timer: a card behind a busy repo is taken by a later pass. */
+ *  startup, on the credits job timer and when a test run frees its repo (releaseRepo). Oldest approval first. */
 export function resumeApprovedMerges(this: HiveManager): void {
   const godId = this.registry().godId ?? 'god';
-  for (const { id } of [...this.reviewLedger()]) {
+  const approvedAt = (t: unknown): string => (t as HiveTask).limeApproval?.answeredAt ?? '';
+  for (const { id } of [...this.reviewLedger()].sort((a, b) => approvedAt(a).localeCompare(approvedAt(b)))) {
     // Read per card: the merge before this one wrote the ledger.
     const t = ledgerCard(this, id);
     const action = t?.approveAction;

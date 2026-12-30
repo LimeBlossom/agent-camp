@@ -1,4 +1,5 @@
 // Camp restart, wake modes and pool pass (split out of index.ts by card 4500)
+import { currentAgentId } from './agentRenames';
 import { agentSdkWorker } from './mainBrokers';
 import { HIVE_SCRATCH_NAME } from './strayFiles';
 import { hiveScratchRoot } from './workspacePaths';
@@ -747,7 +748,7 @@ export function costLedgerTail(): LedgerRow[] {
   const text = root ? readTailText(join(root, 'cost-ledger.jsonl'), BOOT_RESUME_LEDGER_TAIL_BYTES) ?? '' : '';
   const rows: LedgerRow[] = [];
   for (const line of text.split('\n')) {
-    try { const r = JSON.parse(line) as LedgerRow; if (r && typeof r.agent_id === 'string' && typeof r.ts === 'number') rows.push(r); } catch { /* partial first line */ }
+    try { const r = JSON.parse(line) as LedgerRow; if (r && typeof r.agent_id === 'string' && typeof r.ts === 'number') rows.push({ ...r, agent_id: currentAgentId(root, r.agent_id) }); } catch { /* partial first line */ }
   }
   return rows;
 }
@@ -1050,8 +1051,9 @@ export function wakeModeTasks(): NudgeCard[] {
   return tasks;
 }
 
-/** closingTime's wake mode, plus 'skip' while a worker closes for a new card first. */
-export function wakeModeFor(agentId: string): ReturnType<typeof closingTime.wakeMode> {
+/** closingTime's wake mode, plus 'skip' while a worker closes for a new card first. The pool pass passes
+ *  `forPoolClaim`: a worker with nothing to wake for is still free for another card. */
+export function wakeModeFor(agentId: string, forPoolClaim = false): ReturnType<typeof closingTime.wakeMode> {
   const mode = closingTime.wakeMode(agentId);
   if (mode === 'normal' && turnsHeld() && holdsDormantWake(restartPending.state(), {
     live: !!ptyForAgent(agentId),
@@ -1062,7 +1064,7 @@ export function wakeModeFor(agentId: string): ReturnType<typeof closingTime.wake
     live: !!ptyForAgent(agentId), hasMail: hive.wakingInbox(agentId).some(mailWakesAgent), cards: hive.offerCards(agentId, openCards(agentId, wakeModeTasks())).cards
   })) return 'skip';
   // All its open cards are of projects that are off, and no other mail waits.
-  if (mode === 'normal' && hive.heldOffCards(agentId).length && !hive.wakingInbox(agentId).some(mailWakesAgent) &&
+  if (!forPoolClaim && mode === 'normal' && hive.heldOffCards(agentId).length && !hive.wakingInbox(agentId).some(mailWakesAgent) &&
       !openCards(agentId, wakeModeTasks()).some((c) => !hive.heldOff(c))) return 'skip';
   const cardId = mode === 'normal' ? forCardOf(agentId)?.id : undefined;
   if (mode === 'normal' && crashTracker.held(agentId)) return 'skip';
@@ -1422,7 +1424,7 @@ export function runPoolPass(): void {
       const holdWhy = sdkReserveHeld ? 'reserve' as const : poolWorkerHoldWhy({
         agentOnHold: !!agent.onHold, paused: controlState.paused, halted: controlState.halted,
         autoDeliveryPaused: controlState.autoDeliveryPaused, breakerLevel: breaker.levelFor(id),
-        wakeMode: wakeModeFor(id), held: poolWakeRetry.isHeld(id)
+        wakeMode: wakeModeFor(id, true), held: poolWakeRetry.isHeld(id)
       });
       return [{
         id, role: agent.role, kinds: access.kinds, projects: access.projects,

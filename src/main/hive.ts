@@ -70,7 +70,6 @@ import { joinNote } from './taskPatch';
 import type { CardEngineBlock } from './taskPatchShared';
 import { loadMessageTemplate } from './messageTemplates';
 import { pruneApprovedScratch } from './approvedMerge';
-import { askedApproveAction } from '../shared/approveAsked';
 import { observeMemory } from './memoryGuard';
 import { retireSupersededAsks } from '../shared/taskLedger';
 import { runGtCoreCheck, runGtMergeSuite } from './gtMergeSuite';
@@ -145,6 +144,8 @@ export class HiveManager {
 
   /** The studioHookLimits setting, read at each spawn (studioHookLimits.ts checks it). */
   readStudioHookLimits: () => unknown = () => undefined;
+  /** The built agentRenameCli.js and Camp's data folder, for the hive-rename-agent script. */
+  renameCli: { script: string; userData: string } | null = null;
 
   mcpProbes = new McpProbeCache(() => { const r = this.root(); return r ? join(r, 'mcp-probe.json') : null; });
 
@@ -362,6 +363,7 @@ export class HiveManager {
   capabilitiesOf(...a: Parameters<typeof hiveSetup.capabilitiesOf>) { return hiveSetup.capabilitiesOf.call(this, ...a); }
   brokerAgent(...a: Parameters<typeof hiveSetup.brokerAgent>) { return hiveSetup.brokerAgent.call(this, ...a); }
   setWorkspace(...a: Parameters<typeof hiveSetup.setWorkspace>) { return hiveSetup.setWorkspace.call(this, ...a); }
+  cancelRename(...a: Parameters<typeof hiveSetup.cancelRename>) { return hiveSetup.cancelRename.call(this, ...a); }
   renameAgent(...a: Parameters<typeof hiveSetup.renameAgent>) { return hiveSetup.renameAgent.call(this, ...a); }
   recordSession(...a: Parameters<typeof hiveSetup.recordSession>) { return hiveSetup.recordSession.call(this, ...a); }
   lastSession(...a: Parameters<typeof hiveSetup.lastSession>) { return hiveSetup.lastSession.call(this, ...a); }
@@ -844,6 +846,8 @@ export class HiveManager {
 
     startRouter(...a: Parameters<typeof hiveEmit.startRouter>) { return hiveEmit.startRouter.call(this, ...a); }
   memoryObservedAt = 0;
+  identitiesObservedAt = 0;
+  observeAgentIdentities(...a: Parameters<typeof hiveEmit.observeAgentIdentities>) { return hiveEmit.observeAgentIdentities.call(this, ...a); }
     observeMemoryFiles(...a: Parameters<typeof hiveEmit.observeMemoryFiles>) { return hiveEmit.observeMemoryFiles.call(this, ...a); }
   /** Agent id -> the last observeMemoryFiles error logged for it, so a lasting fault is logged once. */
   memoryObserveFailed = new Map<string, string>();
@@ -1115,16 +1119,7 @@ export class HiveManager {
   tasks(...a: Parameters<typeof hiveRouting.tasks>) { return hiveRouting.tasks.call(this, ...a); }
   writeTasks(...a: Parameters<typeof hiveRouting.writeTasks>) { return hiveRouting.writeTasks.call(this, ...a); }
   mailRelatedChanges(...a: Parameters<typeof hiveRouting.mailRelatedChanges>) { return hiveRouting.mailRelatedChanges.call(this, ...a); }
-  /** Set while routeHumanAnswer runs on an approve whose asked repo is busy with another approved run (2127). */
-  approveBounced = false;
-  routeHumanAnswer(...a: Parameters<typeof hiveRework.routeHumanAnswer>) {
-    const [taskId, q] = a;
-    // An approve bounced off a repo busy with another approved run approves nothing; Lime approves again after it.
-    const task = (this.readLedger() ?? []).find((t) => !!t && typeof t === 'object' && (t as { id?: unknown }).id === taskId) as HiveTask | undefined;
-    const asked = askedApproveAction(task, q);
-    this.approveBounced = !!(asked && this.approvedRuns.has(asked.repo));
-    try { return hiveRework.routeHumanAnswer.call(this, ...a); } finally { this.approveBounced = false; }
-  }
+  routeHumanAnswer(...a: Parameters<typeof hiveRework.routeHumanAnswer>) { return hiveRework.routeHumanAnswer.call(this, ...a); }
   suiteFlakeSeen(...a: Parameters<typeof flakeCard.suiteFlakeSeen>) { return flakeCard.suiteFlakeSeen.call(this, ...a); }
   redBaselineSeen(...a: Parameters<typeof redBaselineCard.redBaselineSeen>) { return redBaselineCard.redBaselineSeen.call(this, ...a); }
   originSource(...a: Parameters<typeof flakeCard.originSource>) { return flakeCard.originSource.call(this, ...a); }
@@ -1177,13 +1172,7 @@ export class HiveManager {
    *  until each settles, so no other approved merge touches it meanwhile. */
   approvedRuns = new Map<string, { cardId: string; settled: Promise<void> }>();
   approvedRunsIdle(...a: Parameters<typeof hiveMerge.approvedRunsIdle>) { return hiveMerge.approvedRunsIdle.call(this, ...a); }
-  mergeApprovedCard(...a: Parameters<typeof hiveMerge.mergeApprovedCard>) {
-    const [task, action, answer] = a;
-    // 2127: a busy repo is checked before Lime's yes is recorded, so an approve bounced off it records nothing.
-    const busy = this.approvedRuns.get(action.repo);
-    if (busy) return hiveMerge.bounceOffBusyRepo(this, task, action, answer, busy.cardId);
-    return hiveMerge.mergeApprovedCard.call(this, ...a);
-  }
+  mergeApprovedCard(...a: Parameters<typeof hiveMerge.mergeApprovedCard>) { return hiveMerge.mergeApprovedCard.call(this, ...a); }
   mergeReviewLookup(...a: Parameters<typeof hiveMerge.mergeReviewLookup>) { return hiveMerge.mergeReviewLookup.call(this, ...a); }
 
   /** Approved merges waiting on a merge review, by card, with the head each waits for: a second approve of the same
@@ -1208,10 +1197,7 @@ export class HiveManager {
   pullInfraHoldOnDone(...a: Parameters<typeof hiveInfraHold.pullInfraHoldOnDone>) { return hiveInfraHold.pullInfraHoldOnDone.call(this, ...a); }
   sendBackForMergeReview(...a: Parameters<typeof hiveMerge.sendBackForMergeReview>) { return hiveMerge.sendBackForMergeReview.call(this, ...a); }
   holdApprovedRun(...a: Parameters<typeof hiveMerge.holdApprovedRun>) { return hiveMerge.holdApprovedRun.call(this, ...a); }
-  recordApprovalFromAnswer(...a: Parameters<typeof hiveMerge.recordApprovalFromAnswer>) {
-    if (this.approveBounced) return;
-    return hiveMerge.recordApprovalFromAnswer.call(this, ...a);
-  }
+  recordApprovalFromAnswer(...a: Parameters<typeof hiveMerge.recordApprovalFromAnswer>) { return hiveMerge.recordApprovalFromAnswer.call(this, ...a); }
   replayRecordedApprovals(...a: Parameters<typeof hiveMerge.replayRecordedApprovals>) { return hiveMerge.replayRecordedApprovals.call(this, ...a); }
   recordLimeApproval(...a: Parameters<typeof hiveMerge.recordLimeApproval>) { return hiveMerge.recordLimeApproval.call(this, ...a); }
   settleApprovedMerge(...a: Parameters<typeof hiveMerge.settleApprovedMerge>) { return hiveMerge.settleApprovedMerge.call(this, ...a); }

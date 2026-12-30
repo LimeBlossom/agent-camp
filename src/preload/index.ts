@@ -15,6 +15,7 @@ import type { AgentModelEntry } from '../shared/modelBalance';
 import type { ModelTiers, Tier } from '../shared/modelTiers';
 import type { PoolRoleSetting } from '../shared/poolRoles';
 import type { AgentMcp } from '../shared/agentMcp';
+import type { QueuedRename } from '../shared/agentRenameId';
 import type { LimitWaits } from '../shared/limitHold';
 import type { PoolIdleReport } from '../shared/poolIdle';
 import type { ClaudeLimits } from '../main/claudeLimits';
@@ -807,9 +808,12 @@ const api = {
   /** Persist a hire/job role to hive registry.json + identity.md (no respawn). */
   hivePatchAgentRole: (id: string, role: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:patchAgentRole', id, role),
-  /** Rename an agent's display name. Its id, hive directory, and PTY are unchanged. */
-  hiveRenameAgent: (id: string, name: string): Promise<{ ok: boolean; name?: string; error?: string }> =>
-    ipcRenderer.invoke('hive:renameAgent', id, name),
+  /** Rename an agent. A name that gives a new id comes back `queued`: the id, folders, name and character change together
+   *  at the next restart. Naming it back takes that away. */
+  hiveRenameAgent: (id: string, name: string, character?: string): Promise<{ ok: boolean; name?: string; queued?: boolean; newId?: string; error?: string }> =>
+    ipcRenderer.invoke('hive:renameAgent', id, name, character),
+  /** Takes a waiting rename back. Nothing waiting is fine. */
+  hiveCancelRename: (id: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('hive:cancelRename', id),
   /** Put an agent on hold (the human has them 1:1) or take it off. Held agents
    *  keep running; Michael is told to stop routing work to them. */
   hiveSetAgentHold: (id: string, hold: boolean): Promise<{ ok: boolean; onHold?: boolean; error?: string }> =>
@@ -1638,7 +1642,7 @@ const api = {
     entry: AgentModelEntry | null; quotaBlocked: boolean; reason: string; excluded: Array<{ entry: AgentModelEntry; reason: string }>
   } | null> => ipcRenderer.invoke('engine:chooseForAgent', req),
   /** The agent's main folder, extra writable folders and Unity broker flag (registry entry). */
-  getWorkspace: (id: string): Promise<{ cwd: string; extraDirs: string[]; unity: boolean; network: boolean; mcp: AgentMcp } | null> =>
+  getWorkspace: (id: string): Promise<{ cwd: string; extraDirs: string[]; unity: boolean; network: boolean; mcp: AgentMcp; queuedRename?: QueuedRename | null } | null> =>
     ipcRenderer.invoke('hive:getWorkspace', id),
   /** Saves a workspace edit; `cwd` only when the main folder changed. Applies on the next spawn. */
   setWorkspace: (id: string, patch: { cwd?: string; extraDirs: string[]; unity: boolean; mcp?: AgentMcp }): Promise<{ ok: boolean; cwd?: string; error?: string }> =>

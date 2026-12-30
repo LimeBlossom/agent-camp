@@ -166,6 +166,7 @@ export function installBoot(): void {
   hive.setFfMergeDeps({ localOnlyAgents: () => readConfig().localOnlyAgents ?? [], gtSuiteInertPaths: () => readConfig().gtSuiteInertPaths, gtGreenCarryMaxFiles: () => readConfig().gtGreenCarryMaxFiles, gateBuiltFiles: () => readConfig().gateBuiltFiles });
   // Card 3045: the router's merge evaluation and merge preflights run in this child entry, built beside index.js.
   setMergeEvalEntry(join(__dirname, 'mergeEvalChild.js'));
+  hive.renameCli = { script: join(__dirname, 'agentRenameCli.js'), userData: app.getPath('userData') };
   hive.setUserConfigHome(homedir());
   hive.readStudioHookLimits = () => readConfig().studioHookLimits;
   hive.blindVotesConfig = () => readConfig().visualBlindVotes;

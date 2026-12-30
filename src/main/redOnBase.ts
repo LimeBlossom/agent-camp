@@ -6,6 +6,7 @@ import { campTempDir } from './campTempDir';
 import { cardBaseAsync } from './cardRange';
 import { cleanGitEnv, suiteNode } from './suiteNode';
 import { removeWorktreeGuarded } from './worktreeGuard';
+import { fenceHost } from './hostFence';
 
 /** What the base run of a branch's new or changed tests showed. */
 export interface RedOnBaseResult {
@@ -89,6 +90,12 @@ export const exec = (file: string, args: string[], opts: { cwd: string; env: Nod
       resolve({ error, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
     });
   });
+/** A worker's test files with node --test, behind the host fence: they are not reviewed yet. */
+const testRun = (cwd: string, files: string[]) => {
+  const run = fenceHost(suiteNode(), ['--test', ...files]);
+  return exec(run.file, run.args, { cwd, env: runEnv(), timeout: RUN_TIMEOUT_MS });
+};
+
 export const git = async (cwd: string, args: string[]) => {
   const r = await exec('git', ['-C', cwd, ...args], { cwd, env: cleanGitEnv() });
   return { ok: r.error === null, stdout: r.stdout };
@@ -98,7 +105,7 @@ const unrunnable = (run: Exec) => run.error !== null && !run.error.killed && typ
 
 /** One node --test run of `files` in `cwd`: 'fail' (a test failed or the run timed out), 'pass', or null when it could not start. */
 async function runTests(cwd: string, files: string[]): Promise<'pass' | 'fail' | null> {
-  const run = await exec(suiteNode(), ['--test', ...files], { cwd, env: runEnv(), timeout: RUN_TIMEOUT_MS });
+  const run = await testRun(cwd, files);
   if (unrunnable(run)) return null;
   return run.error === null ? 'pass' : 'fail';
 }
@@ -150,7 +157,7 @@ async function runDetached(worktree: string, at: string, files: string[], kind: 
     // No new or changed tests (a test-fix diff that only deletes the stale test): nothing to run, so not red.
     if (!files.length) return { red: false, output: '', ...(oldRed === undefined ? {} : { oldRed }) };
     if (filesFrom && !(await git(wt, ['checkout', filesFrom, '--', ...files])).ok) return null;
-    const run = await exec(suiteNode(), ['--test', ...files], { cwd: wt, env: runEnv(), timeout: RUN_TIMEOUT_MS });
+    const run = await testRun(wt, files);
     // A timeout is red (the run did not pass); a spawn failure (no string-free exit code) means the check cannot run.
     if (unrunnable(run)) return null;
     return { red: run.error !== null, output: `${run.stdout}${run.stderr}`.slice(-OUTPUT_TAIL_CHARS), ...(oldRed === undefined ? {} : { oldRed }) };

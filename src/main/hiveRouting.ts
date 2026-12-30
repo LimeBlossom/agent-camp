@@ -1,5 +1,6 @@
 // HiveManager: message routing (normalize, routeMessage, drainOutboxes, drop notices, writeTasks).
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
+import { currentAgentId } from './agentRenames';
 import { parseOwedQuestion } from '../shared/owedQuestion';
 import { recordDoneQuestion } from './owedAsk';
 import { closeOnVerdict } from './hiveVerdictOnly';
@@ -339,7 +340,8 @@ export function routeMessage(this: HiveManager, msg: HiveMessage, meta?: { doneA
   const handledByHarness = route === 'handled';
   const lane = route === 'handled' ? 'decider' : route;
   const bossTarget = bossLaneTarget(lane, godId, this.dispatcherId());
-  const resolveTo = (to: string): string => (bossBound ? bossTarget : isBossMailAlias(to) ? godId : to);
+  // A reply to mail from before a rename names the old id.
+  const resolveTo = (to: string): string => (bossBound ? bossTarget : isBossMailAlias(to) ? godId : reg.agents[to] ? to : currentAgentId(this.root(), to));
   const live = this.liveAgentSource?.();
   const targets = msg.to === 'broadcast'
     // Fan-out reaches agents with a live session only, plus dormant ones when the
@@ -975,7 +977,9 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     if (this.refuseDoneWithReworkUnread(msg, partial, full, archived)) { refused(msg); continue; }
     this.markLandedDone(msg, writtenAtMs);
     if (this.refuseDoneDuringBaseCheck(msg, partial, full, archived)) { refused(msg); continue; }
-    if (this.refuseDoneWithoutTestsReady(msg, partial, writtenAtMs, full, archived)) { refused(msg); continue; }
+    const testsReadyRefused = this.refuseDoneWithoutTestsReady(msg, partial, writtenAtMs, full, archived);
+    if (testsReadyRefused === 'pending') { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
+    if (testsReadyRefused) { refused(msg); continue; }
     // Card 930: a fix card's done is held until its symptom check proves the fix at the branch head.
     if (refuseDoneWithoutSymptomCheck.call(this, msg, partial, writtenAtMs, full, archived)) { refused(msg); continue; }
     let testsStep = false as boolean | 'held';

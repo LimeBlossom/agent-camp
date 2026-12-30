@@ -269,7 +269,8 @@ interface State extends AnswerDraftSlice {
   syncDescriptionsFromRoles: (roles: Record<string, string>) => void;
   /** Persist a display-name change to both the hive registry and renderer roster.
    *  The agent id and all id-derived paths remain unchanged. */
-  renameAgent: (id: string, name: string) => Promise<{ ok: boolean; error?: string }>;
+  /** `queued`: the name gives a new id, so everything changes together at the next restart. */
+  renameAgent: (id: string, name: string, character?: string) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
   setAgentNote: (id: string, note: string) => void;
   pushFeed: (id: string, line: string) => void;
   addAgent: (agent: Agent) => void;
@@ -826,10 +827,11 @@ export const useStore = create<State>((set, get) => ({
       if (restorableAgents !== s.restorableAgents) persistRestorable(restorableAgents);
       return { agents, archivedAgents, restorableAgents };
     }),
-  renameAgent: async (id, name) => {
+  renameAgent: async (id, name, character) => {
     try {
-      const result = await window.cth.hiveRenameAgent(id, name);
+      const result = await window.cth.hiveRenameAgent(id, name, character);
       if (!result.ok || !result.name) return { ok: false, error: result.error ?? 'Could not rename agent' };
+      if (result.queued) return { ok: true, queued: true };
       const nextName = result.name;
 
       set((s) => {

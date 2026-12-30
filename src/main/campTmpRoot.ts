@@ -4,6 +4,8 @@
 import { accessSync, constants, mkdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { chooseCampTmpRoot } from './campTmpChoice';
+// Here because this module is already first in every entry: no git may start before it.
+import './gitNoFsmonitor';
 
 export { chooseCampTmpRoot };
 

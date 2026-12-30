@@ -3,7 +3,7 @@ import { isComposingKey } from '@shared/imeGuard';
 
 export interface AgentNameEditorProps {
   name: string;
-  onCommit: (name: string) => Promise<{ ok: boolean; error?: string }>;
+  onCommit: (name: string) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
   /** Cards render names in their established all-caps display style. */
   uppercase?: boolean;
   fontSize?: number | string;
@@ -22,12 +22,15 @@ export function AgentNameEditor({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
   const [error, setError] = useState<string>();
+  /** A name asked for here that waits for the next restart. */
+  const [waiting, setWaiting] = useState<string>();
   const committing = useRef(false);
   const cancelling = useRef(false);
 
   useEffect(() => {
     if (!editing) setDraft(name);
   }, [editing, name]);
+  useEffect(() => setWaiting(undefined), [name]);
 
   const beginEditing = () => {
     setDraft(name);
@@ -51,7 +54,7 @@ export function AgentNameEditor({
     setError(undefined);
     try {
       const result = await onCommit(nextName);
-      if (result.ok) setEditing(false);
+      if (result.ok) { setWaiting(result.queued ? nextName : undefined); setEditing(false); }
       else setError(result.error ?? 'Could not rename agent');
     } catch (commitError) {
       setError(commitError instanceof Error ? commitError.message : 'Could not rename agent');
@@ -60,6 +63,7 @@ export function AgentNameEditor({
     }
   };
 
+  const shown = waiting ? `${name} → ${waiting}` : name;
   if (editing) {
     return (
       <input
@@ -104,13 +108,13 @@ export function AgentNameEditor({
       <span
         data-agent-name={markName ? '1' : undefined}
         onDoubleClick={(event) => { event.stopPropagation(); beginEditing(); }}
-        title={`${name} — double-click to rename`}
+        title={waiting ? `Renames to ${waiting} at next restart` : `${name} — double-click to rename`}
         style={{
           fontFamily: 'var(--cth-font-display)', fontSize,
           color: 'var(--cth-ink-900)',
           minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'
         }}
-      >{uppercase ? name.toUpperCase() : name}</span>
+      >{uppercase ? shown.toUpperCase() : shown}</span>
       <button
         type="button"
         draggable={false}

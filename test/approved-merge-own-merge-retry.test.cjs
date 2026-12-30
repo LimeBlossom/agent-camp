@@ -79,9 +79,9 @@ test('the infra-hold retry: a merge commit the gate recorded as its own resoluti
   assert.equal(hold(f), undefined);
 });
 
-// ---- The mail of a merge bounced off a busy repo ----
+// ---- A merge that meets a busy repo ----
 
-test('a recorded approval bounced off a busy repo lands when the run settles, and the mail says so', async (t) => {
+test('a recorded approval behind a busy repo waits without mail and lands when the run settles', async (t) => {
   const repos = makeRepos(t);
   const waiting = await approvedAndWaiting(t, repos);
   const f = await restart(waiting, repos, allClean());
@@ -89,22 +89,9 @@ test('a recorded approval bounced off a busy repo lands when the run settles, an
   f.hive.approvedMergeTries.add(`c@${approveAction.head}`);
   f.hive.approvedRuns.set(repos.repo, { cardId: 'other', settled: Promise.resolve() });
   f.hive.mergeApprovedCard(f.get(), approveAction, 'good');
-  assert.match(f.bossMail().at(-1).body, /busy.*it merges once that run settles/);
+  assert.deepEqual(f.bossMail().filter((m) => /busy|approve again/.test(m.body)), []);
   f.hive.approvedRuns.clear();
   f.hive.resumeApprovedMerges();
   await f.idle();
   assert.equal(f.head(), tipOf(repos));
-});
-
-test('a first approve bounced off a busy repo records nothing, and the mail asks for it again', async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  const before = f.head();
-  f.hive.approvedRuns.set(repos.repo, { cardId: 'other', settled: Promise.resolve() });
-  f.answer('good');
-  assert.match(f.bossMail().at(-1).body, /busy.*approve again once that run settles/);
-  f.hive.approvedRuns.clear();
-  f.hive.resumeApprovedMerges();
-  await f.idle();
-  assert.equal(f.head(), before);
 });

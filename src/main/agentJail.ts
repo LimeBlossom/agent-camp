@@ -21,6 +21,7 @@ import { basename, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { liveClaudeGitDirs } from './claudeConfigFence';
 import { gitDirsOf } from './gitDirs';
 import { projectJailedEnv } from './projects';
+import { fenceHost, presentCovers } from './hostFence';
 import { installUnityRefusal, unityMasks, type JailMask } from './jailUnity';
 import { LOCAL_LOOPBACK_PORT } from './localEngine';
 import { VAULT_KEEPER_ROLE } from '../shared/vaultKeeperRole';
@@ -668,6 +669,8 @@ function bwrapArgs(plan: JailPlan, command: string[]): string[] {
     ...(plan.baseRefsReadOnly ?? []).flatMap((d) => ['--ro-bind', d, d]),
     ...(plan.baseRefOwn ?? []).flatMap((d) => ['--bind', d, d]),
     ...plan.hidden.flatMap((d) => ['--tmpfs', d]),
+    // /run is hidden above; the folders of control sockets kept elsewhere (incus, lxd) are covered too.
+    ...presentCovers(undefined, []).filter((c) => c.dir !== '/run').flatMap((c) => ['--tmpfs', c.dir]),
     ...(plan.reveal ?? []).flatMap((d) => ['--bind', d, d]),
     ...(net?.privateRelay ? ['--tmpfs', dirname(net.dir)] : []),
     ...(net ? ['--ro-bind', net.dir, net.dir, '--unshare-net'] : []),
@@ -686,9 +689,10 @@ function bwrapArgs(plan: JailPlan, command: string[]): string[] {
   ];
 }
 
-/** Rewrite (file, args) to run inside the jail; unchanged without a plan. */
+/** Rewrite (file, args) to run inside the jail; without a plan, behind the host fence (hostFence.ts).
+ *  Every agent spawn goes through here, so none reaches a host control socket. */
 export function withJail(file: string, args: string[], plan: JailPlan | undefined, bwrap = JAIL_BWRAP): { file: string; args: string[] } {
-  if (!plan) return { file, args };
+  if (!plan) return fenceHost(file, args);
   return { file: bwrap, args: bwrapArgs(plan, [file, ...args]) };
 }
 
