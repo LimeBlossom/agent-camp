@@ -10,7 +10,7 @@
  */
 import { BrowserWindow, desktopCapturer, ipcMain, nativeImage, screen, type NativeImage, type WebContents } from 'electron';
 import { execFile } from 'node:child_process';
-import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { loadRendererView } from './campRenderer';
 import { brandTitle } from './themePacks';
@@ -71,10 +71,10 @@ const toSnipDisplay = (d: Electron.Display): SnipDisplay => ({ id: d.id, bounds:
 const slice = (whole: NativeImage, displays: SnipDisplay[]): Map<number, NativeImage> =>
   new Map(displaySlices(whole.getSize(), displays).map(({ displayId, crop }) => [displayId, whole.crop(crop)]));
 
-/** The X11 root window through ImageMagick: the whole virtual desktop at device pixels, in one shot. */
-async function captureRoot(displays: SnipDisplay[]): Promise<Map<number, NativeImage>> {
+/** The X11 root window through ImageMagick: the whole virtual desktop at device pixels, in one shot. `frame` is a file already holding that capture. */
+async function captureRoot(displays: SnipDisplay[], frame?: string): Promise<Map<number, NativeImage>> {
   const size = virtualDesktopSize(displays);
-  const raw = await runBuffer('import', ['-silent', '-window', 'root', '-depth', '8', 'bgra:-']);
+  const raw = frame && existsSync(frame) ? readFileSync(frame) : await runBuffer('import', ['-silent', '-window', 'root', '-depth', '8', 'bgra:-']);
   if (raw.length !== size.width * size.height * BGRA) {
     throw new Error(`root capture is ${raw.length} bytes, expected ${size.width}x${size.height}`);
   }
@@ -102,9 +102,9 @@ async function captureChromium(displays: SnipDisplay[]): Promise<Map<number, Nat
   return slice(got.width === size.width && got.height === size.height ? whole : whole.resize(size), displays);
 }
 
-async function captureDisplays(displays: SnipDisplay[], log: (line: string) => void): Promise<Map<number, NativeImage>> {
+async function captureDisplays(displays: SnipDisplay[], log: (line: string) => void, frame?: string): Promise<Map<number, NativeImage>> {
   try {
-    return await captureRoot(displays);
+    return await captureRoot(displays, frame);
   } catch (e) {
     log(`snip: ImageMagick root capture failed (${(e as Error).message}); using desktopCapturer`);
     return captureChromium(displays);
@@ -114,7 +114,7 @@ async function captureDisplays(displays: SnipDisplay[], log: (line: string) => v
 interface Overlay { win: BrowserWindow; display: SnipDisplay; frame: NativeImage; backdrop: string }
 interface NoteWindow { win: BrowserWindow; image: string; app: string }
 
-export interface SnipWindowsOptions { rendererUrl: string | undefined; log: (line: string) => void }
+export interface SnipWindowsOptions { rendererUrl: string | undefined; log: (line: string) => void; /** A root capture taken before this process started. */ frame?: string }
 
 /** The overlay and note windows plus their IPC. Call once. */
 export function createSnipWindows(opts: SnipWindowsOptions) {
@@ -185,7 +185,7 @@ export function createSnipWindows(opts: SnipWindowsOptions) {
   async function pickRegion(): Promise<{ rect: Rect; png: Buffer } | null> {
     const all = screen.getAllDisplays();
     const displays = all.map(toSnipDisplay);
-    const frames = await captureDisplays(displays, opts.log);
+    const frames = await captureDisplays(displays, opts.log, opts.frame);
     const missing = displays.filter((d) => !frames.has(d.id)).map((d) => d.id);
     if (missing.length) throw new Error(`no capture for monitor ${missing.join(', ')}`);
     const cursor = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());

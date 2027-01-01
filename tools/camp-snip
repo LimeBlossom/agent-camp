@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""The snip shortcut's command: camp-snip SOCKET. Hands the press to a running Camp, or snips without one."""
+
+import fcntl
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+
+CAMP_ANSWER_SEC = 1.5
+CAPTURE_SEC = 10
+APP = Path(os.environ.get("CAMP_SNIP_APP") or Path.home() / ".local/share/pokecamp/current.AppImage")
+
+
+def camp_took_it(path):
+    """Camp greets first; a Camp that is closed or too busy to greet leaves the snip to us."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(CAMP_ANSWER_SEC)
+        try:
+            s.connect(path)
+            if s.recv(16).strip() != b"ready":
+                return False
+            s.sendall(b"snip\n")
+            return True
+        except OSError:
+            return False
+
+
+def snip_alone(path):
+    with open(path + ".lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0  # a snip is already open
+        # / is a spinning disk; Camp's launcher uses the same temp root.
+        tmp = Path(os.environ.get("CAMP_TMPDIR") or Path.home() / ".cache/camp-tmp")
+        tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=tmp, prefix="camp-snip-frame-") as frame:
+            # Electron takes a moment to start: capture now, so the snip shows the screen as it was at the press.
+            args = [str(APP), "--snip"]
+            try:
+                subprocess.run(["import", "-silent", "-window", "root", "-depth", "8", "bgra:" + frame.name],
+                               check=True, timeout=CAPTURE_SEC)
+                args.append("--snip-frame=" + frame.name)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"camp-snip: no early capture: {error}", file=sys.stderr)
+            return subprocess.run(args, env={**os.environ, "TMPDIR": str(tmp)}, stdin=subprocess.DEVNULL).returncode
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: camp-snip SOCKET", file=sys.stderr)
+        return 2
+    return 0 if camp_took_it(sys.argv[1]) else snip_alone(sys.argv[1])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

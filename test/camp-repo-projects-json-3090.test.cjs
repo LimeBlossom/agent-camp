@@ -42,5 +42,5 @@ test('campRepo ignores CAMP_REPO_PATH in the environment', (t) => {
 test('index.ts no longer reads CAMP_REPO_PATH', () => {
   const src = indexSource();
   assert.equal(/process\.env\.CAMP_REPO_PATH/.test(src), false);
-  assert.equal((src.match(/campRepo\(hive\.root\(\)\)/g) || []).length, 2);
+  assert.equal((src.match(/campRepo\(hive\.root\(\)\)/g) || []).length, 3);
 });

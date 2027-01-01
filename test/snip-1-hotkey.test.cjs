@@ -116,7 +116,7 @@ test('a clashing choice still registers, with the clash attached as a warning', 
 
 test('main arms the configured hotkey at startup through the real globalShortcut', () => {
   const index = indexSource();
-  assert.match(index, /createSnipHotkey\(\s*globalShortcut/, 'the hotkey is not built on globalShortcut');
+  assert.match(index, /createSnipHotkey\(\s*desktopShortcuts\(\s*globalShortcut/, 'the hotkey has no globalShortcut to fall back to');
   assert.match(index, /snipHotkeyOf\(readConfig\(\)\)/, 'startup does not read the configured hotkey');
   assert.match(index, /ipcMain\.handle\('snip:setHotkey'/, 'no IPC to change it');
   assert.match(index, /ipcMain\.handle\('snip:hotkeyStatus'/, 'no IPC to read its status');

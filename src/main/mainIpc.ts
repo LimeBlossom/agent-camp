@@ -4,9 +4,11 @@ import { rpc } from './hostElectron';
 import { migratedSnipHotkey, SNIP_DEFAULTS_VERSION, snipHotkeyOf } from '../shared/snip';
 import { readCinnamonBindings } from './cinnamonKeys';
 import { createSnipHotkey } from './snipHotkey';
+import { cinnamonSnipKey, desktopShortcuts, listenForSnips } from './snipDesktopKey';
+import { fileQueuedSnips } from './snipQueue';
 import { type SnipOutcome, createSnipSession } from './snipSession';
 import { snipSessionDeps, createSnipWindows, snipContextDeps } from './snip';
-import { fileSnipCard } from './snipCard';
+import { fileSnipCard, type SnipInput } from './snipCard';
 import { publishedState, enqueueToPrimary, isDesktopSender } from './desktop';
 import { type InstalledThemePack, scanThemePacks, themePacksDir, setInstalledThemePacks, installedThemePacks, readThemePackAsset, brandTitle } from './themePacks';
 import { launchAppImageAfterExit } from './campAppImageLaunch';
@@ -21,7 +23,7 @@ import { effortFor } from './effortSetting';
 import { queueHoldLogEntry } from '../shared/queueHold';
 import { reviewWaitView } from '../shared/reviewWait';
 import type { Difficulty } from '../shared/difficulty';
-import { exportWorkspaceRoot } from './workspacePaths';
+import { campRepo, exportWorkspaceRoot } from './workspacePaths';
 import { SDK_WAKE_STALL_MS } from './agentSdkScheduler';
 import { sdkStateSnapshot } from '../shared/sdkAgentView';
 import { existsSync, cpSync, statSync, writeFileSync, readFileSync, readdirSync, mkdirSync, unlinkSync, appendFileSync } from 'node:fs';
@@ -1233,11 +1235,11 @@ export function installIpc2(): void {
     reconcileWebhookServer();
     return { ok: true };
   });
-  snipHotkey = createSnipHotkey(globalShortcut, snipLog);
+  snipHotkey = createSnipHotkey(desktopShortcuts(globalShortcut, desktopSnipKey, (onPress) => { listenForSnips(snipSocket(), onPress, snipLog); }, snipLog), snipLog);
   snipSession = createSnipSession(snipSessionDeps(
     inHiveHost ? hostSnipWindows() : createSnipWindows({ rendererUrl: isDev ? process.env.ELECTRON_RENDERER_URL : undefined, log: snipLog }),
     () => snipContextDeps(campPid, app.getPath('home'), app.getPath('userData'), hive.root()),
-    (input) => fileSnipCard(hive, input, { to: getMessageRoute('snip', readConfig(), isKnownAgent), artifactProjects: readConfig().snipArtifactProjects }),
+    fileSnip,
     snipLog
   ));
   ipcMain.handle('snip:setHotkey', (_evt, accelerator: unknown) => {
@@ -1367,6 +1369,26 @@ export const snipLog = (line: string): void => {
   console.log(`[snip] ${line}`);
   try { hive.appendLog({ kind: 'snip', line }); } catch { /* no hive yet */ }
 };
+const fileSnip = (input: SnipInput) =>
+  fileSnipCard(hive, input, { to: getMessageRoute('snip', readConfig(), isKnownAgent), artifactProjects: readConfig().snipArtifactProjects });
+const snipSocket = (): string => join(process.env.XDG_RUNTIME_DIR ?? app.getPath('temp'), 'pokecamp-snip.sock');
+/** Only the installed Camp on Lime's own profile may take the desktop's shortcut; a test or dev Camp must not redirect it. */
+function desktopSnipKey(): ReturnType<typeof cinnamonSnipKey> | null {
+  if (process.platform !== 'linux' || !app.isPackaged || process.env.CAMP_E2E_OFFSCREEN) return null;
+  if (!/cinnamon/i.test(process.env.XDG_CURRENT_DESKTOP ?? '') || campArgv.some((a) => a.startsWith('--user-data-dir'))) return null;
+  const repo = campRepo(hive.root());
+  const script = repo ? join(repo, 'tools', 'camp-snip') : '';
+  return script && existsSync(script) ? cinnamonSnipKey(script, snipSocket()) : null;
+}
+const SNIP_QUEUE_POLL_MS = 5_000;
+let snipQueueTimer: NodeJS.Timeout | null = null;
+function startSnipQueue(): void {
+  if (snipQueueTimer) return;
+  const tick = (): void => { try { fileQueuedSnips(hive.root(), fileSnip, snipLog); } catch (e) { console.error('[snip] queue:', e); } };
+  tick();
+  snipQueueTimer = setInterval(tick, SNIP_QUEUE_POLL_MS);
+  snipQueueTimer.unref();
+}
 export function notifySnipOutcome(out: SnipOutcome): void {
   if (out.status !== 'filed' && out.status !== 'failed') return;
   try {
@@ -1397,6 +1419,7 @@ export function armSnipHotkey(): void {
   }
   if ((readConfig().snipDefaultsVersion ?? 0) < SNIP_DEFAULTS_VERSION) writeConfig({ snipDefaultsVersion: SNIP_DEFAULTS_VERSION });
   snipHotkey.arm(snipHotkeyOf(readConfig()), onSnipHotkey, desktop);
+  startSnipQueue();
 }
 
 

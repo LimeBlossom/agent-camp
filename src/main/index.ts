@@ -7,13 +7,16 @@ import './appIdentityBoot';
 import { readConfig } from './config';
 import { installMainShell } from './mainShell';
 import { installMainLocalIpc, setRosterSource } from './mainLocalIpc';
+import { runSnipStandalone, SNIP_ARG } from './snipStandalone';
 
 function hiveInProcess(): boolean {
   if (process.env.CAMP_HIVE_IN_PROCESS === '1') return true;
   try { return readConfig().hiveInProcess === true; } catch { return false; }
 }
 
-if (hiveInProcess()) {
+if (process.argv.includes(SNIP_ARG)) {
+  runSnipStandalone();
+} else if (hiveInProcess()) {
   // Loaded lazily so host mode never evaluates the hive modules in main.
   void Promise.all([import('./hiveInstall'), import('./mainBoot')]).then(([{ installHive }, { roster }]) => installHive(() => {
     setRosterSource(() => roster.read());
