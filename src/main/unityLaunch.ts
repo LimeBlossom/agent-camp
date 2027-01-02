@@ -6,14 +6,14 @@ export function unityEditorRootUnder(home: string): string {
   return join(home, 'Unity', 'Hub', 'Editor');
 }
 
-const EARLYOOM_KILL = /earlyoom.*sending SIG(?:TERM|KILL) to process \d+ uid \d+ "Unity/;
+const EARLYOOM_KILL = /earlyoom.*sending SIG(?:TERM|KILL) to process (\d+) uid \d+ "Unity/;
 
-/** The earlyoom journal line that killed a Unity run, or null. The victim is matched by the
- *  run's time window (the caller passes only journal text since the run started) and the
- *  process name "Unity", never by pid: Unity's pid lives inside bwrap's pid namespace and
- *  does not match the host pid earlyoom logs. */
-export function earlyoomKillLine(journal: string): string | null {
-  return journal.split('\n').find((l) => EARLYOOM_KILL.test(l))?.trim() ?? null;
+/** The earlyoom journal line that killed one of this run's Unity processes, or null. `pids` are the host
+ *  pids recorded for the run, which is what earlyoom logs: bwrap renumbers them only inside the sandbox.
+ *  Another run's kill in the same minutes names another pid. */
+export function earlyoomKillLine(journal: string, pids: readonly number[]): string | null {
+  const ours = (l: string): boolean => pids.includes(Number(EARLYOOM_KILL.exec(l)?.[1]));
+  return journal.split('\n').find(ours)?.trim() ?? null;
 }
 
 /** journalctl args that list earlyoom kill lines since the epoch-ms. "earlyoom" is the
@@ -70,6 +70,9 @@ export function bwrapArgv(o: {
   audioDirs?: string[];
   /** Folders laid over a user-dir path for this run only, after the user dirs are bound. */
   overlays?: Array<{ src: string; dst: string; ro?: boolean }>;
+  /** Folders covered last, so no bind shows them again: the command runs code an agent wrote, and / is readable.
+   *  Each must exist, since bwrap cannot make one under a read-only /. */
+  hiddenDirs: string[];
   command: string[];
 }): string[] {
   return [
@@ -86,6 +89,7 @@ export function bwrapArgv(o: {
     '--bind', o.resultsDir, o.resultsDir,
     ...o.userDirs.flatMap((d) => ['--bind', d, d]),
     ...(o.overlays ?? []).flatMap((m) => [m.ro ? '--ro-bind' : '--bind', m.src, m.dst]),
+    ...o.hiddenDirs.flatMap((d) => ['--tmpfs', d]),
     '--unshare-pid',
     ...(o.unshareNet ? ['--unshare-net'] : []),
     // No --die-with-parent: a run outlives a Camp restart and the next broker adopts it (card 2417).

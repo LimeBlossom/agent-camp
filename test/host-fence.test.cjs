@@ -220,6 +220,14 @@ test('where no sandbox can start, the command runs as it is only if no control s
   assert.notDeepEqual(fenceHost('/bin/true', ['x'], { ...none, bwrap: true }), plain, 'bwrap works, so it fences');
 });
 
+test('where a fence can start, an empty folder is covered too: its socket can come later', (t) => {
+  const { fenceHost } = loadTs('src/main/hostFence.ts');
+  const base = fs.realpathSync(fs.mkdtempSync(join(jailFixtureRoot(), 'hf-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const w = fenceHost('/bin/true', ['x'], { hide: [base], keep: [], unshare: true });
+  assert.ok(w.file !== '/bin/true' && w.args.includes(base), JSON.stringify(w));
+});
+
 /** A fake /run whose user folder is the runtime dir, with a live socket where Claude Code puts its own. */
 async function sessionRuntime(t) {
   const base = fs.realpathSync(fs.mkdtempSync(join(jailFixtureRoot(), 'hf-')));

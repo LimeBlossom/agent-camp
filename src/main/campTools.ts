@@ -24,7 +24,7 @@ import { fenceFromCard, isFence, pathsOutsideFence } from './mergeFence';
 import { findingIdsForCard, mergeLinkPatch } from './reviewVerdicts';
 import { readArchive } from '../shared/doneArchiveRead';
 import * as path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { createHash } from 'node:crypto';
 import { RESTART_AGENT_ACT, validateRestartRequest } from './agentRestart';
 import { INTERRUPT_AGENT_ACT, validateInterruptRequest } from './agentInterrupt';

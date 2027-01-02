@@ -31,7 +31,7 @@ export interface GateHold {
 }
 
 /** A could-not-verify result kept for one repo|target|head: sibling outbox files at that head share it. */
-export interface HeadHold { runs: number; retryAt: number; reason: string; branch?: string; capLogged?: boolean; onTarget?: boolean; timeouts?: string[] }
+export interface HeadHold { runs: number; retryAt: number; reason: string; branch?: string; capLogged?: boolean; onTarget?: boolean; timeouts?: string[]; /** The files running when the last run hit its outer limit. */ killed?: string[] }
 
 /** Wait between gate-side failures of one done. */
 export const GATE_HOLD_RETRY_MS = 5 * 60_000;
@@ -63,9 +63,12 @@ export class GateHoldTable {
   fileSnapshot(): Record<string, unknown> { return { ...this.snapshot(), ...(this.heads.size ? { __heads: Object.fromEntries(this.heads) } : {}) }; }
 
   /** One more suite run at this head could not verify; the row keeps the run count and the shared retry time. */
-  failHead(key: string, branch: string, reason: string, now: number, onTarget = false, timeouts?: string[]): HeadHold {
+  failHead(key: string, branch: string, reason: string, now: number, onTarget = false, timeouts?: string[], killed?: string[]): HeadHold {
     const prior = this.heads.get(key);
-    const row: HeadHold = { runs: (prior?.runs ?? 0) + (onTarget ? 0 : 1), retryAt: now + GATE_HOLD_RETRY_MS, reason, branch, ...(onTarget ? { onTarget } : {}), ...(timeouts ? { timeouts } : {}) };
+    // The same files hung this head twice: the head has had its runs.
+    const again = !!killed && prior?.killed?.join('\n') === killed.join('\n');
+    const runs = again ? GATE_HOLD_MAX_ATTEMPTS : (prior?.runs ?? 0) + (onTarget ? 0 : 1);
+    const row: HeadHold = { runs, ...(killed ? { killed } : {}), retryAt: now + GATE_HOLD_RETRY_MS, reason, branch, ...(onTarget ? { onTarget } : {}), ...(timeouts ? { timeouts } : {}) };
     this.heads.set(key, row);
     return row;
   }

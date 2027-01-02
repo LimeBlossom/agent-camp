@@ -1425,10 +1425,19 @@ export function blockCardWithNote(this: HiveManager, id: string, note: string, e
 
 
 
+export type CloseOutcome = 'closed' | 'held' | 'refused';
+
+/** Close a card through patchTask, reporting whether the card closed, was held for an owed question, or was refused. */
+export function closeTask(this: HiveManager, id: string, patch: Partial<Omit<HiveTask, 'id'>>, opts: { actor?: string; note?: string; refused?: (why: string) => void; deferHandoff?: boolean } = {}): CloseOutcome {
+  let held = false;
+  const ok = this.patchTask(id, patch, { ...opts, onHeld: () => { held = true; } });
+  return held ? 'held' : ok ? 'closed' : 'refused';
+}
+
 /** Patch one card against the latest on-disk ledger, preserving unrelated
  *  cards and fields (notably webhook.tokenHash and Slack thread metadata). */
 /** `opts.actor` names who made a deliberate edit (the Boss, Lime): a doing card it freezes interrupts the assignee. */
-export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<HiveTask, 'id'>>, opts: { actor?: string; note?: string; refused?: (why: string) => void; deferHandoff?: boolean } = {}): boolean {
+export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<HiveTask, 'id'>>, opts: { actor?: string; note?: string; refused?: (why: string) => void; deferHandoff?: boolean; onHeld?: () => void } = {}): boolean {
   const refuse = (why: string): false => { opts.refused?.(why); return false; };
   // A migration holds the ledger: the patch lands after it, on whatever ledger it leaves (card 5368).
   if (this.archiveHold) { this.archiveHold.push(() => { this.patchTask(id, patch, opts); }); return true; }
@@ -1452,19 +1461,23 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
     const poolError = checkPoolEdit({ ...before }, patch, this.poolEditSources(), this.isBossLaneActor(opts.actor));
     if (poolError) return refuse(poolError);
   }
+  // Every harness close lands here; only Lime or the Boss closes (or holds) a card whose send-back nothing newer has answered.
+  const candidate: HiveTask = { ...before, ...patch, id };
+  if (candidate.status === 'done' && before.status !== 'done' && candidate.merge !== false && opts.actor !== 'lime' && !this.isBossLaneActor(opts.actor) && sentBackUnanswered(this, before, candidate)) {
+    this.appendLog({ kind: 'close-refused-sent-back', id, sentBackHead: before.sentBackHead!.head, sentBackAt: before.sentBackHead!.at });
+    return refuse(`card ${id} was sent back at ${before.sentBackHead!.head.slice(0, 8)} and nothing newer has been merged or accepted`);
+  }
   const owed = gateOwedClose.call(this, before, patch, tasks, opts);
-  if (owed) return owed === true || refuse(owed);
+  if (owed) {
+    if (owed === 'held') { opts.onHeld?.(); return false; }
+    return refuse(owed);
+  }
   // Reopening or closing ends the hold.
   if (before.askHold && patch.status && patch.status !== before.status) patch = { ...patch, askHold: undefined };
   // Card 658: closing cancels a yes that has not landed, so a reopen (Lime's kanban writes straight here) ends it.
   if (before.status === 'done' && before.limeApproval && before.approveAction && patch.status && patch.status !== 'done') patch = { ...patch, approveAction: undefined };
   const next = tasks.slice();
   let card: HiveTask = { ...before, ...patch, id };
-  // Every harness close lands here; only Lime or the Boss closes a card whose send-back nothing newer has answered.
-  if (card.status === 'done' && before.status !== 'done' && card.merge !== false && opts.actor !== 'lime' && !this.isBossLaneActor(opts.actor) && sentBackUnanswered(this, before, card)) {
-    this.appendLog({ kind: 'close-refused-sent-back', id, sentBackHead: before.sentBackHead!.head, sentBackAt: before.sentBackHead!.at });
-    return refuse(`card ${id} was sent back at ${before.sentBackHead!.head.slice(0, 8)} and nothing newer has been merged or accepted`);
-  }
   // Card 798: a decline streak ends with the card: closed or done, a reopened card starts uncapped.
   if (((card.status as string) === 'closed' || card.status === 'done') && card.queueDecline) card.queueDecline = undefined;
   // Card 4946: a rule confirmation is its worker's word, so it never passes to another; a hand-off's release keeps it.

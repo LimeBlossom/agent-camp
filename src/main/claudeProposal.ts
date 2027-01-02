@@ -6,7 +6,7 @@
  * file is in a folder open to workers. Any other change goes to Lime after the accept (claudeConfigApply.ts).
  * No git runs inside the worker's clone: its .git/config is the worker's to write.
  */
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from './childProcess';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, sep } from 'node:path';

@@ -100,7 +100,8 @@ function holdsSocket(dir: string, skip: Set<string>): boolean {
 /** Rewrite (file, args) to run behind the fence; unchanged on a host with none of the folders, and
  *  inside a sandbox that already hides their sockets and cannot start another (a hive jail: Camp's own
  *  tests run there). That is read from what is in the folders, never from an environment variable.
- *  Otherwise it fences, or the command fails to start. The options are for tests. */
+ *  Otherwise it fences, or the command fails to start. An empty folder is covered too: a service can make its
+ *  socket while the command runs. The options are for tests. */
 export function fenceHost(file: string, args: string[], o: { hide?: string[]; keep?: string[]; unshare?: boolean; bwrap?: boolean } = {}): { file: string; args: string[] } {
   if (process.platform !== 'linux') return { file, args };
   const covers = presentCovers(o.hide, o.keep);

@@ -23,21 +23,28 @@ const PREFIX_BACKEND: Readonly<Record<string, string>> = {
 
 export const providerKeyRef = (backend: string): string => `apikey:${backend}`;
 
-/** Stores `key` as `backend`'s API key: the one write path behind Settings > Backend keys and a phone secret ask. */
+/** Camp's own use, never an agent's: the password the libvirt broker signs win11 in with. Kept out of BACKEND_KEY_ENV, so no spawn carries it. */
+export const WIN11_PASSWORD_BACKEND = 'win11-password';
+
+/** Every backend the store takes a value for. */
+export const isStoredBackend = (backend: string): boolean => Object.hasOwn(BACKEND_KEY_ENV, backend) || backend === WIN11_PASSWORD_BACKEND;
+
+/** Stores `key` as `backend`'s API key: the one write path behind Settings > Backend keys and a phone secret ask.
+ *  An API key loses the spaces a paste brings; a password is kept exactly as typed. */
 export function setBackendKey(
   setSecret: (ref: string, plaintext: string) => { ok: boolean; error?: string },
   backend: string, key: string
 ): { ok: boolean; error?: string } {
-  if (!(backend in BACKEND_KEY_ENV)) return { ok: false, error: 'unknown backend' };
+  if (!isStoredBackend(backend)) return { ok: false, error: 'unknown backend' };
   if (typeof key !== 'string' || !key.trim()) return { ok: false, error: 'key required' };
-  return setSecret(providerKeyRef(backend), key);
+  return setSecret(providerKeyRef(backend), backend === WIN11_PASSWORD_BACKEND ? key : key.trim());
 }
 
 /** The backend an ask's secret slot names (`apikey:<known backend>`), or null. */
 export function secretSlotBackend(slot: unknown): string | null {
   if (typeof slot !== 'string' || !slot.startsWith('apikey:')) return null;
   const backend = slot.slice('apikey:'.length);
-  return backend in BACKEND_KEY_ENV ? backend : null;
+  return isStoredBackend(backend) ? backend : null;
 }
 
 /** The env carrying the one stored key `modelSlug`'s provider prefix needs; empty otherwise. */

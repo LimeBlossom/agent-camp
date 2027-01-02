@@ -7,7 +7,7 @@
  * ignored files that are not caches, and every commit it holds already on a remote.
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { ignoredNonCache, quoteNames } from './worktreeCloseout';

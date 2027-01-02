@@ -66,11 +66,22 @@ test('sizeSkipVerdict refuses a create, a rename, a copy, a mode change and a bi
   assert.equal(verdict(parseNumstat('2\t0\tsrc/a.ts\n0\t3\tsrc/b.ts\n delete mode 100644 src/b.ts\n')).skip, true, 'a delete alone does not refuse');
 });
 
+test('a small done after a send-back is judged a review, with or without noCodeChange; a small done never sent back still skips', () => {
+  const sent = { head: 'a'.repeat(40), at: '2026-12-12T00:00:00Z', by: 'god' };
+  const plain = verdict(diff(5, 1), { sentBackHead: sent });
+  assert.equal(plain.skip, false);
+  assert.equal(plain.reason, 'the card was sent back');
+  const noChange = verdict(diff(5, 1), { sentBackHead: { ...sent, noCodeChange: true } });
+  assert.equal(noChange.skip, false);
+  assert.equal(noChange.reason, 'the card was sent back with no code change, so its done needs a review');
+  assert.equal(verdict(diff(5, 1)).skip, true);
+});
+
 test('card checks refuse escalation, escalationHistory, sentBackHead, owed findings, review.by, Lime approval, net higher held, a closed card and another assignee', () => {
   const cases = {
     escalation: [{ escalation: { reason: 'too hard' } }],
     escalationHistory: [{ escalationHistory: [{ reason: 'too hard', at: '2026-12-12T00:00:00Z' }] }],
-    sentBackHead: [{ sentBackHead: 'a'.repeat(40) }],
+    sentBackHead: [{ sentBackHead: { head: 'a'.repeat(40), at: '2026-12-12T00:00:00Z', by: 'god' } }],
     sentBackNoCodeChange: [{ sentBackHead: { head: 'a'.repeat(40), at: '2026-12-12T00:00:00Z', by: 'god', noCodeChange: true } }],
     owed: [{}, { owed: 1 }],
     reviewBy: [{ review: { by: 'sprig', requestedAt: '2026-12-12T00:00:00Z' } }],

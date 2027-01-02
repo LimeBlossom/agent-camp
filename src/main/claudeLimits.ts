@@ -16,7 +16,7 @@
  * The limits are account-wide. With none of these sources the chip stays hidden.
  */
 import { app, ipcMain } from './electronBridge';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { linkSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_TIMINGS } from './timings';

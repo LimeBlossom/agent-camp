@@ -3,16 +3,21 @@
  * `request_job` tool (or writes agents/<id>/job-requests/<jobId>.json itself), ends its turn, and the
  * JobRunner runs the command inside the agent's own jail, off Camp's main thread. The result is a
  * jobResults entry on the card and a card move to todo, which starts a fresh session (hive.recordJobResult).
- * A Unity job is not run here: request_job files it into the Unity broker's queue.
+ * A Unity job is not run here: request_job files it into the Unity broker's queue. A splat job (a SplatSprites strip
+ * export) runs here but not in the jail: splatExport.ts gives it a sandbox with the graphics card.
  */
 
-import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { spawn } from './childProcess';
+import { closeSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve, sep } from 'node:path';
 import { isJobKind, type JobKind, type JobResult } from '../shared/jobResults';
 import { cardResultRefusal, unityWaitingCardIds } from './unityBroker';
+import { requestProjectPath } from './unityWaiting';
 import { jobScopeUnit } from './agentScope';
 import { isCardBlocked } from '../shared/waitingOn';
+import { freshDir, openFresh, readPlain, writeFresh } from './workerFiles';
+import { realLoose } from './cardClone';
+import { startSplatExport, type SplatDeps, type SplatOutcome } from './splatExport';
 import { JOB_FAILURE_TAIL_CHARS, JOB_MAX_CONCURRENT_DEFAULT, JOB_REQUESTS_DIR, JOB_RESULTS_DIR, JOB_TIMEOUT_SEC_DEFAULT, JOB_TIMEOUT_SEC_MAX, type JobRequest } from './jobRequest';
 export { JOB_FAILURE_TAIL_CHARS, REQUEST_JOB_TOOL } from './jobRequest';
 
@@ -38,12 +43,58 @@ export interface JobRunnerDeps {
   scope?(unit: string, file: string, args: string[]): { file: string; args: string[] } | null;
   /** SIGKILLs everything left in the job's scope. Called on timeout, on exit, and on recovery after a Camp restart. */
   killScope?(unit: string): void;
+  /** Runs SplatSprites exports on the graphics card; without it they are refused. */
+  splat?: SplatDeps;
 }
 
-interface Running { agentId: string; jobId: string; done: Promise<void> }
+/** stop is set on a splat export: it ends the run and leaves the request claimed, for the next start to continue. */
+interface Running { agentId: string; jobId: string; done: Promise<void>; stop?: () => void }
 
 function readJson(path: string): unknown {
   try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+}
+
+/** What Camp writes into a claimed request: its card, and the folder its process runs in. */
+type RunRecord = { cardId?: string; ranIn?: string };
+
+/** Adds to a claimed request and writes all of it back. Best effort: the job runs without the record. */
+function noteRun(path: string, req: Partial<JobRequest> & RunRecord, add: RunRecord): void {
+  Object.assign(req, add);
+  try { writeFileSync(path, JSON.stringify(req)); } catch { /* recover() then reports it with no card, and jobsIn counts it everywhere */ }
+}
+
+/** Jobs of the agent at `agentDir`, queued or running, that use `folder`. A queued one is placed by its request, a
+ *  running one by the folder noteRun recorded; a splat export by the project its spec names too. One that cannot be
+ *  placed counts. `agentCwd` is the agent's working folder, where a job that names none runs. */
+export function jobsIn(agentDir: string, agentCwd: string | null, folder: string): number {
+  const root = realLoose(folder);
+  const uses = (p: unknown): boolean => {
+    if (typeof p !== 'string' || !p) return true;
+    const at = realLoose(resolve(p));
+    return at === root || at.startsWith(root + sep);
+  };
+  const splatUses = (spec: unknown): boolean => {
+    const project = (spec as { project?: unknown } | null | undefined)?.project ?? agentCwd;
+    return typeof project !== 'string' || uses(requestProjectPath(project, agentCwd ?? ''));
+  };
+  const count = (dir: string, claimed: boolean): number => {
+    let files: string[] = [];
+    try { files = readdirSync(dir).filter((f) => f.endsWith('.json')); } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : 1; }
+    return files.filter((f) => {
+      const req = readJson(join(dir, f)) as (Partial<JobRequest> & RunRecord) | null;
+      if (!req || typeof req !== 'object') return true;
+      if (claimed && uses(req.ranIn)) return true;
+      return req.kind === 'splat' ? splatUses(req.spec) : !claimed && uses(req.cwd || agentCwd);
+    }).length;
+  };
+  const queue = join(agentDir, JOB_REQUESTS_DIR);
+  return count(queue, false) + count(join(queue, '.running'), true);
+}
+
+/** A splat export gets the full limit unless it asks for less: posing one clip's tufts can take most of the default. */
+export function timeoutSecOf(req: Partial<JobRequest>): number {
+  const unasked = req.kind === 'splat' ? JOB_TIMEOUT_SEC_MAX : JOB_TIMEOUT_SEC_DEFAULT;
+  return Math.min(Math.max(1, Number(req.timeoutSec) || unasked), JOB_TIMEOUT_SEC_MAX);
 }
 
 /** The tail of a failed job's output, cut at a line start, at most JOB_FAILURE_TAIL_CHARS. */
@@ -77,8 +128,15 @@ export class JobRunner {
       const queue = join(root, 'agents', agentId, JOB_REQUESTS_DIR);
       let files: string[] = [];
       try { files = readdirSync(queue).filter((f) => f.endsWith('.json')).sort(); } catch { continue; }
-      if (files.length) this.start(root, agentId, join(queue, files[0]));
+      const next = files.find((f) => !this.splatMustWait(join(queue, f)));
+      if (next) this.start(root, agentId, join(queue, next));
     }
+  }
+
+  /** A splat export waits in the queue for memory and for the one before it (one graphics card); jobs behind it go on. */
+  private splatMustWait(path: string): boolean {
+    if ((readJson(path) as Partial<JobRequest> | null)?.kind !== 'splat') return false;
+    return [...this.running.values()].some((r) => r.stop) || (this.deps.splat?.busyReason() ?? null) !== null;
   }
 
   /** Resolves once every job started so far has finished (tests, and a clean quit). Awaits each job once, so a stuck entry cannot spin the microtask queue. */
@@ -93,10 +151,14 @@ export class JobRunner {
 
   /** Kills every job's scope; for a quitting Camp, so no job outlives the process that bounds it. */
   killAll(): void {
-    for (const r of this.running.values()) this.deps.killScope?.(this.unitOf(r.agentId, r.jobId));
+    for (const r of this.running.values()) {
+      r.stop?.();
+      this.deps.killScope?.(this.unitOf(r.agentId, r.jobId));
+    }
   }
 
-  /** A job left in .running by a Camp that quit has no run any more: it fails and reports to its card. */
+  /** A job left in .running by a Camp that quit has no run any more: it fails and reports to its card. A splat export
+   *  goes back to the queue instead, and continues with the clips it had not finished. */
   async recover(): Promise<void> {
     const root = this.deps.hiveRoot();
     if (!root) return;
@@ -112,6 +174,9 @@ export class JobRunner {
         const path = join(runningDir, f);
         this.deps.killScope?.(this.unitOf(agentId, jobId));
         const req = (readJson(path) ?? {}) as Partial<JobRequest>;
+        if (req.kind === 'splat') {
+          try { renameSync(path, join(root, 'agents', agentId, JOB_REQUESTS_DIR, f)); continue; } catch { /* reported below */ }
+        }
         const dir = this.resultsDir(root, agentId, jobId);
         this.finishGuarded(root, agentId, jobId, path, req, dir, { ok: false, exitCode: null, reason: 'Camp restarted during the job; resubmit it', durationSec: 0, output: '' });
       }
@@ -122,6 +187,12 @@ export class JobRunner {
     return join(root, 'agents', agentId, JOB_RESULTS_DIR, jobId);
   }
 
+  /** The worker can write its results folder, so neither level of it may be a link that leads Camp's writes elsewhere. */
+  private makeResultsDir(root: string, agentId: string, dir: string): void {
+    freshDir(join(root, 'agents', agentId, JOB_RESULTS_DIR));
+    freshDir(dir);
+  }
+
   private start(root: string, agentId: string, queuedPath: string): void {
     const jobId = basename(queuedPath).replace(/\.json$/i, '').replace(JOB_ID_PATTERN, '-') || 'job';
     const runningDir = join(root, 'agents', agentId, JOB_REQUESTS_DIR, '.running');
@@ -129,35 +200,37 @@ export class JobRunner {
     const path = join(runningDir, `${jobId}.json`);
     try { renameSync(queuedPath, path); } catch { return; }
     const dir = this.resultsDir(root, agentId, jobId);
-    mkdirSync(dir, { recursive: true });
+    this.makeResultsDir(root, agentId, dir);
     const raw = readJson(path);
     const req = (raw && typeof raw === 'object' ? raw : {}) as Partial<JobRequest>;
     const fail = (reason: string): void => {
       this.finishGuarded(root, agentId, jobId, path, req, dir, { ok: false, exitCode: null, reason, durationSec: 0, output: '' });
     };
-    if (!req.kind || !isJobKind(req.kind) || (req.kind as string) === 'unity') return fail('kind must be test, build, bake or command (a Unity run goes to the Unity broker)');
-    if (!Array.isArray(req.command) || !req.command.length || !req.command.every((a) => typeof a === 'string')) return fail('command must be a non-empty argv array');
+    if (!req.kind || !isJobKind(req.kind) || (req.kind as string) === 'unity') return fail('kind must be splat, test, build, bake or command (a Unity run goes to the Unity broker)');
+    const command = req.command ?? [];
+    if (req.kind !== 'splat' && (!Array.isArray(command) || !command.length || !command.every((a) => typeof a === 'string'))) return fail('command must be a non-empty argv array');
     if (!req.cardId) {
       const active = this.deps.activeCardsOf(agentId);
       if (active.length === 1) {
-        req.cardId = active[0];
         // Written back so a restart's recover() and the waiting-card scan still find the card this job holds.
-        try { writeFileSync(path, JSON.stringify({ ...req, cardId: req.cardId })); } catch { /* recover() then reports it with no card */ }
+        noteRun(path, req, { cardId: active[0] });
       }
     }
     if (req.cardId) {
       const card = this.deps.card(req.cardId);
       if (card && card.assignee === agentId && !card.unityBroker && !isCardBlocked(card, [])) this.deps.jobStarted(agentId, req.cardId, jobId);
     }
+    if (req.kind === 'splat') return this.startSplat(root, agentId, jobId, path, req, dir);
     const cwd = req.cwd || this.deps.agentCwd(agentId);
     let wrapped: { file: string; args: string[] };
-    try { wrapped = this.deps.wrap(agentId, req.command, cwd); } catch (e) {
+    try { wrapped = this.deps.wrap(agentId, command, cwd); } catch (e) {
       return fail(`the agent jail could not be planned: ${e instanceof Error ? e.message : String(e)}`);
     }
     const unit = this.unitOf(agentId, jobId);
     const scoped = this.deps.scope?.(unit, wrapped.file, wrapped.args);
     if (scoped) wrapped = scoped;
-    const timeoutSec = Math.min(Math.max(1, Number(req.timeoutSec) || JOB_TIMEOUT_SEC_DEFAULT), JOB_TIMEOUT_SEC_MAX);
+    const timeoutSec = timeoutSecOf(req);
+    noteRun(path, req, { ranIn: resolve(cwd) });
     const logPath = join(dir, 'output.log');
     const started = this.now();
     // A start that throws (openSync, or spawn on a bad argv such as a NUL byte) finishes the job here and never takes a slot.
@@ -166,7 +239,7 @@ export class JobRunner {
       let fd: number | undefined;
       let child: ReturnType<typeof spawn>;
       try {
-        fd = openSync(logPath, 'w');
+        fd = openFresh(logPath);
         child = spawn(wrapped.file, wrapped.args, { cwd, detached: true, stdio: ['ignore', fd, fd] });
       } catch (e) {
         startFailed = true;
@@ -196,7 +269,7 @@ export class JobRunner {
         killGroup('SIGKILL');
         try { closeSync(logFd); } catch { /* closed */ }
         let output = '';
-        try { output = readFileSync(logPath, 'utf8'); } catch { /* none */ }
+        try { output = readPlain(logPath); } catch { /* none */ }
         const reason = err ? `could not start (${err.message})`
           : timedOut ? `timed out after ${timeoutSec}s; the process group was killed`
           : code !== 0 ? `exited with code ${code}` : undefined;
@@ -212,6 +285,30 @@ export class JobRunner {
     });
     if (startFailed) return;
     this.running.set(`${agentId}/${jobId}`, { agentId, jobId, done });
+    this.deps.log({ kind: 'job-start', agentId, jobId, jobKind: req.kind, cardId: req.cardId ?? null });
+  }
+
+  private startSplat(root: string, agentId: string, jobId: string, path: string, req: Partial<JobRequest>, dir: string): void {
+    const report = (r: SplatOutcome, startedMs: number, logPath?: string): void => {
+      let output = '';
+      try { if (logPath) output = readPlain(logPath); } catch { /* none */ }
+      this.finishGuarded(root, agentId, jobId, path, req, dir, { ...r, durationSec: Math.round((this.now() - startedMs) / 100) / 10, output, logPath });
+    };
+    const started = this.now();
+    if (!this.deps.splat) return report({ ok: false, exitCode: null, reason: 'this Camp runs no splat exports' }, started);
+    const logPath = join(dir, 'output.log');
+    const resultsRoot = join(root, 'agents', agentId, JOB_RESULTS_DIR);
+    noteRun(path, req, { ranIn: resultsRoot });
+    const run = startSplatExport({
+      spec: req.spec, agentId, resultsRoot, logPath, unit: this.unitOf(agentId, jobId),
+      timeoutMs: timeoutSecOf(req) * MS_PER_SEC, killGraceMs: KILL_GRACE_MS, deps: this.deps.splat, killScope: this.deps.killScope
+    });
+    const key = `${agentId}/${jobId}`;
+    const done = run.done.then((r) => {
+      if (r) report(r, started, logPath);
+      this.running.delete(key);
+    });
+    this.running.set(key, { agentId, jobId, done, stop: run.stop });
     this.deps.log({ kind: 'job-start', agentId, jobId, jobKind: req.kind, cardId: req.cardId ?? null });
   }
 
@@ -248,11 +345,11 @@ export class JobRunner {
 
   private finish(root: string, agentId: string, jobId: string, requestPath: string, req: Partial<JobRequest>, dir: string,
     r: { ok: boolean; exitCode: number | null; reason?: string; durationSec: number; output: string; logPath?: string }): void {
-    mkdirSync(dir, { recursive: true });
+    this.makeResultsDir(root, agentId, dir);
     const failures = r.ok ? undefined : failureTail(r.output) || undefined;
     const resultPath = join(dir, 'result.json');
     const logPath = r.logPath && existsSync(r.logPath) ? r.logPath : null;
-    writeFileSync(resultPath, JSON.stringify({ ok: r.ok, exitCode: r.exitCode, reason: r.reason ?? null, durationSec: r.durationSec, logPath, ...(failures ? { failures } : {}) }, null, 2) + '\n', 'utf8');
+    writeFresh(resultPath, JSON.stringify({ ok: r.ok, exitCode: r.exitCode, reason: r.reason ?? null, durationSec: r.durationSec, logPath, ...(failures ? { failures } : {}) }, null, 2) + '\n');
     const archiveDir = join(root, 'agents', agentId, JOB_REQUESTS_DIR, r.ok ? '.done' : '.failed');
     mkdirSync(archiveDir, { recursive: true });
     try { renameSync(requestPath, join(archiveDir, basename(requestPath))); } catch { /* already gone */ }

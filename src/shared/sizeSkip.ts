@@ -1,5 +1,6 @@
 import { cardOwner } from './settleHandoff';
 import { ROUTE_PENDING } from './reviewWait';
+import type { HiveTask } from '../main/hiveTypes';
 // Card 1485: a done whose change is small merges with no Code Reviewer card. The size is measured at done time from
 // `git diff --numstat --summary --no-renames <merge-base> <head>`, never taken from the lane chosen at creation.
 
@@ -40,7 +41,7 @@ export interface SizeSkipCard {
   handedOff?: unknown;
   escalation?: unknown;
   escalationHistory?: unknown;
-  sentBackHead?: unknown;
+  sentBackHead?: HiveTask['sentBackHead'];
   review?: { by?: unknown } | null;
   netHigherHeld?: unknown;
 }
@@ -55,8 +56,8 @@ export function sizeSkipCardRefusal(card: SizeSkipCard, ctx: SizeSkipCtx): strin
   if (cardOwner(card) !== ctx.sender) return 'the card is assigned to someone else';
   if (card.escalation) return 'the card is escalated';
   if (Array.isArray(card.escalationHistory) && card.escalationHistory.length > 0) return 'the card was escalated before';
-  if (typeof card.sentBackHead === 'string' && card.sentBackHead) return 'the card was sent back';
-  if ((card.sentBackHead as { noCodeChange?: unknown } | undefined)?.noCodeChange === true) return 'the card was sent back with no code change, so its done needs a review';
+  if (card.sentBackHead?.noCodeChange === true) return 'the card was sent back with no code change, so its done needs a review';
+  if (card.sentBackHead) return 'the card was sent back';
   if (ctx.owed > 0) return 'the card owes merge review findings';
   if (card.review && card.review.by && card.review.by !== ROUTE_PENDING && ctx.reviewWaitValid !== false) return 'the card is already with the reviewer';
   if (ctx.limeApproval) return 'the card needs Lime\'s approval';

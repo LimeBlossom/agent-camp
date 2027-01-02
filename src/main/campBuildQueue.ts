@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn } from './childProcess';
 import { access, readlink } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { loadavg, cpus } from 'node:os';

@@ -8,7 +8,7 @@ import { campBuildLocked, campActivityHolders } from './campActivity';
 import { autobuildBlocker } from './campBuildQueue';
 import { campRepo } from './workspacePaths';
 import { runBossPush } from './bossPush';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn } from './childProcess';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep, basename } from 'node:path';
 import { homedir } from 'node:os';

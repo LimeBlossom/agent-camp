@@ -119,10 +119,9 @@ export function closeOnVerdict(this: HiveManager, cardId: string, msg: HiveMessa
     act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), reviewFindingIds: () => findingIds,
     body: { id: cardId, status: 'done', result: verdict, coverage, notesAppend: 'closed by the harness on the check\'s verdict: nothing to merge' }
   }) : undefined;
-  if (p?.ok && p.kind === 'patch') this.patchTask(cardId, p.patch as Partial<Omit<HiveTask, 'id'>>);
-  // Read back: the patch path keeps a card that owes Lime a question open.
-  if ((this.readLedger() as HiveTask[] | null)?.find((t) => t?.id === cardId)?.status !== 'done') {
-    this.appendLog({ kind: 'verdict-only-close-held', id: cardId, reason: !gates.close ? gates.reason : p && !p.ok ? p.reason : 'the card stayed open' });
+  const outcome = p?.ok && p.kind === 'patch' ? this.closeTask(cardId, p.patch as Partial<Omit<HiveTask, 'id'>>) : 'refused';
+  if (outcome !== 'closed') {
+    this.appendLog({ kind: 'verdict-only-close-held', id: cardId, reason: !gates.close ? gates.reason : p && !p.ok ? p.reason : outcome === 'held' ? 'held for owed question' : 'the card stayed open' });
     return false;
   }
   this.appendLog({ kind: 'verdict-only-closed', id: cardId });

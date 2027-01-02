@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';

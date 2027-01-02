@@ -240,8 +240,11 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   if ('playerTextAnswer' in b) {
     if (b.playerTextAnswer !== 'keep' && b.playerTextAnswer !== 'cut') return { ok: false, id, reason: 'playerTextAnswer must be "keep" or "cut"' };
     if (!m.isBoss || m.sender === 'harness') return { ok: false, id, reason: 'only the Boss gives playerTextAnswer' };
-    if (!card.playerTextHold) return { ok: false, id, reason: `no wording is held on ${id}` };
-    b = { ...b, playerTextHold: { ...(card.playerTextHold as object), answer: b.playerTextAnswer } };
+    // A keep also clears a blocking finding: it approves the wording that finding names.
+    const flagged = b.playerTextAnswer === 'keep' ? card.playerTextFlagged as string[] | undefined : undefined;
+    if (!card.playerTextHold && !flagged?.length) return { ok: false, id, reason: `no wording is held on ${id}` };
+    if (card.playerTextHold) b = { ...b, playerTextHold: { ...(card.playerTextHold as object), answer: b.playerTextAnswer } };
+    if (flagged?.length) b = { ...b, playerTextApproved: [...new Set([...((card.playerTextApproved as string[] | undefined) ?? []), ...flagged])], playerTextFlagged: undefined };
     delete b.playerTextAnswer;
   }
   if (b.reviewPassed !== undefined && b.reviewPassed !== null) {

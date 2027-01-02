@@ -15,7 +15,7 @@ import { MERGE_KIND_PROJECT, type MergeKind } from './workspacePaths';
 import { stripAiCoAuthor } from './mergePreflight';
 import { mentionsCardId } from './doneCard';
 import * as path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { TESTS_READY_EVIDENCE_MAX_CHARS, TOKENS_SHAPE, tokensError } from '../shared/closeFields';
 import { WORKER_WAIT_FORMS, workerWaitShapeError } from '../shared/waitingOn';
 import { heldPieceHint, mayPatchHeldPiece, type HeldPieceRecord } from '../shared/heldPiece';
@@ -71,6 +71,7 @@ export const WORKER_MCP_TOOLS: WorkerToolDefinition[] = [
         commitMessage: { type: 'string', description: `Commit message: a title of at most ${COMMIT_TITLE_MAX_CHARS} characters, a blank line, then 5-7 one-line bullets (default: summary)` },
         uncovered: { type: 'array', description: 'Tests-only handoff: one entry per original step the tests do not cover ([] when every step has a test)', items: { type: 'object', properties: { step: { type: 'number' }, why: { type: 'string' } }, required: ['step', 'why'] } },
         testsHead: { type: 'string', description: 'Tests-only handoff, sent with uncovered: the commit that holds your failing tests, when the fix is already committed on top. The base check runs there. Default: the newest commit whose whole diff from the base touches only test/ paths, else your worktree head.' },
+        nothingToImplement: { type: 'boolean', description: 'With uncovered: true if nothing is left to implement.' },
         evidence: { type: 'string', description: `Tests-only handoff, sent with uncovered: the pasted run of these tests against the old code (failing, or hung and killed), or with your fix reverted, as text; at most ${TESTS_READY_EVIDENCE_MAX_CHARS} characters. Needed when the diff changes only test files and the tests pass on the merge base.` },
         tokens: { type: 'object', description: TOKENS_SHAPE, properties: { net: { type: 'string', enum: ['lower', 'same', 'higher'] }, adds: { type: 'string' }, removes: { type: 'string' }, payer: { type: 'string' }, reason: { type: 'string' } }, required: ['net', 'adds', 'removes', 'payer', 'reason'] },
         testsRun: { type: 'string', description: 'What you ran and the result, verbatim counts' },
@@ -790,7 +791,7 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   const owedQuestion = parseOwedQuestion(args.owedQuestion);
   if (args.owedQuestion !== undefined && !owedQuestion) return refuse(`${OWED_QUESTION_SHAPE}. Nothing was committed or sent.`);
   const owed = owedQuestion ? { owedQuestion } : {};
-  const bad = pathsError(args.paths) ?? uncoveredError(args.uncovered) ?? evidenceError(args.evidence, args.uncovered) ?? (args.testsHead !== undefined && !Array.isArray(args.uncovered) ? 'testsHead goes with uncovered: testsReady is sent only with uncovered, so pass uncovered ([] when every step has a test) with the testsHead' : undefined);
+  const bad = pathsError(args.paths) ?? uncoveredError(args.uncovered) ?? evidenceError(args.evidence, args.uncovered) ?? (args.nothingToImplement !== undefined && (typeof args.nothingToImplement !== 'boolean' || !Array.isArray(args.uncovered)) ? 'nothingToImplement is true or false and goes with uncovered: testsReady is sent only with uncovered' : undefined) ?? (args.testsHead !== undefined && !Array.isArray(args.uncovered) ? 'testsHead goes with uncovered: testsReady is sent only with uncovered, so pass uncovered ([] when every step has a test) with the testsHead' : undefined);
   if (bad) return refuse(`${bad}. Nothing was committed or sent.`);
   const own = ownCardError(ctx, cardId);
   // The testsReady hold mail names this call, also for a card since released from the worker: then it sends that piece alone.
@@ -900,7 +901,7 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   }
 
   const patchBody: Record<string, unknown> = { id: cardId, brief, result: summary, keepPriorResult: true, ...(args.tokens !== undefined ? { tokens: args.tokens } : {}) };
-  if (Array.isArray(args.uncovered)) patchBody.testsReady = { branch: branch.out, worktree: cwd, head: declaredHead, uncovered: args.uncovered, ...(str(args.evidence) ? { evidence: str(args.evidence) } : {}) };
+  if (Array.isArray(args.uncovered)) patchBody.testsReady = { branch: branch.out, worktree: cwd, head: declaredHead, uncovered: args.uncovered, ...(str(args.evidence) ? { evidence: str(args.evidence) } : {}), ...(args.nothingToImplement === true ? { nothingToImplement: true } : {}) };
   const patchPayload = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: heldTests ? { id: cardId, testsReady: patchBody.testsReady } : patchBody };
   const patchFile = queue(outboxDir, `patch-${cardId}`, patchPayload);
   const patched = await awaited('patch_card', patchPayload, patchFile, opts);

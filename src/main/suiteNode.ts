@@ -1,4 +1,4 @@
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from './childProcess';
 import { statSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fallbackCommandDirs, userShellPath, userShellPathAsync } from './shellEnv';

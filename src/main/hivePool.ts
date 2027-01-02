@@ -522,11 +522,21 @@ export async function settleStalePassedReviews(this: HiveManager): Promise<void>
         this.appendLog({ kind: 'passed-review-sweep-skipped', id: s.id, reason: 'the card changed after the sweep read it' });
         continue;
       }
-      if (!this.patchTask(s.id, sweepTaskPatch(card, s.patch) as Partial<Omit<HiveTask, 'id'>>)) {
+      const patch = sweepTaskPatch(card, s.patch) as Partial<Omit<HiveTask, 'id'>>;
+      if (s.patch.status === 'done') {
+        const outcome = this.closeTask(s.id, patch);
+        if (outcome === 'refused') {
+          this.appendLog({ kind: 'passed-review-sweep-skipped', id: s.id, reason: 'the ledger refused the patch' });
+          continue;
+        }
+        this.appendLog({ kind: outcome === 'held' ? 'passed-review-landed-held' : 'passed-review-landed', id: s.id, verdict: s.verdict });
+        continue;
+      }
+      if (!this.patchTask(s.id, patch)) {
         this.appendLog({ kind: 'passed-review-sweep-skipped', id: s.id, reason: 'the ledger refused the patch' });
         continue;
       }
-      const kind = s.start ? 'passed-review-returned' : s.patch.status === 'done' ? 'passed-review-landed' : s.verdict === 'gone' ? 'passed-review-gone' : 'passed-review-cleared';
+      const kind = s.start ? 'passed-review-returned' : s.verdict === 'gone' ? 'passed-review-gone' : 'passed-review-cleared';
       this.appendLog({ kind, id: s.id, verdict: s.verdict, ...(s.start ? { to: s.start } : {}), ...(s.patch.preferredAssignee ? { preferredAssignee: s.patch.preferredAssignee } : {}) });
       if (s.start) this.startOrRequeueTodoCard(s.id, s.start);
     }

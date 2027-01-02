@@ -13,6 +13,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { until } = require('../test-support/wait.cjs');
 const { FIXTURE, MAX_TIMER_MS } = require('../test-support/parked-fixtures.cjs');
+const { spawnHeld } = require('../test-support/held-child.cjs');
 
 const ROOT = path.join(__dirname, '..');
 
@@ -129,7 +130,7 @@ test('no probe fixture arms a finite timer', async (t) => {
 
 test('a probe does not count another process\'s role as its own', async (t) => {
   const f = start(t, 'approved', { omit: 'grandchild' });
-  const decoy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'another-fixture'], { stdio: 'ignore' });
+  const decoy = spawnHeld({ args: ['another-fixture'] });
   t.after(() => decoy.kill('SIGKILL'));
   await until(() => f.out.includes('ready') || f.exited);
   const rows = [...descendants(f.child.pid), ...processTable().filter((r) => r.pid === decoy.pid)];

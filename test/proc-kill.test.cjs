@@ -12,19 +12,11 @@
  */
 
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const ts = require('typescript');
 const { spawn, execFileSync } = require('node:child_process');
 
-const SRC = path.join(__dirname, '..', 'src', 'main', 'procKill.ts');
-const out = fs.mkdtempSync(path.join(os.tmpdir(), 'prockill-'));
-const js = ts.transpileModule(fs.readFileSync(SRC, 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
-}).outputText;
-fs.writeFileSync(path.join(out, 'procKill.js'), js, 'utf8');
-const { isAlive, hardKillTree, ensureKilled, groupMembers, shouldSweep, reapTreesNow } = require(path.join(out, 'procKill.js'));
+const loadTs = require('../test-support/load-ts.cjs');
+const { isAlive, hardKillTree, ensureKilled, groupMembers, shouldSweep, reapTreesNow } = loadTs('src/main/procKill.ts');
 
 if (process.platform === 'win32') {
   console.log('  ok  (win32: smoke import only - POSIX group semantics not applicable)');

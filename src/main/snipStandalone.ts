@@ -4,9 +4,8 @@
  * so it can run beside a Camp that is starting or hung.
  */
 import { app, Notification } from 'electron';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { campTempDir } from './campTempDir';
 import { readConfig } from './config';
 import { installMainLocalIpc } from './mainLocalIpc';
 import { removeTreeSync } from './removeTree';
@@ -35,7 +34,7 @@ function notify(out: SnipOutcome): Promise<void> {
 export function runSnipStandalone(argv: readonly string[] = process.argv): void {
   const log = (line: string): void => console.log(`[snip] ${line}`);
   // Chromium's own files: a Camp starting meanwhile opens the ones in userData.
-  const session = mkdtempSync(join(tmpdir(), 'camp-snip-'));
+  const session = campTempDir('snip');
   app.setPath('sessionData', session);
   // The page reads the roster with sendSync while it loads, which hangs it when nothing answers.
   installMainLocalIpc();

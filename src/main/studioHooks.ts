@@ -11,7 +11,7 @@
  * Claude Code sessions already execute ~/.claude/settings.json natively, so
  * HookServer skips this dispatcher when provider === 'claude'.
  */
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';

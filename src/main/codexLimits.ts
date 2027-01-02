@@ -8,7 +8,7 @@
  * "codex", primary: {used_percent, window_minutes, resets_at}, secondary: {...} }`.
  */
 import { ipcMain } from './electronBridge';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { closeSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';

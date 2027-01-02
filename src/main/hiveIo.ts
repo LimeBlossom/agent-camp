@@ -3,7 +3,7 @@
 import type { AgentUsageSample } from './usage';
 import { HIVE_COMMIT_MAX_FILE_BYTES, type HiveCommitHealth, excludePathspecs, oversizedPaths, removeTmpObjects } from './hiveCommitGuard';
 import { basename, join, resolve } from 'node:path';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from './childProcess';
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { HIVE_COMMIT_MAX_DELAY_MS, HIVE_COMMIT_PATHSPECS, HIVE_COMMIT_QUIET_MS, HIVE_GIT_ASYNC_TIMEOUT_MS, HIVE_GIT_CONFIG, HIVE_GIT_MAX_BUFFER, MESSAGE_CACHE_MAX, combinedCommitMessage, deepFreeze, delay, dropUndefinedDeep, ensureMineIgnore, livePathspecs, shortRand, type HiveMessage } from './hiveTypes';

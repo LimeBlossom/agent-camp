@@ -12,6 +12,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
+const { spawnHeldShell } = require('../test-support/held-child.cjs');
 
 const {
   UnityBroker, unityShutdownStarted, unityCleanBatchmodeExit, UNITY_HUNG_AFTER_WORK_MINUTES_DEFAULT, UNITY_STALL_MINUTES_DEFAULT
@@ -258,7 +259,7 @@ async function adoptedHungRun(t, logText, args) {
     stallMinutes: () => 60,
     hungAfterWorkMinutes: () => 1
   }));
-  const child = spawn('sh', ['-c', 'sleep 300', 'fake-unity', '-logFile', log], { detached: true, stdio: 'ignore' });
+  const child = spawnHeldShell(['fake-unity', '-logFile', log], { detached: true });
   child.unref();
   t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
   const result = () => { try { return JSON.parse(fs.readFileSync(path.join(resultsDir, 'result.json'), 'utf8')); } catch { return null; } };

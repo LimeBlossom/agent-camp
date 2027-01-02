@@ -246,7 +246,7 @@ export function redOnBaseReopen(card: { id: unknown; status?: unknown; testsRead
   if (!isRaw(ready) || ready.head !== head) return null;
   if (isPinCard(card)) return pinReopen(card, run);
   if (isCoverageCard(card as StepsCard)) return run.red ? coverageRedReopen(card, run) : null;
-  if (run.red) return run.greenAtHead ? greenAtHeadReopen(card, run.greenAtHead.redCommit) : null;
+  if (run.red) return run.greenAtHead && ready.nothingToImplement !== true ? greenAtHeadReopen(card, run.greenAtHead.redCommit) : null;
   // oldRed is set only by a test-fix run, asked for or derived.
   if (run.testsOnly && run.oldRed === true) return null;
   if (ready.kind === TEST_FIX_KIND && run.testsOnly) {

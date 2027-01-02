@@ -5,7 +5,7 @@
  * the last list main sent when main does not answer in ALLOW_QUERY_TIMEOUT_MS; deny, connect-fail
  * and in-flight reports come back by message.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from './childProcess';
 import type { JailProxyDenyDetails } from './agentJail';
 import type { JailProxyConnectFailInfo, JailProxyHandle, JailProxyOptions } from './jailProxy';
 

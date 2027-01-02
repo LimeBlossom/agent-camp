@@ -108,20 +108,22 @@ function harness(t, deps = {}) {
   return { disk, main, fio, project, newCamp, doors, request, startAndLeave, keepAlive };
 }
 
-test('an adopted run keeps its asset source from other runs until it ends', linuxOnly, async (t) => {
-  const h = harness(t);
+test('an adopted run keeps a run on its asset source waiting until it ends', linuxOnly, async (t) => {
+  const h = harness(t, { agent: () => ({ unity: true, cwd: '/fake/md-unity-holds', extraDirs: [] }) });
+  h.disk.mkdirSync(path.join(h.main, 'ProjectSettings'), { recursive: true });
+  h.disk.writeFileSync(path.join(h.main, 'ProjectSettings', 'ProjectVersion.txt'), 'm_EditorVersion: 6000.3.11f1\n');
   const end = h.keepAlive(await h.startAndLeave('agent', h.project('Clone1')));
   const camp = h.newCamp();
   await camp.tick();
   assert.equal(camp.activeRuns().length, 1, 'the run was adopted');
 
-  const second = h.request(path.join(path.dirname(path.dirname(h.doors.agent.queue)), 'a2', 'unity-requests'), 'r2', h.project('Clone2'));
+  const second = h.request(path.join(path.dirname(path.dirname(h.doors.agent.queue)), 'a2', 'unity-requests'), 'r2', h.main);
   let out = null;
   void camp.handle('a2', second).then((o) => { out = o; });
   await until(() => out || h.fio.children.length > 1);
-  assert.equal(h.fio.children.length, 1, 'a second Unity must not write the same source');
+  assert.equal(h.fio.children.length, 1, 'a Unity on the source must not change art the adopted run reads');
   assert.equal(out.status, 'deferred');
-  assert.match(out.reason, /a1\/r1 holds gitignored asset source \/fake\/md-unity-holds\/main/);
+  assert.match(out.reason, /a1\/r1 mounts gitignored assets from \/fake\/md-unity-holds\/main/);
 
   end();
   await camp.tick();

@@ -1,14 +1,14 @@
 /**
- * Sends opportunity alerts from a timer outside Camp, so they arrive while Camp is closed. Only reads the hive.
+ * Sends opportunity alerts from a timer outside Camp, so they arrive while Camp is closed. Reads the hive; a failed send is left there for Camp to report.
  * Usage: node opportunityAlertRunner.js <settings.json>
  * Settings: { "hiveRoot": "...", "stateFile": "...", "command": ["program", "arg", "{message}"], "leads"?: { "step": [3,1,0], "closing": [14,7,3,1,0] } }
  * The command delivers one message ({message} is replaced by its text) and must exit 0 only when it was delivered.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync } from './childProcess';
 import { DEFAULT_ALERT_LEADS, alertMessage, localDay, opportunityViews, planOpportunityAlerts, type AlertLeads, type OpportunityAlert } from '../shared/opportunities';
-import { OPPORTUNITIES_FILE, OPPORTUNITY_CHANGES_DIR, queuedChanges, readCards, readOpportunities } from './opportunityStore';
+import { OPPORTUNITIES_FILE, OPPORTUNITY_CHANGES_DIR, queueSendFailure, queuedChanges, readCards, readOpportunities } from './opportunityStore';
 
 export interface AlertSettings { hiveRoot: string; stateFile: string; command: string[]; leads?: Partial<AlertLeads> }
 
@@ -45,24 +45,66 @@ export function dueAlerts(settings: AlertSettings, now: Date, everSent: boolean)
   }
 }
 
+/** Names a failed send without its arguments, which differ for every message. */
+function failureOf(e: unknown): string {
+  const { code, status, signal } = e as { code?: string; status?: number | null; signal?: string | null };
+  if (code === 'ETIMEDOUT') return 'the command timed out';
+  if (typeof status === 'number') return `the command exited ${status}`;
+  if (signal) return `the command was killed by ${signal}`;
+  return code ? `the command could not start (${code})` : 'the send failed';
+}
+
+/** Sends what is due and returns how many alerts went out. Throws after trying them all if any send failed. */
 export function runAlerts(settings: AlertSettings, send: (message: string) => void, now = new Date()): number {
   let sent: string[] = [];
-  const ran = fs.existsSync(settings.stateFile);
+  /** Errors Camp has been told about, so an hourly retry does not repeat them. */
+  let reported: string[] = [];
   // A damaged state file repeats alerts, which is better than losing one.
-  try { if (ran) sent = (JSON.parse(fs.readFileSync(settings.stateFile, 'utf8')) as { sent: string[] }).sent ?? []; } catch { sent = []; }
+  try {
+    if (fs.existsSync(settings.stateFile)) {
+      const state = JSON.parse(fs.readFileSync(settings.stateFile, 'utf8')) as { sent?: string[]; reported?: string[] };
+      sent = state.sent ?? [];
+      reported = state.reported ?? [];
+    }
+  } catch { sent = []; }
   const due = dueAlerts(settings, now, sent.length > 0);
   const fresh = due.filter((a) => !sent.includes(a.key));
   if (!fresh.length) return 0;
+  const save = (): void => {
+    fs.mkdirSync(path.dirname(settings.stateFile), { recursive: true });
+    fs.writeFileSync(`${settings.stateFile}.tmp`, JSON.stringify({ sent, reported }, null, 2), 'utf8');
+    fs.renameSync(`${settings.stateFile}.tmp`, settings.stateFile);
+  };
+  const failures = new Map<string, string[]>();
+  let delivered = 0;
   // One message per opportunity: a channel that cuts long messages cannot cut one off the end of a batch.
   for (const id of [...new Set(fresh.map((a) => a.opportunityId))]) {
     const mine = fresh.filter((a) => a.opportunityId === id);
-    send(alertMessage(mine));
+    try {
+      send(alertMessage(mine));
+    } catch (e) {
+      const error = failureOf(e);
+      failures.set(error, [...(failures.get(error) ?? []), ...mine.map((a) => `${a.heading}: ${a.line}`)]);
+      continue;
+    }
+    delivered += mine.length;
     sent = [...sent, ...mine.map((a) => a.key)];
-    fs.mkdirSync(path.dirname(settings.stateFile), { recursive: true });
-    fs.writeFileSync(`${settings.stateFile}.tmp`, JSON.stringify({ sent }, null, 2), 'utf8');
-    fs.renameSync(`${settings.stateFile}.tmp`, settings.stateFile);
+    save();
   }
-  return fresh.length;
+  // A delivery clears every error this run did not hit again.
+  if (delivered) reported = reported.filter((error) => failures.has(error));
+  for (const [error, reminders] of failures) {
+    if (reported.includes(error)) continue;
+    try {
+      queueSendFailure(settings.hiveRoot, { error, reminders }, now);
+      reported = [...reported, error];
+    } catch (e) {
+      console.error('could not report the failed send to Camp:', e instanceof Error ? e.message : String(e));
+    }
+  }
+  save();
+  if (failures.size) throw new Error(`opportunity alert(s) not sent: ${[...failures.keys()].join(', ')}`);
+  return delivered;
 }
 
 export function commandSender(command: readonly string[]): (message: string) => void {

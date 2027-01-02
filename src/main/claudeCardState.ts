@@ -10,6 +10,15 @@ export function sendBackMark(card: HiveTask): string {
   return `${card.sendBacks ?? 0}:${card.sentBackHead?.at ?? ''}`;
 }
 
+/** Whether a review accepted `head` and no send-back or ~/.claude change has reopened it since: no new review opens on it. */
+export function acceptStandsAt(card: HiveTask, head: string): boolean {
+  const history = Array.isArray(card.reviewHistory) ? card.reviewHistory : [];
+  const accepted = [...history].reverse().find((h) => h.verdict === 'accept' && h.head === head);
+  if (!accepted || claudeOpen(card)) return false;
+  if (card.sentBackHead && card.sentBackHead.at >= accepted.at) return false;
+  return !history.some((h) => h.verdict === 'send_back' && h.at > accepted.at);
+}
+
 /** The card was closed before its change landed: the change is over, and a reopened card starts without it. */
 export const DROPPED = 'dropped';
 
@@ -32,10 +41,10 @@ export function claudeOpen(card: HiveTask | undefined): boolean {
   return c.route === 'lime' ? limeChangeOpen(card) : c.accepted?.mark !== sendBackMark(card);
 }
 
-/** A small card's done gets no review, unless its ~/.claude change needs one or it was sent back with no code change:
- *  nothing merges at a sent-back head without a new accept. */
+/** A small card's done gets no review, unless its ~/.claude change needs one or it was sent back:
+ *  nothing merges at a sent-back head without a new accept, so any sent-back small card needs the review too. */
 export function smallCardSkipsReview(card: HiveTask): boolean {
-  return isSmallCard(card as { lane?: unknown }) && !claudeOpen(card) && !card.sentBackHead?.noCodeChange;
+  return isSmallCard(card as { lane?: unknown }) && !claudeOpen(card) && !card.sentBackHead;
 }
 
 /** The commit a review of the card reads now: none once Lime's no, a refusal or the landing ended it. */

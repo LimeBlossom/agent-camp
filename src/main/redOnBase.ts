@@ -1,10 +1,11 @@
-import { execFile, type ExecFileException } from 'node:child_process';
+import { execFile, type ExecFileException } from './childProcess';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { removeTreeSync } from './removeTree';
 import { campTempDir } from './campTempDir';
 import { cardBaseAsync } from './cardRange';
 import { cleanGitEnv, suiteNode } from './suiteNode';
+import { onlyTestFiles } from './testsCheckpoint';
 import { removeWorktreeGuarded } from './worktreeGuard';
 import { fenceHost } from './hostFence';
 
@@ -73,6 +74,18 @@ export const TEST_FIX_KIND = 'test-fix';
 
 const BASES = ['refs/heads/lime/local', 'refs/heads/main', 'refs/heads/master'];
 export const TEST_FILE = /^test\/.+\.test\.(?:cjs|mjs|js)$/;
+/** A bash test script by name: test-unity-art.sh, unity-art.test.sh. Run at the head only (redAtHead), never against the base. */
+export const SHELL_TEST_FILE = /(?:^|\/)test[-_][^/]*\.(?:sh|bash)$|[-_.]test\.(?:sh|bash)$/;
+/** Code a test can be written in. Data beside tests (fixture files, Unity .meta and .asmdef) is not. */
+const TEST_SOURCE = /\.(?:[cm]?[jt]sx?|cs|rs|go|py|sh|bash|bats|java|kts?|swift|rb|php|lua|gd|c|cc|cpp|m|mm)$/;
+/** Code and data that tests load: no test of its own to run. */
+const HELPER_PATH = /(^|\/)(test-support|fixtures)\//;
+/** A script tests source, by name: test_helper.bash, test-common.sh. Not run, and like any test file not run it leaves a green verdict open. */
+const SHELL_HELPER = /[-_](?:helpers?|utils?|lib|common|setup)\.(?:sh|bash)$/;
+/** A changed file redAtHead starts as a test of its own; a fixture or helper would report its own exit code as the head's. */
+const runsAtHead = (f: string): boolean => (TEST_FILE.test(f) || (SHELL_TEST_FILE.test(f) && !SHELL_HELPER.test(f))) && !HELPER_PATH.test(f);
+/** Bash's exit codes for a command it could not execute or find. */
+const SHELL_CANNOT_RUN = new Set([126, 127]);
 const TESTS_DIR = 'test/';
 const RUN_TIMEOUT_MS = 240 * 1000;
 const OUTPUT_TAIL_CHARS = 4000;
@@ -93,6 +106,12 @@ export const exec = (file: string, args: string[], opts: { cwd: string; env: Nod
 /** A worker's test files with node --test, behind the host fence: they are not reviewed yet. */
 const testRun = (cwd: string, files: string[]) => {
   const run = fenceHost(suiteNode(), ['--test', ...files]);
+  return exec(run.file, run.args, { cwd, env: runEnv(), timeout: RUN_TIMEOUT_MS });
+};
+
+/** A worker's shell test, behind the same fence. */
+const scriptRun = (cwd: string, script: string) => {
+  const run = fenceHost('bash', [`./${script}`]);
   return exec(run.file, run.args, { cwd, env: runEnv(), timeout: RUN_TIMEOUT_MS });
 };
 
@@ -157,10 +176,30 @@ async function runDetached(worktree: string, at: string, files: string[], kind: 
     // No new or changed tests (a test-fix diff that only deletes the stale test): nothing to run, so not red.
     if (!files.length) return { red: false, output: '', ...(oldRed === undefined ? {} : { oldRed }) };
     if (filesFrom && !(await git(wt, ['checkout', filesFrom, '--', ...files])).ok) return null;
-    const run = await testRun(wt, files);
-    // A timeout is red (the run did not pass); a spawn failure (no string-free exit code) means the check cannot run.
-    if (unrunnable(run)) return null;
-    return { red: run.error !== null, output: `${run.stdout}${run.stderr}`.slice(-OUTPUT_TAIL_CHARS), ...(oldRed === undefined ? {} : { oldRed }) };
+    const scripts = files.filter((f) => SHELL_TEST_FILE.test(f));
+    const nodeFiles = files.filter((f) => !SHELL_TEST_FILE.test(f));
+    let red = false;
+    let output = '';
+    // A run that cannot tell never hides a later red one: keep going, and give no verdict only when nothing went red.
+    let untold = false;
+    if (nodeFiles.length) {
+      const run = await testRun(wt, nodeFiles);
+      // A timeout is red (the run did not pass); a spawn failure (no string-free exit code) means the check cannot run.
+      if (unrunnable(run)) untold = true;
+      else {
+        red = run.error !== null;
+        output = `${run.stdout}${run.stderr}`;
+      }
+    }
+    for (const script of red ? [] : scripts) {
+      const run = await scriptRun(wt, script);
+      // A script that timed out or misses a command says nothing about the fix: it may need a tool or files this tree lacks.
+      if (unrunnable(run) || run.error?.killed || SHELL_CANNOT_RUN.has(Number(run.error?.code))) { untold = true; continue; }
+      output += `${run.stdout}${run.stderr}`;
+      if (run.error !== null) { red = true; break; }
+    }
+    if (untold && !red) return null;
+    return { red, output: output.slice(-OUTPUT_TAIL_CHARS), ...(oldRed === undefined ? {} : { oldRed }) };
   } finally {
     await removeWorktreeGuarded(wt, { reason: 'red-on-base scratch tree', force: 1 }, (a) => git(worktree, a)).out;
     try { removeTreeSync(dir); } catch { /* temp dir cleanup is best effort */ }
@@ -218,15 +257,31 @@ async function greenAtHeadOf(worktree: string, base: string, head: string, files
   return { redCommit: null };
 }
 
+/** The branch tip when it has moved past `head` (the fix committed on top of a testsReady head), else `head`. */
+export async function tipPast(worktree: string, branch: string, head: string): Promise<string> {
+  const tip = await git(worktree, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]);
+  if (!tip.ok || !(await git(worktree, ['merge-base', '--is-ancestor', head, tip.stdout.trim()])).ok) return head;
+  return tip.stdout.trim();
+}
+
 /**
  * Card loojw1: runs the branch's new or changed test files at the committed `head` itself (a detached worktree, so
- * uncommitted worktree edits do not count). Green means the head already holds the fix. Null when the check cannot run.
+ * uncommitted worktree edits do not count). Green means the head already holds the fix. Null when the check cannot run,
+ * and when the runnable tests pass beside a changed test it did not start (C#, a .spec.js, a shell script not named as a test): that one could still be red.
  */
 export async function redAtHead(worktree: string, head: string, knownBase?: string): Promise<{ red: boolean; files: string[]; output: string } | null> {
-  const changedSet = await changedTests(worktree, head, knownBase);
+  const changedSet = await changedTests(worktree, head, knownBase, true);
   if (!changedSet) return null;
-  const run = await runDetached(worktree, head, changedSet.files, 'red-at-head');
-  return run && { red: run.red, files: changedSet.files, output: run.output };
+  const diff = await git(worktree, ['diff', '--name-only', '--no-renames', '--diff-filter=AM', changedSet.base, head]);
+  if (!diff.ok) return null;
+  const changed = diff.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+  const files = changed.filter(runsAtHead);
+  if (!files.length) return null;
+  const run = await runDetached(worktree, head, files, 'red-at-head');
+  if (!run) return null;
+  const unrun = (f: string) => !files.includes(f) && TEST_SOURCE.test(f) && !HELPER_PATH.test(f) && onlyTestFiles([f]);
+  if (!run.red && changed.some(unrun)) return null;
+  return { red: run.red, files, output: run.output };
 }
 
 /** Card 2217: the base check for one testsReady; a test-fix testsReady, or one with no kind on a tests-only diff, also runs the old tests on the base. `run` is the caller's redOnBase binding, so a stubbed module export still reaches it. */

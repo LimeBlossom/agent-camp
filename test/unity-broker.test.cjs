@@ -283,7 +283,7 @@ test('clearStaleUnityLock removes a lock no Unity on that project holds, and lea
 test('bwrap argv binds only the project, results and Unity user dirs writable', () => {
   const argv = bwrapArgv({
     project: '/p', resultsDir: '/r', userDirs: unityUserDirs('/home/u', true),
-    gpuNodes: ['/dev/dri', '/dev/nvidia0'], x11Socket: '/tmp/.X11-unix/X7', unshareNet: true, command: ['/U', '-batchmode']
+    gpuNodes: ['/dev/dri', '/dev/nvidia0'], x11Socket: '/tmp/.X11-unix/X7', unshareNet: true, hiddenDirs: [], command: ['/U', '-batchmode']
   });
   const binds = [];
   for (let i = 0; i < argv.length; i++) if (argv[i] === '--bind') binds.push(argv[i + 1]);
@@ -299,7 +299,7 @@ test('bwrap argv binds only the project, results and Unity user dirs writable', 
 test('a Unity run keeps its private display: its jail never drops DISPLAY, and its env names that display', () => {
   const argv = bwrapArgv({
     project: '/p', resultsDir: '/r', userDirs: unityUserDirs('/home/u', true),
-    gpuNodes: [], x11Socket: '/tmp/.X11-unix/X42', unshareNet: true, command: ['/U']
+    gpuNodes: [], x11Socket: '/tmp/.X11-unix/X42', unshareNet: true, hiddenDirs: [], command: ['/U']
   });
   const options = argv.slice(0, argv.indexOf('--'));
   assert.ok(!options.some((x, i) => x === '--unsetenv' && options[i + 1] === 'DISPLAY'), 'the broker jail does not drop DISPLAY');
@@ -309,7 +309,7 @@ test('a Unity run keeps its private display: its jail never drops DISPLAY, and i
 test('the package cache ~/.cache/Unity is writable in the sandbox, not the whole ~/.cache', () => {
   const argv = bwrapArgv({
     project: '/p', resultsDir: '/r', userDirs: unityUserDirs('/home/u', true),
-    gpuNodes: [], x11Socket: null, unshareNet: true, command: ['/U']
+    gpuNodes: [], x11Socket: null, unshareNet: true, hiddenDirs: [], command: ['/U']
   });
   const i = argv.indexOf('/home/u/.cache/Unity');
   assert.deepEqual(argv.slice(i - 1, i + 2), ['--bind', '/home/u/.cache/Unity', '/home/u/.cache/Unity']);
@@ -433,7 +433,7 @@ test('a run whose log shows the EROFS cache failure reports that cause, marked e
 test('bwrap argv covers the sound-server sockets so Unity plays no audio', () => {
   const argv = bwrapArgv({
     project: '/p', resultsDir: '/r', userDirs: [], gpuNodes: [], x11Socket: null, unshareNet: true,
-    audioSockets: ['/run/user/1000/pipewire-0'], audioDirs: ['/run/user/1000/pulse'], command: ['/U']
+    audioSockets: ['/run/user/1000/pipewire-0'], audioDirs: ['/run/user/1000/pulse'], hiddenDirs: [], command: ['/U']
   });
   const i = argv.indexOf('/run/user/1000/pipewire-0');
   assert.deepEqual(argv.slice(i - 2, i + 1), ['--ro-bind', '/dev/null', '/run/user/1000/pipewire-0']);
@@ -482,6 +482,8 @@ function harness(t, { unity = true, unityScript, displayError, resultsRoot, jour
     ...(maxConcurrent ? { maxConcurrent } : {}),
     ...(packageCacheSource ? { packageCacheSource: () => packageCacheSource } : {}),
     ...(journal ? { earlyoomJournal: journal } : {}),
+    // The pid OOM_LINE names, as the run's own Unity.
+    unityPids: () => [88123],
     startDisplay: async () => {
       if (displayError) return { error: displayError };
       displays.started++;
@@ -535,6 +537,19 @@ test('a queued request is checked again at launch when its checkout lost files m
   slots = 2;
   assert.equal((await h.broker.handle('a1', f)).status, 'done');
   assert.match(resultOf(h, 'later').reason, /lacks 3000 gitignored art files/);
+});
+
+test('a Unity run cannot read the home folders the agent jail hides', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t);
+  const ssh = path.join(h.home, 'userhome', '.ssh');
+  fs.mkdirSync(ssh, { recursive: true });
+  const seen = path.join(h.home, 'argv.txt');
+  fs.writeFileSync(path.join(h.home, 'bwrap'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${seen}'\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n`, { mode: 0o755 });
+  assert.equal((await h.broker.handle('a1', h.request('keys.json', { project: h.proj, args: ['-quit'] }))).status, 'done');
+  const argv = fs.readFileSync(seen, 'utf8').split('\n');
+  const at = argv.indexOf(fs.realpathSync(ssh));
+  assert.equal(argv[at - 1], '--tmpfs');
+  assert.ok(at > argv.slice(0, argv.indexOf('--')).lastIndexOf('--bind'), 'no later bind shows it again');
 });
 
 test('a few missing files are still mounted and run', { skip: process.platform !== 'linux' }, async (t) => {
@@ -1085,7 +1100,7 @@ test('each run gets a private PlayerPrefs folder laid over the shared one', () =
   assert.equal(playerPrefsDir('/home/me', '  companyName: ../x\n  productName: Game\n'), null, 'a path-like name is refused');
   assert.equal(playerPrefsDir('/home/me', 'nothing here'), null);
   const argv = bwrapArgv({ project: '/p', resultsDir: '/r', userDirs: ['/home/me/.config/unity3d'], gpuNodes: [], x11Socket: null, unshareNet: true,
-    overlays: [{ src: '/r/player-prefs', dst: '/home/me/.config/unity3d/DefaultCompany/SphereSurvivors' }], command: ['unity'] });
+    overlays: [{ src: '/r/player-prefs', dst: '/home/me/.config/unity3d/DefaultCompany/SphereSurvivors' }], hiddenDirs: [], command: ['unity'] });
   const user = argv.indexOf('/home/me/.config/unity3d');
   const over = argv.indexOf('/r/player-prefs');
   assert.ok(user > 0 && over > user, 'the overlay is bound after the shared user dir, so it wins');
@@ -1163,8 +1178,11 @@ function runTestsResult(t, xml) {
     + (xml === null ? '' : `cat > "$OUT" <<'XMLEOF'\n${xml}\nXMLEOF\n`) + 'exit 0\n';
   return harness(t, { unityScript: script });
 }
+// A run earlyoom killed goes back to the queue once; the result under test is the one it reports.
 async function runTests(h, id, args) {
-  const out = await h.broker.handle('a1', h.request(`${id}.json`, { project: h.proj, args }));
+  const file = h.request(`${id}.json`, { project: h.proj, args });
+  let out = await h.broker.handle('a1', file);
+  if (out.status === 'deferred') out = await h.broker.handle('a1', file);
   return out.result;
 }
 const RUN_ARGS = ['-runTests', '-testPlatform', 'EditMode', '-testFilter', 'Ns.Foo', '-quit'];
@@ -1240,6 +1258,20 @@ function assertEarlyoom(r) {
 }
 const LINUX = { skip: process.platform !== 'linux' };
 
+test('earlyoom: a kill line for another run\'s Unity is not blamed on this one', LINUX, async (t) => {
+  const other = OOM_LINE.replace('process 88123', 'process 99001');
+  const h = harness(t, { unityScript: unityScriptThat('exit 1'), journal: journalStub(other) });
+  const r = await runTests(h, 'x1', RUN_ARGS);
+  assert.doesNotMatch(r.reason, /earlyoom/);
+  assert.equal(h.logs.some((e) => e.kind === 'unity-earlyoom-retry'), false);
+});
+
+test('earlyoom: this run\'s kill is found behind another run\'s', LINUX, async (t) => {
+  const other = OOM_LINE.replace('process 88123', 'process 99001');
+  const h = harness(t, { unityScript: unityScriptThat('exit 143'), journal: journalStub(`${other}\n${OOM_LINE}`) });
+  assertEarlyoom(await runTests(h, 'x2', RUN_ARGS));
+});
+
 test('earlyoom: Unity killed by SIGTERM with an earlyoom journal line reports earlyoom', LINUX, async (t) => {
   const j = journalStub(OOM_LINE + '\n');
   const h = harness(t, { unityScript: unityScriptThat('kill -TERM $$'), journal: j });
@@ -1271,8 +1303,8 @@ test('earlyoom: the journal is asked from this run\'s start, not from the epoch'
   const h = harness(t, { unityScript: unityScriptThat('exit 0'), journal: j });
   const before = Date.now();
   await runTests(h, 'o5', RUN_ARGS);
-  assert.equal(j.calls.length, 1);
-  assert.ok(j.calls[0] >= before - 1000 && j.calls[0] <= Date.now(), `sinceMs ${j.calls[0]} is the run start`);
+  assert.equal(j.calls.length, 2, 'the run and its one retry');
+  for (const since of j.calls) assert.ok(since >= before - 1000 && since <= Date.now(), `sinceMs ${since} is the run start`);
 });
 
 test('no earlyoom line: exit 0 with no results.xml still says the filter matched nothing', LINUX, async (t) => {
@@ -1520,38 +1552,84 @@ function multiCloneHarness(t, { unityScript, gitignoredAssets, unityProcesses, m
   return { logs, home, hive, ws, broker, notes, request, preflightRequest };
 }
 
-test('two clones mounting gitignored assets from the same source are serialized; different sources still run together', { skip: process.platform !== 'linux' }, async (t) => {
-  const main1 = path.join(tmp('gia-src1-'), 'Main1');
-  const main2 = path.join(tmp('gia-src2-'), 'Main2');
-  fs.mkdirSync(path.join(main1, 'Assets', 'Protofactor'), { recursive: true });
-  fs.mkdirSync(path.join(main2, 'Assets', 'Protofactor'), { recursive: true });
-  fs.writeFileSync(path.join(main1, 'Assets', 'Protofactor', 'a.meta'), '1\n');
-  fs.writeFileSync(path.join(main2, 'Assets', 'Protofactor', 'b.meta'), '2\n');
-  const h = multiCloneHarness(t, {
-    gitignoredAssets: (p) => (p.endsWith('Clone3')
-      ? { source: main2, folders: ['Assets/Protofactor'] }
-      : { source: main1, folders: ['Assets/Protofactor'] })
+/** A Unity that runs until its project folder holds a file named release. */
+const UNTIL_RELEASED = '#!/bin/sh\np=\nwhile [ $# -gt 0 ]; do [ "$1" = "-projectPath" ] && p="$2"; shift; done\nwhile [ ! -e "$p/release" ]; do sleep 0.02; done\nexit 0\n';
+const release = (project) => fs.writeFileSync(path.join(project, 'release'), '');
+
+/** Clones and the main checkout their art comes from, with room for three runs, each going until released. */
+function sharedSourceHarness(t) {
+  let main = null;
+  let h = null;
+  let projects = [];
+  // Before the harness's own clean-up, which takes away the folders the runs watch.
+  t.after(async () => { for (const p of projects) release(p); await until(() => h.broker.running.size === 0); });
+  h = multiCloneHarness(t, {
+    unityScript: UNTIL_RELEASED, maxConcurrent: () => 3,
+    gitignoredAssets: (p) => (p === main ? null : { source: main, folders: ['Assets/Protofactor'] })
   });
-  const clone1 = unityProject(path.join(h.ws, 'Clone1'));
-  const clone2 = unityProject(path.join(h.ws, 'Clone2'));
-  const clone3 = unityProject(path.join(h.ws, 'Clone3'));
+  main = unityProject(path.join(h.ws, 'Main'));
+  fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.meta'), '1\n');
+  const clone = (n) => unityProject(path.join(h.ws, `Clone${n}`));
+  projects = [main, clone(1), clone(2), clone(3)];
+  return { ...h, main, clones: projects.slice(1) };
+}
 
-  const run1 = h.broker.handle('a1', h.request('a1', 'r1.json', { project: clone1, args: ['-quit'] }));
-  const req2 = h.request('a2', 'r2.json', { project: clone2, args: ['-quit'] });
-  const deferred2 = await h.broker.handle('a2', req2);
-  assert.equal(deferred2.status, 'deferred', 'second clone sharing main1 must defer while clone1 runs');
-  assert.equal(fs.existsSync(req2), true, 'deferred request stays in queue');
+test('clones mounting gitignored assets from the same source run at the same time, an agent run and a gate run alike', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = sharedSourceHarness(t);
+  const [c1, c2, c3] = h.clones;
+  const runs = [
+    h.broker.handle('a1', h.request('a1', 'r1.json', { project: c1, args: ['-quit'] })),
+    h.broker.handle('a2', h.request('a2', 'r2.json', { project: c2, args: ['-quit'] })),
+    h.broker.handlePreflight(h.preflightRequest('pf1.json', { project: c3, args: ['-quit'] }))
+  ];
+  assert.equal(h.broker.activeRuns().length, 3, 'all three hold their project at once');
+  for (const p of h.clones) release(p);
+  for (const out of await Promise.all(runs)) assert.equal(out.result?.ok, true, JSON.stringify(out));
+});
 
-  const run3 = h.broker.handle('a3', h.request('a3', 'r3.json', { project: clone3, args: ['-quit'] }));
-  const [out1, out3] = await Promise.all([run1, run3]);
-  assert.equal(out1.status, 'done');
-  assert.equal(out1.result.ok, true, JSON.stringify(out1.result));
-  assert.equal(out3.status, 'done', 'clone3 with a different source runs concurrently');
-  assert.equal(out3.result.ok, true, JSON.stringify(out3.result));
+test('a run on the main checkout waits until the last clone run reading its art has ended', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = sharedSourceHarness(t);
+  const [c1, c2] = h.clones;
+  const run1 = h.broker.handle('a1', h.request('a1', 'r1.json', { project: c1, args: ['-quit'] }));
+  const run2 = h.broker.handle('a2', h.request('a2', 'r2.json', { project: c2, args: ['-quit'] }));
+  assert.equal(h.broker.activeRuns().length, 2);
+  const mainReq = h.request('a3', 'm1.json', { project: h.main, args: ['-quit'] });
+  assert.equal((await h.broker.handle('a3', mainReq)).status, 'deferred');
 
-  const out2 = await h.broker.handle('a2', req2);
-  assert.equal(out2.status, 'done', 'clone2 starts once clone1 releases main1');
-  assert.equal(out2.result.ok, true, JSON.stringify(out2.result));
+  release(c1);
+  assert.equal((await run1).result?.ok, true);
+  const still = await h.broker.handle('a3', mainReq);
+  assert.equal(still.status, 'deferred', 'the first clone run to end must not give up the other one\'s hold');
+  assert.match(still.reason, /a2\/r2/);
+
+  release(c2);
+  assert.equal((await run2).result?.ok, true);
+  release(h.main);
+  assert.equal((await h.broker.handle('a3', mainReq)).result?.ok, true);
+});
+
+test('a clone run does not join others on a source whose own run is queued, so that run gets its turn', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = sharedSourceHarness(t);
+  const [c1, c2, c3] = h.clones;
+  const run1 = h.broker.handle('a1', h.request('a1', 'r1.json', { project: c1, args: ['-quit'] }));
+  const mainReq = h.request('a2', 'm1.json', { project: h.main, args: ['-quit'] });
+  assert.equal((await h.broker.handle('a2', mainReq)).status, 'deferred');
+
+  const later = h.request('a3', 'r3.json', { project: c2, args: ['-quit'] });
+  const waiting = h.broker.handle('a3', later);
+  assert.equal(h.broker.activeRuns().length, 1, 'a later clone run must not keep the source held past the queued main run');
+  const out = await waiting;
+  assert.equal(out.status, 'deferred');
+  assert.match(out.reason, /queued/);
+  const gate = h.broker.handlePreflight(h.preflightRequest('pf1.json', { project: c3, args: ['-quit'] }));
+  assert.equal(h.broker.activeRuns().length, 2, 'a gate run still starts');
+
+  fs.rmSync(mainReq);
+  const joined = h.broker.handle('a3', later);
+  assert.equal(h.broker.activeRuns().length, 3, 'a withdrawn main request holds nobody back');
+  for (const p of h.clones) release(p);
+  for (const o of await Promise.all([run1, gate, joined])) assert.equal(o.result?.ok, true, JSON.stringify(o));
 });
 
 test('a run on the main checkout and a run on a clone mounting from it are serialized in both directions', { skip: process.platform !== 'linux' }, async (t) => {
@@ -1584,7 +1662,7 @@ test('a run on the main checkout and a run on a clone mounting from it are seria
   assert.equal(outClone.result.ok, true, JSON.stringify(outClone.result));
 });
 
-test('handlePreflight serializes on the same gitignored asset source and preserves pre-existing empty mount dirs', { skip: process.platform !== 'linux' }, async (t) => {
+test('a preflight beside an agent run on the same gitignored asset source preserves pre-existing empty mount dirs', { skip: process.platform !== 'linux' }, async (t) => {
   const main = path.join(tmp('gia-pf-main-'), 'Main');
   fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
   fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.meta'), '1\n');
@@ -1597,12 +1675,9 @@ test('handlePreflight serializes on the same gitignored asset source and preserv
 
   const run1 = h.broker.handle('a1', h.request('a1', 'r1.json', { project: clone1, args: ['-quit'] }));
   const pfReq = h.preflightRequest('pf1.json', { project: clone2, args: ['-quit'] });
-  const defPf = await h.broker.handlePreflight(pfReq);
-  assert.equal(defPf.status, 'deferred', 'preflight sharing main must defer while agent run holds main');
-  assert.equal(fs.existsSync(pfReq), true, 'deferred preflight request stays in queue');
-  await run1;
-
-  const outPf = await h.broker.handlePreflight(pfReq);
+  const pf = h.broker.handlePreflight(pfReq);
+  assert.equal(h.broker.activeRuns().length, 2, 'the preflight starts beside the agent run');
+  const [, outPf] = await Promise.all([run1, pf]);
   assert.equal(outPf.status, 'done');
   assert.equal(outPf.result.ok, true, JSON.stringify(outPf.result));
   assert.equal(fs.existsSync(path.join(clone2, 'Assets', 'Protofactor')), true, 'preflight must leave checkout-owned empty folder in place');
@@ -1697,11 +1772,11 @@ test('every gate wait that ends without a result leaves its request for the tick
   }
 });
 
-test('a tick starts the queued merge-gate preflight before an agent run that wants the same asset source', { skip: process.platform !== 'linux' }, async (t) => {
+test('a tick gives the last free slot to the queued merge-gate preflight before an agent run', { skip: process.platform !== 'linux' }, async (t) => {
   const main = path.join(tmp('gia-pf-first-'), 'Main');
   fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
   fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.meta'), '1\n');
-  const h = multiCloneHarness(t, { gitignoredAssets: () => ({ source: main, folders: ['Assets/Protofactor'] }) });
+  const h = multiCloneHarness(t, { maxConcurrent: () => 1, gitignoredAssets: () => ({ source: main, folders: ['Assets/Protofactor'] }) });
   const clone1 = unityProject(path.join(h.ws, 'Clone1'));
   const clone2 = unityProject(path.join(h.ws, 'Clone2'));
   const agentReq = h.request('a1', 'r1.json', { project: clone1, args: ['-quit'] });
@@ -1709,33 +1784,25 @@ test('a tick starts the queued merge-gate preflight before an agent run that wan
   const pfReq = h.preflightRequest(`${newGateRequestId(1)}.json`, { project: clone2, args: ['-quit'] });
 
   await h.broker.tick();
-  assert.equal(fs.existsSync(pfReq), false, 'the gate preflight claims the shared asset source first');
+  assert.equal(fs.existsSync(pfReq), false, 'the gate preflight claims the slot first');
   assert.equal(fs.existsSync(agentReq), true, 'the agent run waits for the gate run');
-
-  await until(async () => { await h.broker.tick(); return !fs.existsSync(agentReq); });
   await until(() => h.broker.running.size === 0);
 });
 
-test('a preflight holding a gitignored asset source makes an agent run mounting from it wait until it ends (card 2349)', { skip: process.platform !== 'linux' }, async (t) => {
-  const main = path.join(tmp('gia-pf-rev-'), 'Main');
-  fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
-  fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.meta'), '1\n');
-  const h = multiCloneHarness(t, { gitignoredAssets: () => ({ source: main, folders: ['Assets/Protofactor'] }) });
-  const clone1 = unityProject(path.join(h.ws, 'Clone1'));
-  const clone2 = unityProject(path.join(h.ws, 'Clone2'));
-
-  const pf = h.broker.handlePreflight(h.preflightRequest('pf1.json', { project: clone1, args: ['-quit'] }));
-  const req = h.request('a1', 'r1.json', { project: clone2, args: ['-quit'] });
+test('a preflight reading a gitignored asset source makes an agent run on that source wait until it ends (card 2349)', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = sharedSourceHarness(t);
+  const pf = h.broker.handlePreflight(h.preflightRequest('pf1.json', { project: h.clones[0], args: ['-quit'] }));
+  const req = h.request('a1', 'm1.json', { project: h.main, args: ['-quit'] });
   const deferred = await h.broker.handle('a1', req);
-  assert.equal(deferred.status, 'deferred', 'agent run sharing main must defer while the preflight holds it');
+  assert.equal(deferred.status, 'deferred', 'an agent run on main must defer while the preflight reads its art');
   assert.match(deferred.reason, /unity-preflight\/pf1/);
   assert.equal(fs.existsSync(req), true, 'deferred request stays in queue');
-  const outPf = await pf;
-  assert.equal(outPf.status, 'done');
+  release(h.clones[0]);
+  assert.equal((await pf).status, 'done');
 
+  release(h.main);
   const out = await h.broker.handle('a1', req);
-  assert.equal(out.status, 'done', 'the agent run starts once the preflight releases main');
-  assert.equal(out.result.ok, true, JSON.stringify(out.result));
+  assert.equal(out.result?.ok, true, JSON.stringify(out));
 });
 
 test('a clone run mounting from a source checkout that a Unity editor has open waits with a notice (card 2347)', { skip: process.platform !== 'linux' }, async (t) => {
@@ -2078,4 +2145,56 @@ test('a freed slot goes to the oldest queued request across agents, not the agen
 
   await until(async () => { await h.broker.tick(); return !fs.existsSync(newest); });
   await until(() => h.broker.running.size === 0);
+});
+
+test('earlyoom: a killed run with no tests is requeued once, then reports the guard whatever it exited with', LINUX, async (t) => {
+  const h = harness(t, { unityScript: unityScriptThat('exit 255'), journal: journalStub(OOM_LINE) });
+  const file = h.request('build.json', { project: h.proj, args: ['-quit'] });
+  const first = await h.broker.handle('a1', file);
+  assert.deepEqual(first, { status: 'deferred', reason: 'killed by earlyoom (low memory), retry queued' });
+  assert.ok(fs.existsSync(file), 'the request is back in the queue');
+  assert.match(h.notes.at(-1).body, /do not resubmit/);
+  const second = await h.broker.handle('a1', file);
+  assert.equal(second.status, 'done', JSON.stringify(second));
+  assert.match(second.result.reason, OOM_REASON);
+  assert.equal(second.result.exitCode, 255);
+  assert.equal(path.basename(path.dirname(second.resultPath)), 'build', 'the retry reports where the first run would have');
+  assert.ok(fs.existsSync(`${path.dirname(second.resultPath)}-earlyoom/unity.log`), 'the killed run keeps its log');
+});
+
+test('earlyoom: a killed merge check is requeued once and its result lands where the requester looks', LINUX, async (t) => {
+  const h = harness(t, { unityScript: unityScriptThat('exit 137'), journal: journalStub(OOM_LINE) });
+  const requests = path.join(h.hive, 'unity-preflight', 'requests');
+  fs.mkdirSync(requests, { recursive: true });
+  const file = path.join(requests, 'pf.json');
+  fs.writeFileSync(file, JSON.stringify({ project: h.proj, args: ['-quit'], executeMethod: 'ReleaseCompileCheck.Run' }));
+  const first = await h.broker.handlePreflight(file);
+  assert.equal(first.status, 'deferred', JSON.stringify(first));
+  assert.ok(fs.existsSync(file));
+  const resultPath = path.join(h.hive, 'unity-preflight', 'results', 'pf', 'result.json');
+  assert.equal(fs.existsSync(resultPath), false, 'no failed check is reported for the first kill');
+  await h.broker.handlePreflight(file);
+  assert.match(JSON.parse(fs.readFileSync(resultPath, 'utf8')).reason, OOM_REASON);
+});
+
+test('earlyoom: a test run that finished and reported failures is not blamed on a kill', LINUX, async (t) => {
+  const j = journalStub(OOM_LINE);
+  const h = harness(t, { unityScript: unityScriptThat('echo "Test run completed. Exiting with code 2 (Failed)." >> "$LOG"; exit 2').replace('\n', '\nLOG="$6"\n'), journal: j });
+  const r = await runTests(h, 'f2', RUN_ARGS);
+  assert.doesNotMatch(r.reason, /earlyoom/);
+  assert.deepEqual(j.calls, []);
+});
+
+test('earlyoom: a run killed while no Camp was watching is requeued at boot, not reported as interrupted', LINUX, async (t) => {
+  const h = harness(t, { journal: journalStub(OOM_LINE) });
+  const file = h.request('gone.json', { project: h.proj, args: ['-quit'] });
+  const running = path.join(h.queue, '.running');
+  const results = path.join(h.hive, 'agents', 'a1', 'unity-results', 'gone');
+  fs.mkdirSync(running);
+  fs.mkdirSync(results, { recursive: true });
+  fs.renameSync(file, path.join(running, 'gone.json'));
+  fs.writeFileSync(path.join(results, 'owner.json'), JSON.stringify({ startedMs: Date.now(), timeoutSec: 60, project: fs.realpathSync(h.proj), unityPids: [88123] }));
+  await h.broker.tick();
+  assert.ok(h.logs.some((e) => e.kind === 'unity-earlyoom-retry' && e.reqId === 'gone'), JSON.stringify(h.logs));
+  assert.ok(fs.existsSync(`${results}-earlyoom/owner.json`));
 });

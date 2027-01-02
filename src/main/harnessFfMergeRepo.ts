@@ -1,7 +1,7 @@
 /**
  * Repo kind and branch resolution for the harness fast-forward merge (moved out of harnessFfMerge.ts to keep it under the line ceiling; no behavior change).
  */
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { hasOpenHumanQA } from './autoUnblockDependents';

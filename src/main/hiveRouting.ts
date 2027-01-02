@@ -54,6 +54,7 @@ import { reworkEscalateError, reworkNoCodeChangeError } from '../shared/reworkEs
 import { selectBroadcastTargets } from '../shared/broadcast';
 import { taskRepoRoots } from './gitDirs';
 import { withClaudeConfigDifficulty } from './claudeConfigFence';
+import { noteBranchReleases } from './branchRelease';
 import { BOSS_DIGEST_BODY_CHARS, BOSS_DIGEST_FILE, DROP_NOTICE_HEAD_CHARS, HOP_CAP, MAX_CAMP_SUITE_RETRIES, OUTBOX_SETTLE_MS, REVIEW_ACCEPTED_FILE, isAwaitedReceiptId, repairLiteralLineBreaksInJsonStrings, shortRand, stamp, withPriorityLevel, type AgentMeta, type HiveMessage, type HiveTask, type MessageAct, type Registry } from './hiveTypes';
 import { oneLine } from './hiveDocs';
 import type { HiveManager } from './hive';
@@ -1172,10 +1173,11 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         this.openReviewCard(routedCard.id, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard as HiveTask, msg)), done: this.storedDone(msg) });
         // The Boss hears of the hold once the review is over, in one mail with this done. With no review open it goes now.
         if (this.rerunHandoff(routedCard.id) === 'deferred' && this.openReviewCardsOf(routedCard.id).length) msg.inApprovalMail = true;
-      } else if (routedCard && instruction === undefined && !this.lastMergeFlowStarted && this.freshDoneAsked !== routedCard.id && !this.reviewerPassedAtTip(routedCard.id) && this.reviewLedger().find((t) => t.id === routedCard?.id)?.status !== 'done') {
-        // Card 5582: a merge result that already closed the card (an accept on an integrated branch) leaves nothing to review.
+      } else if (routedCard && instruction === undefined && !this.lastMergeFlowStarted && this.freshDoneAsked !== routedCard.id && !this.reviewerPassedAtTip(routedCard.id)) {
+        const after = this.reviewLedger().find((t) => t.id === routedCard?.id);
+        // Card 5582: a merge result that already closed or held the card (an accept on an integrated branch) leaves nothing to review.
         // Nothing to merge (no branch): the reviewer still reviews the done; an accept closes the card.
-        this.openReviewCard(routedCard.id, { done: this.storedDone(msg) });
+        if (after && after.status !== 'done' && !after.askHold) this.openReviewCard(routedCard.id, { done: this.storedDone(msg) });
       } else if (this.lastAwaitsReview) {
         this.reviewHeldDones.set(this.lastAwaitsReview, { from: msg.from, full, archived, cardId: this.lastAwaitsReview });
         this.saveHeldState();
@@ -1622,7 +1624,7 @@ export function writeTasks(this: HiveManager, tasks: HiveTask[]): boolean {
   const ruled = claudeLedgerRules(stampSendBacks(current, this.withPinnedRestored(mergeTaskLedger(current, tasks) as HiveTask[])).map((t) => withClaudeConfigDifficulty(withPriorityLevel(retireSupersededAsks(t, now).card) as HiveTask)), now, configMainHolds);
   const settled = settleHandoffs.call(this, current, applyDependsOnHolds(ruled) as HiveTask[], now);
   const { cards: merged, starts } = this.returnAnsweredParks(current, settled, now);
-  const { cards, notices } = noteRelatedChanges(current, merged);
+  const { cards, notices } = noteRelatedChanges(current, noteBranchReleases.call(this, current, merged as HiveTask[], now));
   this.claudeOnClose(current as HiveTask[], cards as HiveTask[]);
   if (this.ledgerBatch) {
     this.ledgerBatch.tasks = cards;

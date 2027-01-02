@@ -6,7 +6,7 @@ import { classifyApproveAnswer } from './approvedMerge';
 import { coverageError, noVideoReasonError, reviewVerdictsError, tokensError, tokensHasApproval, tokensNetHigher, videoEvidenceError } from '../shared/closeFields';
 import { statSync } from 'node:fs';
 import { symptomCloseError, type FixCloseError } from './symptomCheck';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { Raw, TaskMessageInput, BranchHeadRead, isRaw, text } from './taskPatchShared';
 
 /** Process claim (test/process-claims-review.test.cjs): what reviewVerdictsCloseError refuses. */

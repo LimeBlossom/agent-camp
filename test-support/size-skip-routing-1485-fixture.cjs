@@ -50,7 +50,7 @@ const DONE_BODY = 'Branch: ' + BRANCH + '\nnode --test test/ok.test.cjs: 1 passe
 // Card changes the size skip must notice: each makes a 5-line done reviewed.
 const CHANGES = {
   escalation: { escalation: { reason: 'too hard for this tier', at: '2026-12-12T10:00:00Z' } },
-  'send-back': (f) => ({ sentBackHead: f.base }),
+  'send-back': (f) => ({ sentBackHead: { head: f.base, at: '2026-12-12T00:00:00Z', by: 'god' } }),
   'owed findings': { mergeReview: { findings: owedFindings([{ id: 'abc#1', text: 'src/feature.txt:41 crashes on an empty line' }]) } },
   'review.by': { review: { by: REVIEWER, requestedAt: '2026-12-12T10:00:00Z' } },
   reassignment: { assignee: 'w2' },

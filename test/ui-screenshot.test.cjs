@@ -7,6 +7,7 @@ const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnHeld } = require('../test-support/held-child.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const SCRIPT = path.join(ROOT, 'scripts', 'ui-screenshot');
@@ -296,7 +297,7 @@ test('the reap kills a process whose command line, not its environment, names th
   const run = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-ui-shot-argv-'));
   const env = { ...process.env };
   delete env.CAMP_UI_SHOT_RUN;
-  const child = spawn(process.execPath, ['-e', 'process.stdout.write("up"); setInterval(() => {}, 1000)', '--', `--user-data-dir=${path.join(run, 'userData')}`], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = spawnHeld({ script: 'process.stdout.write("up"); setInterval(() => {}, 1000)', args: ['--', `--user-data-dir=${path.join(run, 'userData')}`], env, stdio: ['pipe', 'ignore'] });
   t.after(() => {
     child.kill('SIGKILL');
     fs.rmSync(run, { recursive: true, force: true });

@@ -1,7 +1,7 @@
 /** The private X display each Unity run gets, and the lookups for its server and the user's audio sockets. */
 import { constants as fsConstants } from 'node:fs';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { disk, groupAlive, os_ } from './unityBrokerOs';
 import { parseDisplayLine } from './unityLaunch';
 import { fenceHides } from './hostFence';

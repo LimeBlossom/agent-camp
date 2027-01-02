@@ -31,7 +31,7 @@ import { gateRunOutsideQueue, laneSuiteRun } from './suiteLaneRuns';
 import { deadlineError } from './jobDeadline';
 import { SuiteRowNote } from './suiteRowFields';
 import { reviewerSeatIdsOf } from '../shared/reviewReport';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { HELD_ASK_SWEEP_MS, MAX_PRE_MERGE_REVIEWS, queueDeclineRecord, suiteDeclineDetail, type HiveMessage, type HiveTask, type HumanQA } from './hiveTypes';
 import { visualVerdictOf } from './visualVerdict';
 import { awaitsAccept, coversSentBack, dropSentBackWork, sendBackMark, sentBackUnanswered } from './sentBackWork';
@@ -40,7 +40,7 @@ import { type ReviewStop, type StepLimit, reviewRunFailure, reviewWait, startRev
 import { dropDeclinedHeldAsk, settleHeldAsk } from './heldAsk';
 import type { HiveManager } from './hive';
 import { closeIfLanded } from './landedClose';
-import { writingReviewInput } from './playerTextGate';
+import { storedReview, writingReviewInput } from './playerTextGate';
 import { owesYes } from './hiveBossHold';
 
 
@@ -61,7 +61,7 @@ export function closeVerdictOf(this: HiveManager, card: HiveTask): ReturnType<ty
 
 
 
-export function closeAfterMerge(this: HiveManager, sender: string, card: HiveTask, landed = true, mailWorker = false): 'closed' | 'worker' | 'lime' | 'boss' | 'skipped' {
+export function closeAfterMerge(this: HiveManager, sender: string, card: HiveTask, landed = true, mailWorker = false): 'closed' | 'held' | 'worker' | 'lime' | 'boss' | 'skipped' {
   if (!landed || card.status === 'done') return 'skipped';
   const verdict = this.closeVerdictOf(card);
   if (!verdict.close) {
@@ -83,9 +83,10 @@ export function closeAfterMerge(this: HiveManager, sender: string, card: HiveTas
   const result = ['Closed by the harness from the worker\'s paperwork, no Boss turn.', tokensReviewText(c.tokens), ...(c.coverage ?? []).map((e) => `Coverage ${e.step}: ${coverageText(e)}`)].filter((l): l is string => !!l).join('\n');
   const ledger = (this.readLedger() ?? []) as Record<string, unknown>[];
   const p = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: { id: card.id, status: 'done', result, ...(coverage && coverage !== card.coverage ? { coverage } : {}), notesAppend: 'closed by the harness from the worker\'s paperwork' }, reviewFindingIds: (c2) => this.reviewFindingIdsOf(c2 as unknown as HiveTask) });
-  if (!p.ok || p.kind !== 'patch' || !this.patchTask(card.id, { ...p.patch, closeHeld: undefined } as Partial<Omit<HiveTask, 'id'>>)) return 'worker';
-  this.appendLog({ kind: 'paperwork-auto-close', id: card.id });
-  return 'closed';
+  const outcome = p.ok && p.kind === 'patch' ? this.closeTask(card.id, { ...p.patch, closeHeld: undefined } as Partial<Omit<HiveTask, 'id'>>) : 'refused';
+  if (outcome === 'refused') return 'worker';
+  this.appendLog({ kind: outcome === 'held' ? 'paperwork-auto-close-held' : 'paperwork-auto-close', id: card.id });
+  return outcome;
 }
 
 
@@ -126,8 +127,9 @@ export async function decideSmallClose(this: HiveManager, sender: string, godId:
     const own = (this.cardRecord(card.id) as { tokens?: unknown } | null)?.tokens;
     const tokens = own ? {} : { tokens: { net: verdict.net, adds: 'measured by the harness', removes: 'measured by the harness', payer: 'worker', reason: `derived by the harness from the merged diff ${result.before?.slice(0, 8)}..${result.head.slice(0, 8)}` } };
     const p = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: { id: card.id, status: 'done', result: note, notesAppend: note, ...tokens } });
-    if (p.ok && p.kind === 'patch' && this.patchTask(card.id, p.patch as Partial<Omit<HiveTask, 'id'>>)) {
-      this.appendLog({ kind: 'small-auto-close', id: card.id, head: result.head, target: result.target });
+    const outcome = p.ok && p.kind === 'patch' ? this.closeTask(card.id, p.patch as Partial<Omit<HiveTask, 'id'>>) : 'refused';
+    if (outcome === 'closed' || outcome === 'held') {
+      this.appendLog({ kind: outcome === 'held' ? 'small-auto-close-held' : 'small-auto-close', id: card.id, head: result.head, target: result.target });
       return;
     }
     return this.holdSmallClose(sender, godId, card, result, `the ledger refused the close${p.ok ? '' : `: ${p.reason}`}`);
@@ -193,8 +195,8 @@ export function holdSmallClose(this: HiveManager, sender: string, godId: string,
 /** The Boss gets exactly one line naming who acts next: the reviewer, the worker it was sent back to, or the Boss by a
  *  hand merge. Nothing is merged or dropped silently. `bossActs`: the reason itself asks the Boss for something. */
 export function holdForBoss(this: HiveManager, sender: string, godId: string, initial: { repo?: string; branch: string; head?: string; cardId?: string; target?: string; worktree?: string }, subject: string, reason: string, bossActs = false): void {
-  // Card 417: a branch already on the target closes as merged, not held for a hand merge.
-  if (initial.cardId && closeIfLanded.call(this, initial.cardId, initial) === 'closed') return;
+  // Card 417: a branch already on the target closes as merged (or holds for an owed question), not held for a hand merge.
+  if (initial.cardId && closeIfLanded.call(this, initial.cardId, initial) !== 'not-landed') return;
   this.revokeSizeSkip(initial.cardId, /conflict/i.test(`${subject} ${reason}`) ? 'merge-conflict' : 'merge-failed');
   let next = { note: HAND_MERGE_NOTE, line: 'Left in review for your hand merge.' };
   if (initial.cardId) {
@@ -250,8 +252,8 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
   beforeQueue?: { onEnding: () => void; onClean: (head: string) => void; onAbandoned: (rev: Awaited<ReturnType<MergeReviewer['reviewBranch']>>) => void }): Promise<void> {
   const reviewer = this.mergeReviewer;
   if (!reviewer) return;
-  // Card 417: a branch already on the target closes as merged before any review.
-  if (initial.cardId && closeIfLanded.call(this, initial.cardId, initial) === 'closed') return;
+  // Card 417: a branch already on the target closes as merged (or holds for an owed question) before any review.
+  if (initial.cardId && closeIfLanded.call(this, initial.cardId, initial) !== 'not-landed') return;
   let evidence = initialEvidence;
   let head = initial.head;
   // The worker tip a scratch-rebased (or gate-resolved) `head` was made from: the probe below always names the worker's own tip.
@@ -344,7 +346,7 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
             if (abandoned.value) throw new Error('the review job ended before its gate run started');
             abandoned.gate = { repo: candidate.repo, candidate: candidate.candidate };
           };
-          evidence = 'rebaseFailure' in fresh || 'result' in fresh ? fresh : { ...fresh, result: await reviewWait(abandoned, gateRunOutsideQueue(this, initial.branch, async () => { startGate(fresh); return plan.kind === 'GT' ? this.runGtGate(fresh, plan.target, initial.branch, landed.suite) : laneSuiteRun(this, 'camp', fresh, (abort) => runCampMergeSuite(fresh, { suite: suiteForRepo(this.ffRepoDeps(), fresh.repo), signal: abort.signal, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onSuiteFlake: (flake) => this.suiteFlakeSeen(initial.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(initial.cardId ?? null, lock) })); }), 'bounds-itself') };
+          evidence = 'rebaseFailure' in fresh || 'result' in fresh ? fresh : { ...fresh, result: await reviewWait(abandoned, gateRunOutsideQueue(this, initial.branch, async () => { startGate(fresh); return plan.kind === 'GT' ? this.runGtGate(fresh, plan.target, initial.branch, landed.suite) : laneSuiteRun(this, 'camp', fresh, (abort, jobDeadlineMs) => runCampMergeSuite(fresh, { suite: suiteForRepo(this.ffRepoDeps(), fresh.repo), signal: abort.signal, jobDeadlineMs, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onSuiteFlake: (flake) => this.suiteFlakeSeen(initial.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(initial.cardId ?? null, lock) })); }), 'bounds-itself') };
           abandoned.gate = undefined;
           if (abandoned.value) return;
           if (initial.cardId && plan.kind !== 'GT' && !('rebaseFailure' in fresh || 'result' in fresh)) this.suiteRan(initial.cardId, initial.branch, patchKeyOf(initial.repo, fresh.candidate, initial.target));
@@ -922,7 +924,7 @@ export async function driveHeldAsk(this: HiveManager, cardId: string): Promise<v
     if (now?.heldAsk) this.patchTask(cardId, { heldAsk: { ...now.heldAsk, ...change } } as Partial<Omit<HiveTask, 'id'>>);
   };
   const reviewer = this.mergeReviewer;
-  const status = reviewer ? reviewer.reviewStatus(action.repo, tip) : { state: 'unavailable' as const };
+  const status = reviewer ? storedReview(this, cardId, reviewer, action.repo, tip) : { state: 'unavailable' as const };
   if (status.state === 'clean' || status.state === 'unavailable') { this.releaseHeldAsk(card, tip); return; }
   // The fix landed, so the round is over: an unclaimed card waits on this head's review, not on a worker.
   if (held.fixing && !card.assignee && tip !== held.blockedHead) {

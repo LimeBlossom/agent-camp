@@ -1,6 +1,6 @@
 // HiveManager: worker context, roster, fleet snapshot and migrations.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
-import { CardContextError, type CloneRefusal, type DiscardedFiles, type LiveHolder, type BranchRequest, type PriorAssignee, branchContains, branchHeldWaitEnds, cardBranch, cardCloneRequest, cardText, cardRows, cloneFolder, dirtyHash, ensureCardClone, gitRun, holderExemption, realRequest, movedTestsReady, otherBranchesLine, otherCardBranches, queuedRunsFor, realLoose, rescuedCardId } from './cardClone';
+import { CardContextError, type CloneRefusal, type DiscardedFiles, type CloneRequest, type LiveHolder, type BranchRequest, type PriorAssignee, branchContains, branchHeldWaitEnds, cardBranch, cardCloneRequest, cardText, cardRows, cloneFolder, dirtyHash, ensureCardClone, factsForClaimant, gitRun, holderExemption, realRequest, movedTestsReady, otherBranchesLine, otherCardBranches, holderState, queuedRunsFor, realLoose, rescuedCardId } from './cardClone';
 import { unmergedBranches } from './branchTakeover';
 import { type CardResult, RESULT_LABELS, type ResultLabel, isCardResult, isResultLabel } from '../shared/resultsFeed';
 import { HIVE_SCRATCH_NAME } from './strayFiles';
@@ -33,7 +33,9 @@ import { computeWaitingOn } from '../shared/waitingOn';
 import { clearDeadReviewerStamps, clearReviewerStampFor, settleDeadReview as deadReviewVerdict } from '../shared/reviewWait';
 import { CLAIM_FIELDS, cardOwner, handedOffWait, poolReleasable, sharedClaimIds } from '../shared/settleHandoff';
 import type { KillRecord, ProcRow } from './killLedger';
-import { sessionStarting } from './worktreeGuard';
+import { sessionFolders, sessionStarting } from './worktreeGuard';
+import { folderOpen } from './folderUse';
+import { jobsIn } from './jobRunner';
 import { applyAnswer, gateHolders, parkHolders, type HolderRequest } from './cardPark';
 
 
@@ -682,7 +684,15 @@ export async function recordHotFileStart(this: HiveManager, id: string, repo: st
   }
 }
 
-export async function workerContextFor(this: HiveManager, meta: AgentMeta, root: string, withLayer: boolean, card: (NudgeCard & StepsCard & Record<string, unknown>) | undefined): Promise<WorkerContext> {
+type StartCard = (NudgeCard & StepsCard & Record<string, unknown>) | undefined;
+
+/** The start folder for one card. Counted while it runs, so the release sweep touches no folder beside it. */
+export async function workerContextFor(this: HiveManager, meta: AgentMeta, root: string, withLayer: boolean, card: StartCard): Promise<WorkerContext> {
+  this.startsPreparing++;
+  try { return await prepareContext.call(this, meta, root, withLayer, card); } finally { this.startsPreparing--; }
+}
+
+async function prepareContext(this: HiveManager, meta: AgentMeta, root: string, withLayer: boolean, card: StartCard): Promise<WorkerContext> {
   const own = join(hiveScratchRoot(), meta.id);
   let cwd = own;
   let preparedBranch: string | undefined;
@@ -717,7 +727,7 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       if (dirty?.holder && (!asked || dirty.parkFailed || (asked.holder === meta.id && dirty.holder !== meta.id))) {
         this.patchTask(id, { dirtyWorktreeResolution: undefined, dirtyWorktreeWait: { holder: dirty.holder, path: dirty.path, branch: dirty.branch ?? '', ...(dirty.head ? { head: dirty.head } : {}), hash: await dirtyHash(dirty.path), count: dirty.count, deadHolder: dirty.deadHolder === true, ...(dirty.parkFailed ? { parkFailed: true } : {}), ...(dirty.own ? { own: true } : {}), since: new Date().toISOString() } });
       }
-      if (busy && card.assignment === 'pool' && asTask(this.cardRecord(id))?.branchHeldWait?.path !== busy.path) this.patchTask(id, { branchHeldWait: { ...busy, since: new Date().toISOString() } });
+      if (busy && asTask(this.cardRecord(id))?.branchHeldWait?.path !== busy.path) this.patchTask(id, { branchHeldWait: { ...busy, since: new Date().toISOString() } });
       this.lastCloneRefusal.set(meta.id, { card: id, error: why, kind: dirty ? 'dirty' : busy ? 'live' : 'held', at: new Date().toISOString() });
       this.appendLog({ kind: 'card-clone-failed', agentId: meta.id, card: id, error: why });
       const sig = dirty ? `${dirty.path}|${dirty.count}|${why}` : why;
@@ -752,15 +762,17 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       this.lastCloneRefusal.delete(meta.id);
     } else if (r.entry.repo) {
       repo = r.entry.repo;
+      // A sweep already in a folder ends its git call there and then leaves the rest to this start.
+      await this.branchReleaseSweep?.catch(() => undefined);
       const ready = (card.testsReady && typeof card.testsReady === 'object' ? card.testsReady : {}) as { branch?: unknown };
       const text = cardText(card);
       const scratchRoots = cardScratchRoots();
       const testsBranch = typeof ready.branch === 'string' ? ready.branch : undefined;
       const holders: HolderRequest = realRequest({
         testsBranch, repo: r.entry.repo, base: r.entry.base, cardId: id, own, dir: join(own, cloneFolder(r.entry.repo, id)), branch: '', scratchRoots,
-        liveHolder: (agentId: string) => this.liveHolder(agentId),
-        queuedUnityRuns: queuedRunsFor(this.root()!),
+        ...this.holderFacts(),
         kept: (card.dirtyWorktreeKept as HiveTask['dirtyWorktreeKept']) ?? [],
+        procs: this.procs,
         onLock: ({ action, ...lock }) => this.appendLog({ kind: `worktree-lock-${action}`, agentId: meta.id, card: id, ...lock })
       });
       // The answer goes first, so parking never commits files the Boss said to keep out or to discard.
@@ -812,12 +824,13 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       const clone = await ensureCardClone(cardCloneRequest({
         hiveRoot: this.root()!, repo: r.entry.repo, base: r.entry.base, own, dir: holders.dir, branch, cardId: id,
         scratchRoots,
-        liveHolder: holders.liveHolder,
+        ...this.holderFacts(),
         kept: holders.kept,
         // With no question recorded there is no other folder it could mean than the worker's own.
         answer: asked ? undefined : answer,
         testsBranch,
         onLock: holders.onLock,
+        procs: holders.procs,
         lowDisk: () => this.lowDiskHold()
       }));
       if (clone.discarded) noteDiscard(clone.discarded);
@@ -838,7 +851,7 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       this.cloneHolds.delete(meta.id);
       this.lastCloneRefusal.delete(meta.id);
       const now = asTask(this.cardRecord(id));
-      if (now?.dirtyWorktreeWait || now?.dirtyWorktreeResolution || now?.branchHeldWait || now?.lowDiskWait) this.patchTask(id, { dirtyWorktreeWait: undefined, dirtyWorktreeResolution: undefined, branchHeldWait: undefined, lowDiskWait: undefined });
+      if (now?.dirtyWorktreeWait || now?.dirtyWorktreeResolution || now?.branchHeldWait || now?.branchRelease || now?.lowDiskWait) this.patchTask(id, { dirtyWorktreeWait: undefined, dirtyWorktreeResolution: undefined, branchHeldWait: undefined, branchRelease: undefined, lowDiskWait: undefined });
       if (this.submoduleWarned(`${meta.id}|${id}|${cwd}`, clone.warnings ?? [])) this.appendLog({ kind: 'card-clone-submodule-warning', agentId: meta.id, card: id, warnings: clone.warnings ?? [] });
       if (clone.parked) {
         // A parked clone is clean, so a retry cannot park again: one log line and one mail.
@@ -882,7 +895,7 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
 const asTask = (r: Record<string, unknown> | null): (HiveTask & { notes?: string }) | undefined => (r ?? undefined) as (HiveTask & { notes?: string }) | undefined;
 
 /** Every scratch root a card's worktrees may sit under. */
-const cardScratchRoots = (): string[] => [...new Set([hiveScratchRoot(), join(homedir(), HIVE_SCRATCH_NAME)])];
+export const cardScratchRoots = (): string[] => [...new Set([hiveScratchRoot(), join(homedir(), HIVE_SCRATCH_NAME)])];
 
 /** Ends every unanswered dirty-worktree wait the next start would not write again; the pool pass calls it before
  *  it plans a claim. An answered wait is left for the start, which alone applies the answer. */
@@ -926,18 +939,30 @@ async function dirtyWaitExempt(this: HiveManager, card: HiveTask, w: NonNullable
 
 
 
-/** Ends every branch-held wait that branchHeldWaitEnds says is over; the pool pass calls it before it plans a claim. */
+/** What holderUse reads about a branch holder, each as it is when asked. */
+export function holderFacts(this: HiveManager): Pick<CloneRequest, 'liveHolder' | 'queuedUnityRuns' | 'queuedJobs' | 'folderOpen'> {
+  const root = this.root()!;
+  return {
+    liveHolder: (id) => this.liveHolder(id),
+    queuedUnityRuns: queuedRunsFor(root),
+    queuedJobs: (id, worktree) => jobsIn(join(root, 'agents', id), this.workspaceOf(id)?.cwd ?? null, worktree),
+    folderOpen: (id, worktree) => folderOpen(worktree, this.readProcs(), sessionFolders(id).map((s) => s.pid))
+  };
+}
+
+/** Ends every branch-held wait that branchHeldWaitEnds says is over; the pool pass calls it before it plans a claim.
+ *  The pool claims its own cards again; any other card's worker gets the one start it was refused. */
 export async function liftBranchHeldWaits(this: HiveManager): Promise<void> {
   for (const card of (this.tasks() as { tasks?: HiveTask[] }).tasks ?? []) {
     const w = card.branchHeldWait;
     if (!w || card.status === 'done') continue;
     const head = await gitRun(w.path, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    const live = this.liveHolder(w.holder);
-    const root = this.root();
-    const queuedUnity = root ? queuedRunsFor(root)(w.holder, w.path) : 0;
+    const state = holderState(factsForClaimant(this.holderFacts(), w.holder, card.assignee), w.holder, w.path);
     // runsOnly: the claimant's own card folder, still off the card branch and its claimant live, so only its runs count.
-    const over = w.runsOnly ? queuedUnity === 0 : branchHeldWaitEnds({ checkedOut: head.out?.trim() ?? null, live, queuedUnity }, w.branch, String(card.id));
-    if (over) this.patchTask(card.id, { branchHeldWait: undefined });
+    const over = w.runsOnly ? state.queuedUnity === 0 : branchHeldWaitEnds({ ...state, checkedOut: head.out?.trim() ?? null }, w.branch, card.id);
+    if (!over || !this.patchTask(card.id, { branchHeldWait: undefined })) continue;
+    const now = asTask(this.cardRecord(card.id));
+    if (now?.assignee && now.assignment !== 'pool' && (now.status === 'todo' || now.status === 'doing')) this.startFreshIfFree(now.assignee, card.id);
   }
 }
 
@@ -963,19 +988,25 @@ export function lowDiskHold(this: HiveManager): LowDiskHold | null {
   try { return holdFor({ hiveRoot: root, settings: this.lowDiskDeps.settings(), readFree: this.lowDiskDeps.readFree }); } catch { return null; }
 }
 
-/** A live agent as a branch holder: the card it is on now and whether it is between turns. */
+/** A live agent as a branch holder: the card the ledger has it on, whether it is between turns, and what its session is on. */
 export function liveHolder(this: HiveManager, agentId: string): LiveHolder | null {
   const starting = sessionStarting(agentId); // no PTY yet, and its folder is already being made
   if (!starting && !this.isLive(agentId)) return null;
   const card = openCards(agentId, this.ledgerTasks() as NudgeCard[])[0] as (NudgeCard & { testsReady?: unknown }) | undefined;
-  const ready = card?.testsReady && typeof card.testsReady === 'object' ? (card.testsReady as { branch?: unknown }) : {};
+  const testsBranchOf = (c: unknown): { testsBranch?: string } => {
+    const branch = (c as { testsReady?: { branch?: unknown } | null } | null | undefined)?.testsReady?.branch;
+    return typeof branch === 'string' && branch ? { testsBranch: branch } : {};
+  };
+  const on = starting ? undefined : this.sessionCardOf(agentId);
+  const cwds = sessionFolders(agentId).map((s) => s.cwd);
   let atRest = false;
   try { atRest = !starting && this.agentAtRestSource?.(agentId) === true; } catch (e) { console.error('[hive] at-rest check failed:', e); }
   return {
     card: String(card?.id ?? '') || null,
     atRest,
     atRestKnown: !starting && !!this.agentAtRestSource,
-    ...(typeof ready.branch === 'string' && ready.branch ? { testsBranch: ready.branch } : {})
+    ...testsBranchOf(card),
+    ...(on && cwds.length && cwds.every((d) => d !== null) ? { session: { card: on, ...testsBranchOf(this.cardRecord(on)), cwds } } : {})
   };
 }
 

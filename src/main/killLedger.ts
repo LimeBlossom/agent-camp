@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 
 /** Card 813: a worker's claude died on SIGTERM and no row said who sent it. Every Camp kill path records here. */
 export interface KillRecord {

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { openForRead, safeResolve } from './fs';
 import { removeWorktreeGuarded } from './worktreeGuard';
 

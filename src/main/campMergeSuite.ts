@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { existsSync, readFileSync } from 'node:fs';
 import { chmod, readdir, rmdir } from 'node:fs/promises';
 import { campTempDirAsync } from './campTempDir';
@@ -8,6 +8,7 @@ import { join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { inGateScope } from './agentScope';
 import { DEFAULT_TEST_TIMEOUT_SEC } from './mergePreflight';
+import { CAMP_SUITE_JOB_BOUND_MS } from './hiveTypes';
 import { cleanGitEnv, suiteNodeAsync } from './suiteNode';
 import { suiteIncompleteReason } from './suiteCompletion';
 import { acquireSuiteLock, SUITE_LOCK_OFF } from './suiteLock';
@@ -45,7 +46,7 @@ export interface SuiteRedFile {
   /** The branch's run after the target finished the file. */
   confirm?: 'green' | 'timeout' | 'red' | 'error' | 'untrusted';
 }
-export type CampSuiteResult = { ok: true; line: string; reds?: SuiteRedFile[] } | { ok: false; reason: string; failing: string[]; /** Card 601: the failing tests the target is red on too (not caused by the candidate), the only ones a fix card is filed for. */ redOnTarget?: string[]; messages?: SuiteRedMessage[]; /** The test files of the failing tests, for a bisect that reruns only them. */ files?: string[]; /** The target's run could not verify, not the candidate's: the hold does not charge the branch. */ onTarget?: true; /** Only whole-file timeouts are left and none is shown to be the branch's: held, never declined (card 693). */ unverified?: true; reds?: SuiteRedFile[] };
+export type CampSuiteResult = { ok: true; line: string; reds?: SuiteRedFile[] } | { ok: false; reason: string; failing: string[]; /** Card 601: the failing tests the target is red on too (not caused by the candidate), the only ones a fix card is filed for. */ redOnTarget?: string[]; messages?: SuiteRedMessage[]; /** The test files of the failing tests, for a bisect that reruns only them. */ files?: string[]; /** The target's run could not verify, not the candidate's: the hold does not charge the branch. */ onTarget?: true; /** Only whole-file timeouts are left and none is shown to be the branch's: held, never declined (card 693). */ unverified?: true; reds?: SuiteRedFile[]; /** The candidate's run hit its outer limit with these files still running. */ killed?: string[] };
 /** A declined red test with the assertion message node reported, for the gate log (never mailed). */
 export interface SuiteRedMessage { label: string; message: string }
 export const SUITE_RED_MESSAGE_MAX = 600;
@@ -57,6 +58,7 @@ export interface CampSuiteConflict { files: string[] }
 export type CampSuiteEvidence = CampSuitePlan & ({ result: CampSuiteResult } | { rebaseFailure: string; conflict?: CampSuiteConflict; targetHeld?: TargetHeld });
 
 import { execGateJob } from './gateJob';
+import { deadlineError } from './jobDeadline';
 import { currentGateCpuWeight } from './gtGateLane';
 import type { FileTime } from './suiteRowFields';
 import type { MachineLoad } from './flakeCard';
@@ -67,6 +69,16 @@ const SUITE_COMMAND = `node --test --test-timeout=${SUITE_TEST_TIMEOUT_MS} test/
 const TEST_CONCURRENCY = 16;
 const TYPE_ERRORS_NAMED = 20;
 const SUITE_GLOB = 'test/*.test.cjs';
+/** Left under the gate job's bound for teardown after a kill: a run ended by the bound names no file. */
+export const SUITE_JOB_MARGIN_MS = 2 * 60_000;
+/** The limit on one whole suite run, or null when the remaining job budget cannot cover one file limit plus teardown margin.
+ *  It passes each file's own limit by the usual run time, so a file that starts within that time still reaches its own limit
+ *  and node names it, while staying inside the time left in the gate job's bound. */
+export const suiteRunLimitMs = (fileLimitMs: number, remainingJobMs = CAMP_SUITE_JOB_BOUND_MS): number | null => {
+  const budgetMs = remainingJobMs - SUITE_JOB_MARGIN_MS;
+  if (budgetMs <= fileLimitMs) return null;
+  return Math.min(fileLimitMs + DEFAULT_TEST_TIMEOUT_SEC * 1000, budgetMs);
+};
 // Use Node's test events so a log line printed by a test cannot be mistaken for a verdict.
 export const REPORTER = `data:text/javascript,${encodeURIComponent(`
 import * as os from 'node:os';
@@ -77,6 +89,9 @@ export default async function* (events) {
       yield JSON.stringify(data.file ? { type: 'file-summary', file: data.file, tests: data.counts.tests } : { type, counts: data.counts }) + '\\n';
     } else if (type === 'test:enqueue' && data.nesting === 0 && data.file?.endsWith(data.name)) {
       yield JSON.stringify({ type: 'test-file', file: data.file }) + '\\n';
+    } else if (type === 'test:dequeue' && data.nesting === 0 && data.file?.endsWith(data.name)) {
+      // Enqueued files may still wait for a slot: a dequeued one is running.
+      yield JSON.stringify({ type: 'file-begin', file: data.file }) + '\\n';
     } else if (type === 'test:pass') {
       const { name, nesting, file, skip, todo, details } = data;
       yield JSON.stringify({ type, name, nesting, file, skip, todo, suite: details?.type === 'suite' }) + '\\n';
@@ -220,6 +235,27 @@ function requireDeps(repo: string, tree: string): void {
   if (Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).length) throw new Error(`${repo} has no node_modules: run npm ci there`);
 }
 
+/** The run was killed before it could report. `unfinished` are the test files that were running; `atLimit`, that its own limit ended it. */
+class SuiteKilledError extends Error {
+  constructor(reason: string | null, readonly unfinished: string[], readonly atLimit: boolean) {
+    super(`the test runner did not report a complete suite: ${reason}${unfinished.length ? `; still running when it was killed: ${unfinished.join(', ')}` : ''}`);
+  }
+}
+
+/** The files a killed run's partial report shows as begun and not ended. */
+function unfinishedFiles(cwd: string, stdout: string): string[] {
+  const running = new Set<string>();
+  for (const line of stdout.split('\n')) {
+    let event: { type?: string; file?: string };
+    // The kill can cut the last line short.
+    try { event = JSON.parse(line); } catch { continue; }
+    if (!event?.file) continue;
+    if (event.type === 'file-begin') running.add(relative(cwd, event.file));
+    else if (event.type === 'file-time') running.delete(relative(cwd, event.file));
+  }
+  return [...running].sort();
+}
+
 /** The repo's own `tsc --noEmit -p <config>`: its error lines, empty when it is clean. */
 async function runTypecheck(node: string, cwd: string, suiteTmp: SuiteTmp, config: string, signal?: AbortSignal): Promise<string[]> {
   const tsc = join('node_modules', 'typescript', 'bin', 'tsc');
@@ -236,23 +272,35 @@ async function runTypecheck(node: string, cwd: string, suiteTmp: SuiteTmp, confi
   }
 }
 
-async function runSuite(node: string, cwd: string, suiteTmp: SuiteTmp, signal?: AbortSignal, files: readonly string[] = [SUITE_GLOB], suite?: ProjectSuite): Promise<SuiteRun> {
+async function runSuite(node: string, cwd: string, suiteTmp: SuiteTmp, signal?: AbortSignal, files: readonly string[] = [SUITE_GLOB], suite?: ProjectSuite, jobDeadlineMs?: number): Promise<SuiteRun> {
   const env = gateEnv(suiteTmp);
   const timeoutMs = suite?.timeoutSec ? suite.timeoutSec * 1000 : SUITE_TEST_TIMEOUT_MS;
   const args = [...suiteTmp.nodeArgs, ...suiteTestArgs(files, timeoutMs, suite?.concurrency)];
   let stdout: string;
   let status = 0;
   let stderr: string;
+  if (signal?.aborted && !deadlineError(signal.reason)) throw new Error('the suite run was aborted');
+  const remainingJobMs = jobDeadlineMs === undefined ? CAMP_SUITE_JOB_BOUND_MS : jobDeadlineMs - Date.now();
+  const runLimitMs = suiteRunLimitMs(timeoutMs, remainingJobMs);
+  if (runLimitMs === null) {
+    const leftSec = Math.max(0, Math.round(remainingJobMs / 1000));
+    const needSec = Math.ceil((timeoutMs + SUITE_JOB_MARGIN_MS) / 1000);
+    throw new Error(`gate job budget exhausted before starting the suite (${leftSec} s left; need > ${needSec} s for a ${Math.round(timeoutMs / 1000)} s file limit)`);
+  }
   try {
-    ({ stdout, stderr } = await execGateJob(inGateScope(node, args, currentGateCpuWeight()), { cwd, env, timeoutMs: DEFAULT_TEST_TIMEOUT_SEC * 1000, signal }));
+    ({ stdout, stderr } = await execGateJob(inGateScope(node, args, currentGateCpuWeight()), { cwd, env, timeoutMs: runLimitMs, signal }));
   } catch (error) {
     const failure = error as { code?: number | string; stdout?: string; stderr?: string; killed?: boolean; aborted?: boolean; signal?: string | null };
-    if (failure.aborted) throw new Error('the suite run was aborted');
+    if (failure.aborted) {
+      const deadline = deadlineError(signal?.reason);
+      if (deadline) throw new SuiteKilledError(deadline.message, unfinishedFiles(cwd, failure.stdout ?? ''), true);
+      throw new Error('the suite run was aborted');
+    }
     // exec kills the run at its timeout (killed, with no string code); a signal ends it the same way.
     const timedOut = failure.killed === true && typeof failure.code !== 'string';
     if (timedOut || (failure.signal && failure.code === undefined)) {
       const reason = suiteIncompleteReason({ exitStatus: null, signal: failure.signal, timedOut, failures: 0 });
-      throw new Error(`the test runner did not report a complete suite: ${reason}`);
+      throw new SuiteKilledError(reason, unfinishedFiles(cwd, failure.stdout ?? ''), timedOut);
     }
     if (failure.code !== 1 || typeof failure.stdout !== 'string') throw error;
     ({ stdout, stderr = '' } = failure);
@@ -364,7 +412,7 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
     try {
       const typeErrors = typecheck ? await runTypecheck(node, tree, suiteTmp, typecheck, signal) : [];
       run = typeErrors.length ? { tests: 0, failed: 0, failures: [], typeErrors }
-        : await runSuite(node, tree, suiteTmp, signal, present ?? suite?.tests, suite);
+        : await runSuite(node, tree, suiteTmp, signal, present ?? suite?.tests, suite, options?.jobDeadlineMs);
       // A glob that matches nothing must not read as green.
       if (suite && !present && !typeErrors.length && run.tests === 0) throw new Error(`no tests ran for ${suite.tests.join(' ')}`);
     } finally {
@@ -484,6 +532,8 @@ export interface CampSuiteOptions {
   onSnapshotSetup?: (info: { repo: string; revision: string; setupMs: number }) => void;
   /** Runs the suite on one committed snapshot; tests count runs through it. */
   runSnapshot?: (repo: string, head: string, signal?: AbortSignal, files?: readonly string[]) => Promise<SuiteRun>;
+  /** Epoch ms when the outer gate job bound expires (from laneSuiteRun), so runSuite finishes before it. */
+  jobDeadlineMs?: number;
   /** Called once per suite run with how its take of the host suite lock went (suiteLock.ts). */
   onSuiteLock?: (info: { held: boolean; waitedMs: number }) => void;
   /** Called after the candidate's run, not a rerun or a base run, with how long each test file took. */
@@ -581,13 +631,15 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
   let onlyTimeouts = false;
   try {
     const node = await suiteNodeAsync();
-    const snapshot = options?.runSnapshot ?? ((repo: string, head: string, signal?: AbortSignal, files?: readonly string[]) => runSnapshot(node, repo, head, options, signal, files));
+    const jobDeadlineMs = options?.jobDeadlineMs ?? Date.now() + CAMP_SUITE_JOB_BOUND_MS;
+    const snapshotOptions = options?.jobDeadlineMs === undefined ? { ...options, jobDeadlineMs } : options;
+    const snapshot = options?.runSnapshot ?? ((repo: string, head: string, signal?: AbortSignal, files?: readonly string[]) => runSnapshot(node, repo, head, snapshotOptions, signal, files));
     const suite = options?.suite;
     const command = options?.files ? `node --test ${options.files.join(' ')}`
       : suite ? `${suite.typecheck ? `tsc --noEmit -p ${suite.typecheck} clean; ` : ''}node --test ${suite.tests.join(' ')}` : SUITE_COMMAND;
-    const rerunFiles = options?.rerunFiles ?? (options?.runSnapshot ? undefined : (repo: string, head: string, files: string[]) => runSnapshot(node, repo, head, options, options?.signal, files));
+    const rerunFiles = options?.rerunFiles ?? (options?.runSnapshot ? undefined : (repo: string, head: string, files: string[]) => runSnapshot(node, repo, head, snapshotOptions, options?.signal, files));
     const onBase = async (redFiles: readonly string[]): Promise<SuiteRun> => {
-      if (options?.signal?.aborted) throw new Error('the suite run was aborted');
+      if (options?.signal?.aborted) throw deadlineError(options.signal.reason) ?? new Error('the suite run was aborted');
       const files = [...new Set(redFiles)].sort();
       revision = plan.base;
       const baseline = baselineRun(plan.repo, plan.base, files, (signal) => snapshot(plan.repo, plan.base, signal, files));
@@ -604,7 +656,7 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
     // One suite at a time: candidate, then the rerun of its red files, then the base, each only if the one before left failures.
     // Only the candidate is type checked: a red target must not stop the branch that fixes it.
     const candidate = suite?.typecheck && !options?.runSnapshot
-      ? await runSnapshot(node, plan.repo, revision, options, options?.signal, options?.files, suite.typecheck)
+      ? await runSnapshot(node, plan.repo, revision, snapshotOptions, options?.signal, options?.files, suite.typecheck)
       : await snapshot(plan.repo, revision, options?.signal, options?.files);
     if (candidate.typeErrors?.length) {
       const failing = [`typecheck: ${candidate.typeErrors[0]}`];
@@ -689,7 +741,7 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
     const confirmFiles = hung.filter((file) => ['green', 'red', 'absent'].includes(redOf(file)?.target ?? ''));
     let open = timeouts;
     if (!regressions.length && confirmFiles.length) {
-      if (options?.signal?.aborted) throw new Error('the suite run was aborted');
+      if (options?.signal?.aborted) throw deadlineError(options.signal.reason) ?? new Error('the suite run was aborted');
       try {
         const confirm = await snapshot(plan.repo, plan.candidate, options?.signal, confirmFiles);
         for (const file of confirmFiles) {
@@ -720,6 +772,8 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
     if (!judged.length) return greenOnRerun(excusedCount);
     return { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed (also failing on target)`, reds };
   } catch (error) {
-    return { ok: false, reason: `Full Camp suite could not verify ${revision.slice(0, 8)}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`, failing: [], ...(revision === plan.base && plan.base !== plan.candidate ? { onTarget: true as const } : {}), ...(onlyTimeouts ? { unverified: true as const } : {}), ...(reds.length ? { reds } : {}) };
+    const killed = error instanceof SuiteKilledError && revision === plan.candidate && error.unfinished.length ? error : undefined;
+    if (killed && !reds.length) reds = killed.unfinished.map((file) => ({ file, timeout: true, rerun: 'not-run' as const }));
+    return { ok: false, ...(killed?.atLimit ? { killed: killed.unfinished } : {}), reason: `Full Camp suite could not verify ${revision.slice(0, 8)}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`, failing: [], ...(revision === plan.base && plan.base !== plan.candidate ? { onTarget: true as const } : {}), ...(onlyTimeouts ? { unverified: true as const } : {}), ...(reds.length ? { reds } : {}) };
   }
 }

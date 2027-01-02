@@ -63,6 +63,13 @@ async function floor(t, { reviewer = true, card = {} } = {}) {
   return { hive, get, openAsks, drive, newerCommit, accept };
 }
 
+test('a stored player-text finding that sends a held ask back can be kept by the Boss', async (t) => {
+  const f = await floor(t);
+  f.hive.mergeReviewer.openBlocking = () => [{ playerText: ['The frost remembers'] }];
+  await f.drive();
+  assert.deepEqual(f.get().playerTextFlagged, ['The frost remembers']);
+});
+
 test('a clean merge review of a newer commit does not release a held ask while the send-back has no accept', async (t) => {
   const f = await floor(t);
   await f.drive();
@@ -102,10 +109,13 @@ test('with no reviewer on the floor a clean merge review still releases the ask:
   assert.equal(f.openAsks().length, 1);
 });
 
-test('a small card gets no review, so a clean merge review still releases its ask', async (t) => {
+test('a small card sent back gets a review, so its held ask waits for the accept before releasing', async (t) => {
   const f = await floor(t, { card: { lane: 'small' } });
   await f.drive();
   f.newerCommit();
+  await f.drive();
+  assert.equal(f.openAsks().length, 0);
+  f.accept(FIXED);
   await f.drive();
   assert.equal(f.openAsks().length, 1);
 });

@@ -1,6 +1,6 @@
 /** Monthly skill review: the card text the Boss gets when the skill-review mission fires.
  *  Pure builder plus a git lookup with an injectable runner, so tests need no repos. */
-import { execFileSync } from 'node:child_process';
+import { execFileSync } from './childProcess';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 

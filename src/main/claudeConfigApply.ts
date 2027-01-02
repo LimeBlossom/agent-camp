@@ -5,7 +5,7 @@
 // sweep. A card's own change (claudeProposal.ts, route 'lime') takes the same path: askLime posts the ask on the
 // reviewer's accept, the answer closes the card with the landing, and a refusal gives the card back to its worker.
 // State on the entry: applying -> committed -> pushed, or refused / declined. A 'refused' or 'declined' entry is spent.
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';

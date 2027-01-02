@@ -74,7 +74,7 @@ test('a folder path that escapes the project is refused', () => {
 test('bwrapArgv binds an asset mount read-only', () => {
   const argv = bwrapArgv({
     project: '/p', resultsDir: '/r', userDirs: [], gpuNodes: [], x11Socket: null, unshareNet: false,
-    overlays: [{ src: '/main/Assets/_Derived', dst: '/p/Assets/_Derived', ro: true }], command: ['unity']
+    overlays: [{ src: '/main/Assets/_Derived', dst: '/p/Assets/_Derived', ro: true }], hiddenDirs: [], command: ['unity']
   });
   const i = argv.indexOf('/main/Assets/_Derived');
   assert.deepEqual(argv.slice(i - 1, i + 2), ['--ro-bind', '/main/Assets/_Derived', '/p/Assets/_Derived']);

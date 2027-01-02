@@ -9,7 +9,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 
 /** A session that runs or is on its way: the folder it runs in (before it has a process, its registry cwd), and whether it is still starting. */
-export interface SessionFolder { agentId: string; starting: boolean; cwd: string | null; card: string | null }
+export interface SessionFolder { agentId: string; starting: boolean; cwd: string | null; card: string | null; /** Its process, when it has one of its own. */ pid?: number }
 
 export interface SessionFolderSource {
   sessions(): SessionFolder[];
@@ -26,6 +26,11 @@ export function watchSessionFolders(next: SessionFolderSource | null): void { so
 
 export function sessionStarting(agentId: string): boolean {
   return !!source?.starting().includes(agentId);
+}
+
+/** The folders `agentId`'s sessions run in; empty when none is known. */
+export function sessionFolders(agentId: string): SessionFolder[] {
+  return source?.sessions().filter((s) => s.agentId === agentId) ?? [];
 }
 
 /** realpath of the nearest existing ancestor, so a folder already gone still compares. */

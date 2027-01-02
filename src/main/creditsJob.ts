@@ -12,7 +12,7 @@
  */
 
 import type { SessionCostMeter } from './sdkSessionCost';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { StringDecoder } from 'node:string_decoder';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, isAbsolute, basename } from 'node:path';

@@ -3,7 +3,7 @@
 /**
  * Card 2176: a testsReady head that already holds the fix (the commit changes non-test source) must not
  * restart the worker to "implement". The checkpoint settles, tells the worker to continue, writes no handoff, restarts nothing.
- * A red head (tests only) restarts as before. holdsFix is the tested seam; the git side is headHoldsFix.
+ * A red head (tests only) restarts as before. holdsFix is the tested seam; the git side is judgeHead.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');

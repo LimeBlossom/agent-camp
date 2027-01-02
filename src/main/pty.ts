@@ -2,7 +2,7 @@ import * as pty from 'node-pty';
 import type { WebContents } from 'electron';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { delimiter, join, win32 } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { ensureKilled, hardKillTree, reapTreesNow } from './procKill';
 import { KillLedger, type KillRecord, type KillWhy } from './killLedger';
 import { expandTilde } from './fs';

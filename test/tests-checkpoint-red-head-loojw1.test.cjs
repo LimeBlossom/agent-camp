@@ -15,14 +15,14 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 
-const { createTestsCheckpoint, headHoldsFix } = loadTs('src/main/testsCheckpoint.ts');
+const { createTestsCheckpoint, judgeHead } = loadTs('src/main/testsCheckpoint.ts');
 const { redAtHead } = loadTs('src/main/redOnBase.ts');
 
 const READY = { branch: 'b', worktree: '/tmp/wt', head: 'a1b2c3d4e5f6', then: 'implement', uncovered: [] };
 const SRC_AND_TEST = ['src/main/index.ts', 'test/x.test.cjs'];
 const TEST_ONLY = ['test/x.test.cjs'];
 
-/** Fake deps for headHoldsFix: the changed files and what the head run showed (or a throw). */
+/** Fake deps for judgeHead: the changed files and what the head run showed (or a throw). */
 const fixDeps = (files, run) => {
   const calls = { runs: 0 };
   return {
@@ -36,23 +36,23 @@ const fixDeps = (files, run) => {
 
 test('a red head that touches src does not hold the fix (the lo73y6 case)', async () => {
   const { deps } = fixDeps(SRC_AND_TEST, { red: true, files: TEST_ONLY, output: 'fail 1' });
-  assert.equal(await headHoldsFix(READY, deps), false);
+  assert.equal(await judgeHead(READY, deps), 'red');
 });
 
 test('a green head that touches src holds the fix', async () => {
   const { deps } = fixDeps(SRC_AND_TEST, { red: false, files: TEST_ONLY, output: 'pass 1' });
-  assert.equal(await headHoldsFix(READY, deps), true);
+  assert.equal(await judgeHead(READY, deps), 'green');
 });
 
-test('a tests-only head holds no fix and runs nothing', async () => {
-  const { deps, calls } = fixDeps(TEST_ONLY, { red: false, files: TEST_ONLY, output: 'pass 1' });
-  assert.equal(await headHoldsFix(READY, deps), false);
-  assert.equal(calls.runs, 0, 'no run is needed when no src changed');
+test('a tests-only head is never judged green: its tests pass, fail or could not run', async () => {
+  assert.equal(await judgeHead(READY, fixDeps(TEST_ONLY, { red: false, files: TEST_ONLY, output: 'pass 1' }).deps), 'tests-pass');
+  assert.equal(await judgeHead(READY, fixDeps(TEST_ONLY, { red: true, files: TEST_ONLY, output: 'fail 1' }).deps), 'red');
+  assert.equal(await judgeHead(READY, fixDeps(TEST_ONLY, null).deps), 'tests-only');
 });
 
-test('a head run that cannot run (null) or throws holds no fix: fail closed to the restart', async () => {
-  assert.equal(await headHoldsFix(READY, fixDeps(SRC_AND_TEST, null).deps), false);
-  assert.equal(await headHoldsFix(READY, fixDeps(SRC_AND_TEST, new Error('git down')).deps), false);
+test('a head run that cannot run (null) or throws is not judged', async () => {
+  assert.equal(await judgeHead(READY, fixDeps(SRC_AND_TEST, null).deps), 'unrun');
+  assert.equal(await judgeHead(READY, fixDeps(SRC_AND_TEST, new Error('git down')).deps), 'unrun');
 });
 
 test('the checkpoint restarts for implement on a red head that touches src', async () => {
@@ -65,7 +65,7 @@ test('the checkpoint restarts for implement on a red head that touches src', asy
     writeHandoff: async () => {},
     settle: (id, note) => s.settled.push(note),
     holdMail: () => {}, releaseMail: () => {}, tell: () => {},
-    holdsFix: (ready) => headHoldsFix(ready, deps),
+    holdsFix: (ready) => judgeHead(ready, deps),
     switcher: { freshRestart: async (id) => { s.fresh.push(id); return { ok: true, state: 'applied' }; } },
     ledger: (e) => s.ledger.push(e)
   });

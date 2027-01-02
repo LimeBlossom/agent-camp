@@ -2,7 +2,7 @@
  * HostHandle transports for the hive host (card task-20261213-hive-utility-process).
  * forkHostHandle: child_process.fork, used by node tests. utilityHostHandle: Electron utilityProcess, used by Camp.
  */
-import { fork } from 'node:child_process';
+import { fork } from './childProcess';
 import type { HostHandle, HostMessage } from './hostSupervisor';
 
 export function forkHostHandle(entryPath: string, args: string[] = [], env?: NodeJS.ProcessEnv): HostHandle {

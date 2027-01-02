@@ -32,9 +32,9 @@ import { buildSwitchChoices } from './switchChoices';
 import { type EngineReadings, getEngineThresholds, type EngineId, readEngine, type EngineUsage, lockoutText, engineFor, SEVEN_DAYS_MS } from './engineChoice';
 import { type AgentModelEntry, type AgentPlacement, entryExclusion, entryLabel, cleanModelList, type AgentBalancerPatch, sameEntry, type AgentBalancerState } from '../shared/modelBalance';
 import { createModelSwitcher } from './modelSwitch';
-import { createTestsCheckpoint, headHoldsFix } from './testsCheckpoint';
+import { createTestsCheckpoint, judgeHead } from './testsCheckpoint';
 import { branchChangedFiles } from './approvedMerge';
-import { redAtHead } from './redOnBase';
+import { redAtHead, tipPast } from './redOnBase';
 import { createCheckpointMail } from './restartGuard';
 import { createAgentPicker, claudeFallback, restartResumeEntry, resumeEntryOnTier } from './agentPick';
 import { cardEngineEntry, parseModelEntry } from '../shared/modelEntry';
@@ -511,9 +511,9 @@ export function installEngine(): void {
       const v = switchAgentView(id);
       if (v) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
     },
-    settle: (cardId, note, outcome, head) => hive.settleTestsCheckpoint(cardId, note, outcome, head),
+    settle: (cardId, note, outcome, head, fixInHead) => hive.settleTestsCheckpoint(cardId, note, outcome, head, fixInHead),
     unsettle: (cardId, agentId) => hive.unsettleTestsCheckpoint(cardId, agentId),
-    holdsFix: (ready) => headHoldsFix(ready, { changedFiles: (r) => branchChangedFiles(r.worktree, r.branch, r.head), redAtHead: (r) => redAtHead(r.worktree, r.head) }),
+    holdsFix: async (ready) => judgeHead({ ...ready, head: await tipPast(ready.worktree, ready.branch, ready.head) }, { changedFiles: (r) => branchChangedFiles(r.worktree, r.branch, r.head), redAtHead: (r) => redAtHead(r.worktree, r.head) }),
     holdMail: (id, cardId) => checkpointMail.hold(id, cardId),
     releaseMail: (id) => checkpointMail.release(id),
     tell: (id, cardId, body) => { hive.send({ to: id, act: 'inform', subject: `${cardId}: no restart, continue the card`, body, requires_reply: false }, 'harness'); },

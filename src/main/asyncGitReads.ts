@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 
 /** Card 3045: the git reads the router needs (worktree and branch heads, ancestry, worktree lists) run as async
  *  children. A caller asks for a result no older than a time it names; on a miss the read starts and

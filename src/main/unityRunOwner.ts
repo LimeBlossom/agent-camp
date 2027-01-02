@@ -19,7 +19,7 @@ export function writeRunOwner(resultsDir: string, run?: RunOwnerInfo & { /** A r
 export interface RunOwnerExtra { mounts?: AssetMount[]; createdMounts?: string[]; scopeUnit?: string; memory?: RunMemoryPlan; /** The upper folder of the run's shared Library layer. */ library?: string }
 
 /** Merges `patch` into the run's owner.json; a missing or unreadable file is left alone. */
-export function updateRunOwner(resultsDir: string, patch: RunOwnerExtra & { startedMs?: number; repeat?: unknown; importEndedMs?: number }): void {
+export function updateRunOwner(resultsDir: string, patch: RunOwnerExtra & { startedMs?: number; repeat?: unknown; importEndedMs?: number; unityPids?: number[] }): void {
   try {
     const file = join(resultsDir, 'owner.json');
     const cur = JSON.parse(disk.readFileSync(file, 'utf8'));

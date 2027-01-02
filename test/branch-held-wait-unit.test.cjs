@@ -25,8 +25,14 @@ test('a card without the wait is not blocked by it', () => {
   assert.equal(isCardBlocked(card, [card]), false);
 });
 
-test('the wait holds while the holder is mid-turn on the branch', () => {
-  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: 'other', atRest: false, atRestKnown: true }, queuedUnity: 0 }, B, '854'), false);
+test('the wait holds while the holder is mid-turn and Camp cannot tell where, and ends when its turn is elsewhere', () => {
+  const ends = (session, folderOpen) => branchHeldWaitEnds({ path: held.path, checkedOut: B, live: { card: 'other', atRest: false, atRestKnown: true, session }, queuedUnity: 0, folderOpen }, B, '854');
+  const elsewhere = { card: 'other', cwds: ['/scratch/bulbasaur/other'] };
+  assert.equal(ends(undefined, () => 'free'), false);
+  assert.equal(ends(elsewhere, () => 'unknown'), false);
+  assert.equal(ends(elsewhere, () => 'using'), false);
+  assert.equal(ends({ card: 'other', cwds: [held.path] }, () => 'free'), false);
+  assert.equal(ends(elsewhere, () => 'free'), true);
 });
 
 test('the wait holds while the holder is at rest on this same card', () => {

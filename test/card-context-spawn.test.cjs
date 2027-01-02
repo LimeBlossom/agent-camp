@@ -38,6 +38,7 @@ require.cache[electron] = {
 };
 
 const { HiveManager } = loadTs('src/main/hive.ts');
+const { watchSessionFolders } = loadTs('src/main/worktreeGuard.ts');
 const { poolClaimReleasePatch } = loadTs('src/main/poolWakeRetry.ts');
 const { computeWaitingOn, isCardBlocked } = loadTs('src/shared/waitingOn.ts');
 const { buildCore, CORE_CAP } = loadTs('src/main/contextPack.ts');
@@ -844,6 +845,10 @@ test('f3: a live holder mid-turn on an unrelated card releases its clean branch'
   commitOn(theirs, 'Tests.cs', 'failing tests');
   f.hive.setLiveAgentSource(() => ['fuec-1']);
   f.hive.setAgentAtRestSource(() => false);
+  // Its session runs on the other card, in another folder.
+  f.hive.sessionCardIds.set('fuec-1', 'other-card');
+  watchSessionFolders({ sessions: () => [{ agentId: 'fuec-1', starting: false, cwd: f.vaultHome, card: 'other-card', pid: process.pid }], starting: () => [], scratchRoots: () => [f.scratch], log: () => {} });
+  t.after(() => watchSessionFolders(null));
   f.setCards([
     codeCard({ testsReady: { branch: 'fuec/wwr-x', worktree: theirs, head: 'abc', then: 'handoff' } }),
     codeCard({ id: 'other-card', assignee: 'fuec-1' })
@@ -1325,6 +1330,10 @@ for (const resolution of ['discard', 'keep']) {
       await assert.rejects(startCard(f), /discard was not applied: fuec-1 is busy/);
       assert.equal(read(theirs, 'wip.cs'), 'not committed', 'nothing changes under an open turn');
       atRest = true;
+      // The refused start left a wait, which the pool pass ends before the card is offered again.
+      assert.equal(ledgerCard(f).branchHeldWait?.path, theirs);
+      await f.hive.liftBranchHeldWaits();
+      assert.equal(ledgerCard(f).branchHeldWait, undefined);
     } else atRest = true;
     await startCard(f);
     assert.equal(read(theirs, 'Library', 'cache.bin'), 'warm', 'the folder its session runs in stays, Library and all');

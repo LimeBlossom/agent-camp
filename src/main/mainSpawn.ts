@@ -11,7 +11,7 @@ import { bossLoopbackPorts, bossProxyHooks, bossJailOn, gitRemoteUrls, bossNetHo
 import { JailRefusals, jailRefusalNotice } from './jailRefusals';
 import { JailProxyRegistry, type JailProxyOptions, type JailProxyHandle, type JailProxyConfig, type JailProxyConnectFailInfo } from './jailProxy';
 import { JailProxyHost } from './jailProxyHost';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { readdirSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
@@ -28,7 +28,7 @@ import { projectBases } from './projects';
 import type { AgentMeta } from './hive';
 import { CardContextError } from './cardClone';
 import { renameHold } from './agentRenameFiles';
-import { providerKeyRef, backendKeyEnvFor, setBackendKey, BACKEND_KEY_ENV } from './backendKeys';
+import { providerKeyRef, backendKeyEnvFor, setBackendKey, isStoredBackend } from './backendKeys';
 import { CreditsOnlyNotices, type EngineEntry, isCreditsOnly, sameEngine, creditsOnlySpawnCheck, CreditsOnlyRouteError, creditsOnlyClaudeEnv } from './creditsOnly';
 import { bossPushScope } from './hooks';
 import { liveTimings } from './timings';
@@ -329,7 +329,7 @@ export function installSpawn(): void {
   ipcMain.handle('providerKey:has', (_evt, backend: unknown) =>
     typeof backend === 'string' ? integrations.hasSecret(providerKeyRef(backend)) : false);
   ipcMain.handle('providerKey:clear', (_evt, backend: unknown) => {
-    if (typeof backend !== 'string' || !(backend in BACKEND_KEY_ENV)) return { ok: false, error: 'unknown backend' };
+    if (typeof backend !== 'string' || !isStoredBackend(backend)) return { ok: false, error: 'unknown backend' };
     try { integrations.deleteSecret(providerKeyRef(backend)); return { ok: true }; }
     catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
   });

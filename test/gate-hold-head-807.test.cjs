@@ -234,6 +234,30 @@ test('one routing pass on a capped row: c ends dropped, no row for c, runner cou
   }
 });
 
+const killedOn = (...files) => ({ ok: false, reason: `Full Camp suite could not verify abc12345: still running when it was killed: ${files.join(', ')}`, failing: [], killed: files });
+
+test('the same files running at the limit twice declines the head, naming them, with no third run', async (t) => {
+  const f = await floor(t, () => killedOn('test/hung.test.cjs'));
+  await settle(f, 1);
+  assert.equal(heldFiles(f).length, 1, 'one kill is retried');
+  expireHeads(f);
+  await settle(f, 2);
+  assert.equal(heldFiles(f).length, 0);
+  assert.match(f.logText(), /"state":"dropped"[^\n]*test\/hung\.test\.cjs/);
+  expireHeads(f);
+  await quiet(f);
+  assert.equal(f.calls.n, 2);
+});
+
+test('different files running at the limit keep the retries', async (t) => {
+  const f = await floor(t, (n) => killedOn(`test/${n}.test.cjs`));
+  await settle(f, 1);
+  expireHeads(f);
+  await settle(f, 2);
+  assert.equal(heldFiles(f).length, 1);
+  assert.equal(headRows(f)[0].runs, 2);
+});
+
 test('stops at four suite runs', async (t) => {
   const f = await floor(t, TIMEOUT);
   for (const n of ['a', 'b', 'c', 'd', 'e']) sibling(f, n);

@@ -84,7 +84,7 @@ test("test 'the replayed-done caller skips a terminal card': add id to f.hive.re
     setStatus(f, status);
     const before = JSON.stringify(f.card());
     const push = countPush(f);
-    assert.equal(f.hive.closeReplayedReviewDone(CARD, f.tip, 'lime/local', false), false, status);
+    assert.equal(f.hive.closeReplayedReviewDone(CARD, f.tip, 'lime/local', false), 'refused', status);
     assert.equal(JSON.stringify(f.card()), before, status);
     assert.equal(closeRows(f).length, 0, status);
     assert.equal(push.n, 0, status);

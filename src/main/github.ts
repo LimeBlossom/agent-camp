@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 
 /** A GitHub issue, normalized for the renderer (labels/assignees flattened to names). */
 export interface GHIssue {

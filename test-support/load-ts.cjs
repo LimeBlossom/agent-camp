@@ -5,6 +5,13 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const ts = require('typescript');
+// A helper of a test run (the merge-eval child) has no preload. Record its temp folders, before this file makes any.
+// Fixtures copy this loader on its own, so the preload may be absent.
+const TMP_CLEANUP = path.join(__dirname, 'tmp-cleanup.cjs');
+if (process.env.CAMP_SUITE_TMP_LEDGER && fs.existsSync(TMP_CLEANUP)) {
+  globalThis.campTmpHelper = true;
+  require(TMP_CLEANUP);
+}
 // Before any test can build a hive: folder removal ends the hive git still writing there.
 require('./hive-git-drain.cjs');
 
@@ -135,6 +142,11 @@ function resolveTs(fromDir, request) {
   return null;
 }
 
+const CHILD_PROCESS = path.resolve(__dirname, '..', 'src/main/childProcess.ts');
+let realGitFence = false;
+/** childProcess.ts's view of hostFence.ts when the test did not ask for the real one: git starts plain. */
+const plainGit = (fence) => Object.create(fence, { fenceHost: { value: (file, args) => ({ file, args }) } });
+
 function loadFile(filename) {
   const cached = cache.get(filename);
   if (cached) return cached.exports;
@@ -167,7 +179,7 @@ function loadFile(filename) {
   const localRequire = (request) => {
     if (request.startsWith('.') || request.startsWith('@shared/') || request.startsWith('@brand/') || request.startsWith('@/')) {
       const resolved = resolveTs(path.dirname(filename), request);
-      if (resolved) return loadFile(resolved);
+      if (resolved) return filename === CHILD_PROCESS && request === './hostFence' && !realGitFence ? plainGit(loadFile(resolved)) : loadFile(resolved);
     }
     return require(request);
   };
@@ -179,6 +191,13 @@ function loadFile(filename) {
 /** Load a TypeScript module and its local TypeScript imports for node:test. */
 module.exports = function loadTs(relativePath) {
   return loadFile(path.resolve(__dirname, '..', relativePath));
+};
+
+/** Start git behind the real host fence, as Camp does. Call it before the first loadTs. The other tests run git on repos
+ *  they made themselves, some thousands of times in one file, and the fence's mounts made those files about four times slower. */
+module.exports.useRealGitFence = function useRealGitFence() {
+  if (cache.has(CHILD_PROCESS)) throw new Error('useRealGitFence: childProcess.ts is already loaded');
+  realGitFence = true;
 };
 
 /** Where transpiled output is cached, first choice first. */

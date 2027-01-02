@@ -11,6 +11,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const { git, put, age, ageWorktree, fixture, DAY } = require('../test-support/scratch-reclaim-fixture.cjs');
+const { spawnHeld } = require('../test-support/held-child.cjs');
 
 const tmpSweep = loadTs('src/main/tmpWorktreeSweep.ts');
 const { reclaimUnityCaches, unityCacheRoots } = loadTs('src/main/scratchReclaim.ts');
@@ -48,7 +49,7 @@ const has = (p, name) => fs.existsSync(path.join(p, name));
 
 /** A process that lives until the test ends. */
 function live(t, args, cwd) {
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ...args], { cwd, stdio: 'ignore' });
+  const child = spawnHeld({ args, cwd });
   t.after(() => child.kill('SIGKILL'));
 }
 

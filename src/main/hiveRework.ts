@@ -65,10 +65,13 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
   if (config) return config;
   // Card 596: a question or "junk" on an ask whose card is already back with its worker closes the ask; the Boss reads the reply.
   if (task && closeLeftoverAsk(this, task, q, a)) return toBoss(undefined, false);
-  // Card 650: any non-approval Lime answer (rejection, change request, ambiguous, or question) on a visual or
-  // merge-approval ask voids the card's visual PASS. Approvals and unrelated non-visual asks preserve it.
+  // Words already recorded as the ask's answer (the Boss's answer_ask) are an answer, however they read.
+  const recorded = !!task?.humanQA?.some((e) => e.q === q && e.a === a && !e.dismissedAt)
+    && !task?.humanQA?.some((e) => e.q === q && !e.a && !e.dismissedAt);
+  // Card 650: a non-approval Lime answer (rejection, change request or ambiguous) on a visual or merge-approval ask voids
+  // the card's visual PASS. Approvals, questions (card 656) and unrelated asks keep it.
   if (task && task.status !== 'done' && !hedged && visualVerdictOf(task) && isVisualOrMergeAsk(task as unknown as Record<string, unknown>, q)) {
-    if (isQuestionAnswer(qaEntry, a) || classifyAskAnswer(qaEntry, a) !== 'approve') {
+    if (classifyAskAnswer(qaEntry, a) !== 'approve' && (recorded || !isQuestionAnswer(qaEntry, a))) {
       this.voidVisualVerdict(task.id, 'lime-non-approval', { answer: a.slice(0, 120) });
     }
   }
@@ -76,9 +79,6 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
   const failed = task ? failMergeAsk(this, task, q, a) : undefined;
   if (failed) { ledger = this.readLedger() ?? ledger; task = findTask(); }
   // Card 656: a question is not an answer. Every intake left the ask open and unanswered; it is noted on the card and the Boss answers it.
-  // Words already recorded as the ask's answer (the Boss's answer_ask) are an answer, however they read.
-  const recorded = !!task?.humanQA?.some((e) => e.q === q && e.a === a && !e.dismissedAt)
-    && !task?.humanQA?.some((e) => e.q === q && !e.a && !e.dismissedAt);
   if (!failed && !recorded && isQuestionAnswer(task?.humanQA?.find((e) => e.q === q && !e.a) ?? task?.humanQA?.find((e) => e.q === q), a)) {
     const notes = task ? joinNote((task as { notes?: unknown }).notes, `Lime asked on the ask "${oneLine(q, 120)}": ${a}`) : undefined;
     if (task && notes !== undefined) this.patchTask(task.id, { notes } as Partial<Omit<HiveTask, 'id'>>);
@@ -590,7 +590,10 @@ export function applyRework(this: HiveManager, sender: string, msg: HiveMessage)
     this.appendLog({ kind: 'rework-ignored', from: sender, to: msg.to, id: built.id, reason: built.reason });
     return { ok: false, id: built.id, reason: built.reason };
   }
-  const capped = this.sendBackCapHold(sender, msg, built.card, built.patch);
+  // A rework its sender marked noCodeChange keeps a PASS recorded at the head it sent back.
+  const keepsPass = msg.noCodeChange === true
+    && visualVerdictOf(built.card)?.head === built.patch.sentBackHead?.head;
+  const capped = this.sendBackCapHold(sender, msg, built.card, built.patch, keepsPass);
   if (capped) return capped;
   if (this.isBossActor(sender) && typeof built.patch.sendBacks === 'number') built.patch.sendBackCapBase = built.patch.sendBacks;
   const heldDesign = (built.card as { designReview?: unknown }).designReview;
@@ -602,7 +605,7 @@ export function applyRework(this: HiveManager, sender: string, msg: HiveMessage)
   endPark(built.card, patch);
   const escalateLog = { escalate: escalated, ...(target ? { escalateTo: target.to, escalateTier: target.tier, ...(target.from ? { escalateFrom: target.from } : {}) } : {}) };
   const voidCause = this.isBossActor(sender) ? 'boss-rework' : 'reviewer-send-back';
-  const voidsPass = sendBackVoidsPass.call(this, sender);
+  const voidsPass = !keepsPass && sendBackVoidsPass.call(this, sender);
   let refused: string | undefined;
   const refusal = { to: (w: string) => { refused = w; } };
   if (poolRequeue) {
@@ -647,14 +650,14 @@ export function sendBackVoidsPass(this: HiveManager, sender: string): boolean {
 
 /** Past REVIEW_SEND_BACK_CAP send-backs since the Boss's last rework, a send-back from anyone else starts no new
  *  round: the card waits in boss-triage and the Boss gets one mail asking why it keeps failing. Design rounds do not count. */
-export function sendBackCapHold(this: HiveManager, sender: string, msg: HiveMessage, card: HiveTask, patch: Partial<HiveTask>): TaskEditOutcome | undefined {
+export function sendBackCapHold(this: HiveManager, sender: string, msg: HiveMessage, card: HiveTask, patch: Partial<HiveTask>, keepsPass = false): TaskEditOutcome | undefined {
   if (this.isBossActor(sender) || typeof patch.sendBacks !== 'number' || patch.sendBacks === card.sendBacks) return undefined;
   const base = typeof card.sendBackCapBase === 'number' ? card.sendBackCapBase : 0;
   const since = patch.sendBacks - base;
   if (since <= REVIEW_SEND_BACK_CAP) return undefined;
   const reason = `held after ${REVIEW_SEND_BACK_CAP} send-backs: ${sender} sent it back again`;
   const judged = visualVerdictOf(card);
-  const priorVerdict = judged && sendBackVoidsPass.call(this, sender) ? judged : undefined;
+  const priorVerdict = judged && !keepsPass && sendBackVoidsPass.call(this, sender) ? judged : undefined;
   // It adds no sendBackHistory, so it ends the approval hand-off itself: the rejected head is not mailed for a yes.
   this.patchTask(card.id, { review: undefined, verifying: undefined, reviewPassed: undefined, approvalHandoff: { cycle: (card.approvalHandoff?.cycle ?? 0) + 1 }, ...(priorVerdict ? { visualVerdict: undefined } : {}), bossTriage: { at: new Date().toISOString(), reason, waitingOn: 'boss' } });
   if (priorVerdict) this.appendLog({ kind: 'visual-verdict-voided', id: card.id, cause: 'reviewer-send-back', prior: priorVerdict, from: sender, capped: true });

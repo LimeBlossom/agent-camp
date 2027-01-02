@@ -14,7 +14,7 @@
  */
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { join, relative } from 'node:path';
 import { removeTree } from './removeTree';
 import { withOverlays, type Overlay } from './sharedLibrary';

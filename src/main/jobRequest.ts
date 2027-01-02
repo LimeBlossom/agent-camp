@@ -23,7 +23,10 @@ export const END_TURN_AFTER_JOB = 'Then end your turn: the result lands on your 
 export interface JobRequest {
   cardId?: string;
   kind: Exclude<JobKind, 'unity'>;
-  command: string[];
+  /** Every kind but splat. */
+  command?: string[];
+  /** kind splat: the export script, its clips and the worktree (splatExport.ts checks it). */
+  spec?: unknown;
   cwd?: string;
   timeoutSec?: number;
 }
@@ -31,7 +34,7 @@ export interface JobRequest {
 /** Writes a job request for an agent. kind unity goes to the Unity broker's queue with spec as the request. */
 export function fileJobRequest(agentDir: string, args: Record<string, unknown>, nowMs: number): { ok: true; text: string } | { ok: false; text: string } {
   const kind = args.kind;
-  if (!isJobKind(kind)) return { ok: false, text: 'request_job needs "kind": unity, test, build, bake or command' };
+  if (!isJobKind(kind)) return { ok: false, text: 'request_job needs "kind": unity, splat, test, build, bake or command' };
   const cardId = typeof args.cardId === 'string' && args.cardId.trim() ? args.cardId.trim() : undefined;
   const jobId = `${kind}-${nowMs}`;
   if (kind === 'unity') {
@@ -43,11 +46,18 @@ export function fileJobRequest(agentDir: string, args: Record<string, unknown>, 
     return { ok: true, text: `Unity request ${jobId} queued with the broker. ${END_TURN_AFTER_JOB}` };
   }
   const command = args.command;
-  if (!Array.isArray(command) || command.length === 0 || !command.every((a) => typeof a === 'string')) {
+  const splat = kind === 'splat';
+  if (splat && (!args.spec || typeof args.spec !== 'object' || Array.isArray(args.spec))) {
+    return { ok: false, text: 'request_job kind splat needs "spec": {script: "tools/<monster>.py", clips: [...], project?}' };
+  }
+  if (splat && !(args.spec as { clips?: unknown }).clips) {
+    return { ok: false, text: 'request_job kind splat needs "clips" in its spec: name every clip to export, so a stopped export can continue' };
+  }
+  if (!splat && (!Array.isArray(command) || command.length === 0 || !command.every((a) => typeof a === 'string'))) {
     return { ok: false, text: 'request_job needs "command": the argv to run, such as ["npm", "test"]' };
   }
   const req: JobRequest = {
-    ...(cardId ? { cardId } : {}), kind, command: command as string[],
+    ...(cardId ? { cardId } : {}), kind, ...(splat ? { spec: args.spec } : { command: command as string[] }),
     ...(typeof args.cwd === 'string' && args.cwd ? { cwd: args.cwd } : {}),
     ...(typeof args.timeoutSec === 'number' ? { timeoutSec: args.timeoutSec } : {})
   };
@@ -65,11 +75,11 @@ export function requestJobTool(): { name: string; description: string; inputSche
       type: 'object',
       properties: {
         cardId: { type: 'string', description: 'The card the job is for (defaults to your only active card).' },
-        kind: { type: 'string', enum: ['unity', 'test', 'build', 'bake', 'command'] },
-        command: { type: 'array', items: { type: 'string' }, description: 'argv to run in your jail (not for unity).' },
+        kind: { type: 'string', enum: ['unity', 'splat', 'test', 'build', 'bake', 'command'] },
+        command: { type: 'array', items: { type: 'string' }, description: 'argv to run in your jail (not for unity or splat).' },
         cwd: { type: 'string', description: 'Folder to run in (default: your working folder).' },
         timeoutSec: { type: 'number', description: `Default ${JOB_TIMEOUT_SEC_DEFAULT}, max ${JOB_TIMEOUT_SEC_MAX}.` },
-        spec: { type: 'object', description: 'kind unity only: the Unity request object.' }
+        spec: { type: 'object', description: 'kind unity: the Unity request object. kind splat (a SplatSprites strip export, on the graphics card): {script: "tools/<monster>.py", clips: [every clip to export], project?}; the same request again continues a stopped one.' }
       },
       required: ['kind']
     }

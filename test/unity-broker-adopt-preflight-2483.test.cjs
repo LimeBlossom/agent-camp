@@ -18,9 +18,10 @@ const { UnityBroker, groupRunsLog } = loadTs('src/main/unityBroker.ts');
 
 const EXIT_TAIL = (code) => `Application will exit with return code ${code}\n`;
 const { until, untilSync } = require('../test-support/wait.cjs');
+const { spawnHeldShell } = require('../test-support/held-child.cjs');
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-async function rig(t, { live, reqId = 'req-1' }) {
+async function rig(t, { live, reqId = 'req-1', journal, owner = {} }) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'unity-pf-adopt-')));
   t.after(() => rmTree(root));
   const hive = path.join(root, 'hive');
@@ -31,7 +32,7 @@ async function rig(t, { live, reqId = 'req-1' }) {
   fs.mkdirSync(path.join(hive, 'agents'), { recursive: true });
   fs.writeFileSync(running, '{}');
   fs.writeFileSync(path.join(resultsDir, 'owner.json'), JSON.stringify({
-    pid: spawnSync('true').pid, start: '1', startedMs: Date.now() - 10_000, timeoutSec: 600, project: path.join(root, 'proj')
+    pid: spawnSync('true').pid, start: '1', startedMs: Date.now() - 10_000, timeoutSec: 600, project: path.join(root, 'proj'), ...owner
   }) + '\n');
   const logs = [];
   const broker = new UnityBroker(withFixedMemory({
@@ -41,11 +42,12 @@ async function rig(t, { live, reqId = 'req-1' }) {
     log: (e) => logs.push(e),
     resultsRoot: () => path.join(root, 'scratch'),
     unityProcesses: () => [],
+    ...(journal ? { earlyoomJournal: async () => journal } : {}),
     killGraceSec: 0
   }));
   let pid = null;
   if (live) {
-    const child = spawn('sh', ['-c', 'sleep 300', 'fake-unity', '-logFile', path.join(resultsDir, 'unity.log')], { detached: true, stdio: 'ignore' });
+    const child = spawnHeldShell(['fake-unity', '-logFile', path.join(resultsDir, 'unity.log')], { detached: true });
     child.unref();
     pid = child.pid;
     t.after(() => { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } });
@@ -118,4 +120,26 @@ test('a queued merge gate request from an ended Camp is withdrawn, and an awaite
   gateRequestSettled(mine);
   assert.equal(gateRequestAbandoned(mine), true);
   assert.equal(gateRequestAbandoned('req-1'), false);
+});
+
+// A merge check earlyoom killed while no Camp was watching: nothing of it is alive at boot.
+const OOM_LINE = 'Nov 23 19:31:02 devbox earlyoom[1432]: sending SIGTERM to process 88123 uid 1000 "Unity": badness 980, VmRSS 1810 MiB';
+const killed = { live: false, journal: OOM_LINE, owner: { unityPids: [88123] } };
+
+for (const [how, log] of [['with no exit line', 'Running\n'], ['with a plain exit code', EXIT_TAIL(137)]]) {
+  test(`a preflight run earlyoom killed while no Camp watched, ${how}, is queued again once`, async (t) => {
+    const r = await rig(t, killed);
+    fs.writeFileSync(path.join(r.resultsDir, 'unity.log'), log);
+    await r.broker.tick();
+    assert.ok(r.logs.some((e) => e.kind === 'unity-earlyoom-retry' && e.agentId === 'unity-preflight'), JSON.stringify(r.logs));
+    assert.ok(fs.existsSync(`${r.resultsDir}-earlyoom/unity.log`), 'the killed run is kept aside');
+    assert.doesNotMatch(r.result()?.reason ?? '', /Camp restarted/);
+  });
+}
+
+test('a gate run earlyoom killed while no Camp watched names the guard and is not queued for nobody', async (t) => {
+  const r = await rig(t, { ...killed, reqId: 'gt-gate-1798015507435-e03j10' });
+  await r.broker.tick();
+  assert.match(r.result()?.reason ?? '', /killed by earlyoom \(low memory\)/);
+  assert.equal(r.logs.some((e) => e.kind === 'unity-earlyoom-retry'), false, JSON.stringify(r.logs));
 });

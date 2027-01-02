@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, statfsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

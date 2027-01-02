@@ -18,11 +18,15 @@ const FINDINGS_KEPT = 200;
 export const MERGE_REVIEW_VERDICTS = ['real', 'false', 'fixed', 'unjudged'] as const;
 export type MergeReviewVerdict = typeof MERGE_REVIEW_VERDICTS[number];
 export type MergeReviewSeverity = 'blocking' | 'non-blocking';
-export interface MergeReviewFinding { id: string; repo: string; head: string; text: string; severity?: MergeReviewSeverity; author?: ReviewAuthor; noCodeChange?: true }
+/** `playerText` is the wording a player-text finding names; the Boss's keep of all of it on `cardId` resolves the finding. */
+export interface MergeReviewFinding { id: string; repo: string; head: string; text: string; severity?: MergeReviewSeverity; author?: ReviewAuthor; noCodeChange?: true; playerText?: string[]; cardId?: string }
 export type MergeReviewVerdicts = Record<string, { verdict?: string; missed?: boolean; card?: string }>;
 const DIFF_CAP_CHARS = 400_000;
 const RECENT_REVIEWS_KEPT = 40;
 const FINDING_TEXT_CAP = 600;
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+/** The file kinds that hold shipped wording. Without this the search reads every asset in a Unity tree. */
+const SOURCE_GLOBS = ['cs', 'rs', 'ts', 'js', 'json', 'csv', 'txt', 'prefab', 'unity'].map((ext) => `*.${ext}`);
 const RECENT_LINES_REPORTED = 10;
 /** A run Camp refused before it started (ledger spent, no key): creditsJob answers with this prefix. */
 const REFUSED_PATTERN = /^\s*refused\b/i;
@@ -60,7 +64,7 @@ export function reviewCardBrief(card: (StepsCard & { id?: unknown; title?: unkno
     ...(desc ? ['', '## Description', desc] : []),
     ...(result ? ['', '## Result', result] : [])].join('\n');
 }
-import { addedPlayerText, checksPlayerText, PLAYER_TEXT_CONTEXT, playerTextFinding, reviewPlayerText, type PlayerTextCommit } from './playerTextInspiration';
+import { addedPlayerText, checksPlayerText, PLAYER_TEXT_CONTEXT, playerTextFiles, playerTextFinding, reviewPlayerText, shippedSearchTerms, shippedText, type PlayerTextCommit } from './playerTextInspiration';
 import { patchKey } from './writingSkillUse';
 
 /** Card 827: what the caller knows about the card for the game-writing gate. loadOf reads the commit's own session. */
@@ -105,6 +109,8 @@ export interface MergeReviewDeps {
   authorOf?: (q: ReviewAuthorQuery) => ReviewAuthor | undefined;
   /** Mirrors the findings so the scorecard tool can list them. */
   publishFindings: (findings: MergeReviewFinding[]) => void;
+  /** The wording kept on a card (playerTextApproved). */
+  approvedText?: (cardId: string) => readonly string[];
   /** Called with the findings a post-merge review just published, so the merged card shows the ids it owes a verdict on. */
   /** Returns the ids of the cards Camp sent back to their workers for blocking findings (card 2409). */
   findingsLanded?: (findings: MergeReviewFinding[]) => readonly string[] | void;
@@ -133,7 +139,7 @@ export type ReviewScope = 'fix' | 'new' | 'outside';
 const SCOPES: readonly ReviewScope[] = ['fix', 'new', 'outside'];
 /** scenario: the design reviewer's state and wrong outcome (designReview.ts drops a blocking finding without one).
  *  malformed: the findings block did not parse; it blocks whatever the caller filters on. */
-type ReviewItem = { text: string; severity: MergeReviewSeverity; scope?: ReviewScope; scenario?: string; malformed?: true; noCodeChange?: true };
+type ReviewItem = { text: string; severity: MergeReviewSeverity; scope?: ReviewScope; scenario?: string; malformed?: true; noCodeChange?: true; playerText?: string[] };
 type RawFinding = { severity?: unknown; text?: unknown; scope?: unknown; scenario?: unknown; noCodeChange?: unknown };
 
 function toItem(f: RawFinding): ReviewItem {
@@ -249,7 +255,13 @@ export class MergeReviewer {
   openBlocking(repo: string, head: string): MergeReviewFinding[] {
     const v = this.deps.verdicts();
     return (this.deps.loadState().findingList ?? [])
-      .filter((f) => f.repo === repo && f.head === head && f.severity === 'blocking' && !resolvedVerdict(v[f.id]));
+      .filter((f) => f.repo === repo && f.head === head && f.severity === 'blocking' && !resolvedVerdict(v[f.id]) && !this.keptByBoss(f));
+  }
+
+  private keptByBoss(f: MergeReviewFinding): boolean {
+    if (!f.playerText?.length || !f.cardId) return false;
+    const approved = this.deps.approvedText?.(f.cardId) ?? [];
+    return f.playerText.every((s) => approved.includes(s));
   }
 
   constructor(private readonly deps: MergeReviewDeps) {}
@@ -319,9 +331,9 @@ export class MergeReviewer {
     let infraWhy = '';
     let commits = '';
     try { commits = d.git(opts.repo, ['log', '--format=%B', `${base}..${opts.head}`]); } catch { /* no commit text: the card alone is checked */ }
-    const writing = gitFailed ? undefined : opts.writing ? this.writingReview(opts.repo, base, opts.head, opts.base, textDiff, opts.card ?? '', commits, opts.writing) : undefined;
-    const legacy = gitFailed || writing ? undefined : playerTextFinding({ repo: opts.repo, diff: textDiff, card: opts.card, commits });
-    const textFindings = writing ? writing.findings : legacy ? [legacy] : [];
+    const { writing, findings: textFindings, flagged } = gitFailed ? { writing: undefined, findings: [] as string[], flagged: undefined }
+      : this.textCheck(opts.repo, base, opts.head, opts.base, textDiff, opts.card ?? '', commits, opts.writing);
+    const onCard = (playerText?: string[]): { playerText?: string[]; cardId?: string } => playerText?.length ? { playerText, ...(opts.cardId ? { cardId: opts.cardId } : {}) } : {};
     const textFinding = textFindings.length > 0;
     const textAsk = writing?.ask.length ? { textAsk: writing.ask } : {};
     const textHold = writing?.unknownLoads?.length ? { unknownLoads: writing.unknownLoads } : {};
@@ -330,7 +342,7 @@ export class MergeReviewer {
     if (!gitFailed && engine === null) {
       // No credit and no subscription engine: nothing can judge the branch, so it is a loud skip, not a failed review.
       d.log({ kind: 'merge-review-skipped', level: 'error', reason: NO_ENGINE_REASON, repo: opts.repo, head: opts.head, preMerge: true });
-      const found: MergeReviewFinding[] = textFindings.map((t, i) => ({ id: `${opts.head.slice(0, 9)}#${i + 1}`, repo: opts.repo, head: opts.head, text: t.slice(0, FINDING_TEXT_CAP), severity: 'blocking' }));
+      const found: MergeReviewFinding[] = textFindings.map((t, i) => ({ id: `${opts.head.slice(0, 9)}#${i + 1}`, repo: opts.repo, head: opts.head, text: t.slice(0, FINDING_TEXT_CAP), severity: 'blocking', ...onCard(flagged) }));
       if (found.length) return { ok: true, head: opts.head, findings: found, blocking: found, nonBlocking: [], text: '' };
       return { ok: true, skipped: true, skipReason: NO_ENGINE_REASON, head: opts.head, findings: [], blocking: [], nonBlocking: [], text: '', ...textExtra };
     }
@@ -363,7 +375,7 @@ export class MergeReviewer {
     const author = this.authorFor({ head: opts.head, branch: opts.branch });
     // The text rule is deterministic, so it lands even when the model review failed. It counts in rec before
     // totals and the ledger row are built, so every count agrees.
-    for (const t of textFindings) { items = [...items, { text: t, severity: 'blocking' }]; rec.findings++; }
+    for (const t of textFindings) { items = [...items, { text: t, severity: 'blocking', ...(flagged ? { playerText: flagged } : {}) }]; rec.findings++; }
     const next = d.loadState();
     next.reviews = [...(next.reviews ?? []), rec].slice(-RECENT_REVIEWS_KEPT);
     const t = next.totals ?? { reviews: 0, failed: 0, findings: 0, costUsd: 0 };
@@ -374,7 +386,7 @@ export class MergeReviewer {
     next.totals = t;
     next.ledger = [...(next.ledger ?? this.history()), ledgerRow(rec, author)];
     const short = opts.head.slice(0, 9);
-    const fresh: MergeReviewFinding[] = rec.ok || textFinding ? items.map((item, i) => ({ id: `${short}#${i + 1}`, repo: opts.repo, head: opts.head, text: item.text.slice(0, FINDING_TEXT_CAP), severity: item.severity, ...(item.noCodeChange ? { noCodeChange: true as const } : {}), ...(author ? { author } : {}) })) : [];
+    const fresh: MergeReviewFinding[] = rec.ok || textFinding ? items.map((item, i) => ({ id: `${short}#${i + 1}`, repo: opts.repo, head: opts.head, text: item.text.slice(0, FINDING_TEXT_CAP), severity: item.severity, ...(item.noCodeChange ? { noCodeChange: true as const } : {}), ...(author ? { author } : {}), ...onCard(item.playerText) })) : [];
     next.findingList = [...(next.findingList ?? []), ...fresh].slice(-FINDINGS_KEPT);
     d.saveState(next);
     try { d.publishFindings(next.findingList ?? []); } catch { /* the scorecard is a convenience */ }
@@ -405,10 +417,8 @@ export class MergeReviewer {
     if (!diff.trim()) return none;
     let commits = '';
     try { commits = d.git(opts.repo, ['log', '--format=%B', `${base}..${opts.head}`]); } catch { /* the card alone is checked */ }
-    const writing = opts.writing ? this.writingReview(opts.repo, base, opts.head, opts.base, diff, opts.card ?? '', commits, opts.writing) : undefined;
-    const legacy = writing ? undefined : playerTextFinding({ repo: opts.repo, diff, card: opts.card, commits });
-    const texts = writing ? writing.findings : legacy ? [legacy] : [];
-    const found: MergeReviewFinding[] = texts.map((t, i) => ({ id: `${opts.head.slice(0, 9)}#w${i + 1}`, repo: opts.repo, head: opts.head, text: t.slice(0, FINDING_TEXT_CAP), severity: 'blocking' }));
+    const { writing, findings: texts, flagged } = this.textCheck(opts.repo, base, opts.head, opts.base, diff, opts.card ?? '', commits, opts.writing);
+    const found: MergeReviewFinding[] = texts.map((t, i) => ({ id: `${opts.head.slice(0, 9)}#w${i + 1}`, repo: opts.repo, head: opts.head, text: t.slice(0, FINDING_TEXT_CAP), severity: 'blocking', ...(flagged?.length ? { playerText: flagged } : {}) }));
     return {
       ...none, findings: found, blocking: found,
       ...(writing?.ask.length ? { textAsk: writing.ask } : {}),
@@ -423,10 +433,38 @@ export class MergeReviewer {
     return this.deps.git(repo, ['diff', PLAYER_TEXT_CONTEXT, '--src-prefix=a/', '--dst-prefix=b/', range]);
   }
 
+  /** The text check both review paths run: the writing gate when the caller knows the card, else the citation rule.
+   *  `flagged` is the wording its findings name. */
+  private textCheck(repo: string, base: string, head: string, target: string | undefined, diff: string, card: string, messages: string, w: WritingReviewInput | undefined): { writing?: ReturnType<typeof reviewPlayerText>; findings: string[]; flagged?: string[] } {
+    const shipped = this.shippedAt(repo, base, head, diff);
+    const writing = w ? this.writingReview(repo, base, head, target, diff, card, messages, w, shipped) : undefined;
+    if (writing) return { writing, findings: writing.findings, flagged: writing.flagged };
+    const kept = new Set(w?.approved ?? []);
+    const flagged = addedPlayerText(repo, diff, shipped).filter((s) => !kept.has(s));
+    const legacy = flagged.length ? playerTextFinding({ repo, diff, card, commits: messages, shipped }) : undefined;
+    return { findings: legacy ? [legacy] : [], flagged: legacy ? flagged : undefined };
+  }
+
+  /** The player text the merge base already has, read only from the files that hold a line the diff adds to a table.
+   *  Undefined when there is none or git cannot say, so the line stays new. */
+  private shippedAt(repo: string, base: string, head: string, diff: string): Set<string> | undefined {
+    const terms = shippedSearchTerms(repo, diff);
+    if (!terms.length) return undefined;
+    const d = this.deps;
+    try {
+      const at = d.git(repo, ['merge-base', base, head]).trim();
+      // Exits 1, which throws, when no file holds any of them.
+      const hits = d.git(repo, ['grep', '-l', '-z', '-I', '-F', ...terms.flatMap((t) => ['-e', t]), at, '--', ...SOURCE_GLOBS]).split('\0').filter(Boolean);
+      const files = playerTextFiles(repo, hits.map((h) => h.slice(at.length + 1)));
+      if (!files.length) return undefined;
+      return shippedText(repo, d.git(repo, ['--literal-pathspecs', 'diff', '--src-prefix=a/', '--dst-prefix=b/', EMPTY_TREE, at, '--', ...files]));
+    } catch { return undefined; }
+  }
+
   /** Card 827: per-commit diffs and times, so each string is checked against its own commit's skill load. Only
    *  runs when the whole diff adds player text, so other repos pay one regex pass. Unknown loads come back as keys. */
-  private writingReview(repo: string, base: string, head: string, target: string | undefined, diff: string, card: string, messages: string, w: WritingReviewInput): ReturnType<typeof reviewPlayerText> | undefined {
-    if (!addedPlayerText(repo, diff).length) return undefined;
+  private writingReview(repo: string, base: string, head: string, target: string | undefined, diff: string, card: string, messages: string, w: WritingReviewInput, shipped: ReadonlySet<string> | undefined): ReturnType<typeof reviewPlayerText> | undefined {
+    if (!addedPlayerText(repo, diff, shipped).length) return undefined;
     const d = this.deps;
     const keysOf = new Map<string, string[]>();
     const commits: PlayerTextCommit[] = [];
@@ -444,7 +482,7 @@ export class MergeReviewer {
         commits.push({ sha, diff: one, load: load.state });
       }
     } catch { return undefined; }
-    const r = reviewPlayerText({ repo, card, messages, commits, approved: w.approved, cut: w.cut, finalDiff: diff });
+    const r = reviewPlayerText({ repo, card, messages, commits, approved: w.approved, cut: w.cut, finalDiff: diff, shipped });
     return r.unknownLoads ? { ...r, unknownLoads: r.unknownLoads.flatMap((sha) => keysOf.get(sha) ?? [sha]) } : r;
   }
 

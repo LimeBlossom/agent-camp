@@ -16,7 +16,7 @@
 import { existsSync, statSync, readdirSync, readFileSync } from 'node:fs';
 import { removeTreeSync } from './removeTree';
 import { join } from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from './childProcess';
 import { BACKGROUND_PRIORITY, inAgentScope } from './agentScope';
 import { ensureKilled } from './procKill';
 import { quarantineDirsToReap, quarantineStampMs, nextMineDelayMs } from './palaceReap';

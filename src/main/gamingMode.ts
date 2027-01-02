@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn } from './childProcess';
 import { EventEmitter } from 'node:events';
 
 const STEAM_GAME_UNIT_RE = /^app-steam-app.*\.scope$/;

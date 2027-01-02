@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 
 /** proc(5) field numbers. */
-const FIELD = { end_code: 27, arg_start: 48, arg_end: 49, env_start: 50, env_end: 51 };
+const FIELD = { vsize: 23, end_code: 27, arg_start: 48, arg_end: 49, env_start: 50, env_end: 51 };
 const FIRST_FIELD_AFTER_NAME = 3;
 
 function rewrite(stat, fields) {

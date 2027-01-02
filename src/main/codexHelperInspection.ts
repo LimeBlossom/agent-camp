@@ -1,5 +1,5 @@
 /** The pinned Codex app-server and Camp's workspace-scoped dynamic tools. */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from './childProcess';
 import {
   closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   opendirSync, readSync, realpathSync, statSync, writeFileSync

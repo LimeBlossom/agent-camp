@@ -61,9 +61,8 @@ export function saveStartupHangState(roots: number[], resultsDir: string): { sta
   return saveProcessState(roots, state) ? { state } : {};
 }
 
-/** Writes what the processes under `roots` (pids or process groups) are doing: memory, open files and every thread's state,
- *  wait channel and system call, plus the machine's memory and pressure. Best effort; false when nothing was written. */
-export function saveProcessState(roots: number[], file: string): boolean {
+/** The pids of `roots` (pids or process groups) and of everything they started. */
+export function processesUnder(roots: number[]): Set<number> {
   const procs = list('/proc').filter((n) => /^\d+$/.test(n)).map((n) => {
     const stat = read(`/proc/${n}/stat`);
     const [, ppid, pgrp] = stat.slice(stat.lastIndexOf(')') + 2).split(' ').map(Number);
@@ -74,6 +73,13 @@ export function saveProcessState(roots: number[], file: string): boolean {
     before = found.size;
     for (const p of procs) if (found.has(p.ppid)) found.add(p.pid);
   }
+  return found;
+}
+
+/** Writes what the processes under `roots` (pids or process groups) are doing: memory, open files and every thread's state,
+ *  wait channel and system call, plus the machine's memory and pressure. Best effort; false when nothing was written. */
+export function saveProcessState(roots: number[], file: string): boolean {
+  const found = processesUnder(roots);
   const out = ['== machine', ...['meminfo', 'loadavg', 'pressure/cpu', 'pressure/io', 'pressure/memory'].map((f) => `-- ${f}\n${read(`/proc/${f}`).trim()}`)];
   for (const pid of found) {
     const dir = `/proc/${pid}`;

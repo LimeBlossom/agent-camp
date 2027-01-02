@@ -5,7 +5,7 @@
  */
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { githubOwnerOf } from './bossJail';
 import { cleanGitEnv } from './suiteNode';
 import { pushTarget, type PushOutcome } from './pushTarget';

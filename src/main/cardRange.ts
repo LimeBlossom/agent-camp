@@ -2,7 +2,7 @@
  *  alone: a local target behind its upstream makes every upstream commit in between look like the card's work.
  *  Reads refs already on disk. It never fetches and never moves a ref. */
 
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 
 export interface RangeGitResult { status: number | null; stdout: string }
 

@@ -10,11 +10,20 @@ import type { AgentModelEntry } from '../shared/modelBalance';
 import { cardSteps, currentStep, isCoverageCard, isTestsStep, stepLabel, type StepsCard } from '../shared/cardSteps';
 import type { SwitchResult } from './modelSwitch';
 import { isTestsOnlyRole } from '../shared/agentRole';
+import { provesFixAtHead } from './symptomCheck';
+import { campToolCall, type CampToolEngine } from '../shared/campToolCall';
 
 /** 'test-fix' is a no-restart settle the base run proved (card task-20261228191334-819): a result quoting the old failure does not undo it. */
 export type CheckpointOutcome = 'restart' | 'no-restart' | 'test-fix';
 
-export interface TestsReady { branch: string; worktree: string; head: string; then: string; uncovered?: unknown }
+/** What the harness saw at the branch head: its changed tests pass or fail there, or could not be run. 'tests-pass' and 'tests-only' are the same two
+ *  for a head that changes only test files: passing there means they pass on the base, so the tests are the whole work. */
+export type HeadRun = 'green' | 'red' | 'unrun' | 'tests-pass' | 'tests-only';
+
+/** Recorded on a settled checkpoint: the head holds the fix, or the harness did not see its tests fail there and cannot tell. */
+export type FixInHead = 'yes' | 'unknown';
+
+export interface TestsReady { branch: string; worktree: string; head: string; then: string; uncovered?: unknown; nothingToImplement?: unknown }
 
 /** Whether the declaration names every non-tests step of the card uncovered, so no failing test exists to implement against. */
 export function coversNoStep(card: StepsCard, ready: TestsReady): boolean {
@@ -40,12 +49,12 @@ export const TESTS_READY_CLAIM = 'handoff written, fresh session on the implemen
 export interface CheckpointDeps {
   agent(id: string): CheckpointAgentView | null;
   /** `result` is the worker's finish_card summary, written in the same patch as testsReady: its declared run. */
-  card(id: string): ({ id: string; assignee?: string; testsCheckpoint?: unknown; result?: unknown } & StepsCard) | null;
+  card(id: string): ({ id: string; assignee?: string; testsCheckpoint?: unknown; result?: unknown; symptomCheck?: unknown } & StepsCard) | null;
   /** Write agents/<id>/handoff.md from the session that is ending. */
   writeHandoff(agentId: string, ready: TestsReady): Promise<void>;
   /** Mark the card's checkpoint done and record `note` on it. Sends nothing. */
   /** outcome: 'restart' when the worker restarts for the implement step, else 'no-restart' (the done gate reads it). head: the testsReady head it settled for. */
-  settle(cardId: string, note: string, outcome: CheckpointOutcome, head: string): void;
+  settle(cardId: string, note: string, outcome: CheckpointOutcome, head: string, fixInHead?: FixInHead): void;
   /** Clear the checkpoint this signal settled, after its fresh restart failed, so the next signal retries. Only called while the guard in run() holds. */
   unsettle(cardId: string, agentId: string): void;
   /** Keep the "implement now" mail back until `agentId`'s restart is carried out. */
@@ -54,8 +63,8 @@ export interface CheckpointDeps {
   releaseMail(agentId: string): void;
   /** Mail the worker: it declared testsReady expecting a fresh session, so without word it ends its turn and waits. */
   tell(agentId: string, cardId: string, body: string): void;
-  /** Whether the testsReady head already holds the fix (see headHoldsFix: non-test source changed and the changed tests pass at the head). Optional; a throw means restart. */
-  holdsFix?(ready: TestsReady): Promise<boolean>;
+  /** What the testsReady head shows (judgeHead); true means source changed and the tests were not judged. Weighed by fixIsIn. Optional; a throw shows nothing. */
+  holdsFix?(ready: TestsReady): Promise<boolean | HeadRun>;
   switcher: {
     freshRestart(agentId: string, reason: string, opts?: { repick?: boolean }): Promise<SwitchResult>;
   };
@@ -68,7 +77,7 @@ export interface CheckpointDeps {
   ledger(event: Record<string, unknown>): void;
 }
 
-const TEST_PATH = /(^|\/)([\w.-]*\.)?([Tt]ests?|test-support|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$|(Tests?|Spec)\.cs$|_test\.(go|py)$|(^|\/)test_[^/]*\.py$|_tests?\.rs$/;
+const TEST_PATH = /(^|\/)([\w.-]*\.)?([Tt]ests?|test-support|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$|(Tests?|Spec)\.cs$|_test\.(go|py)$|(^|\/)test_[^/]*\.py$|_tests?\.rs$|(^|\/)test[-_][^/]*\.(sh|bash)$|[-_.]test\.(sh|bash)$/;
 
 /** True when every changed file is a test file (also true for no files: nothing changed holds no fix). */
 export function onlyTestFiles(files: readonly string[]): boolean {
@@ -76,18 +85,30 @@ export function onlyTestFiles(files: readonly string[]): boolean {
 }
 
 /**
- * Card loojw1: the head holds the fix only when the branch changes non-test files AND its changed tests pass at the
- * head. A src diff alone is not enough (a carried commit from another card touches src while the tests stay red).
- * A run that cannot run (null) or throws holds no fix, so the checkpoint fails closed to the implement restart.
+ * Card loojw1: the head holds the fix only when its changed tests pass at the head. A src diff alone is not enough
+ * (a carried commit from another card touches src while the tests stay red). A run that cannot run (null) or throws is
+ * never the fix on its own.
  */
-export async function headHoldsFix(ready: TestsReady, deps: { changedFiles(ready: TestsReady): string[]; redAtHead(ready: TestsReady): Promise<{ red: boolean } | null> }): Promise<boolean> {
+export async function judgeHead(ready: TestsReady, deps: HeadDeps): Promise<HeadRun> {
+  let testsOnly = true; // a git read that fails names no source change
   try {
-    if (onlyTestFiles(deps.changedFiles(ready))) return false;
+    testsOnly = onlyTestFiles(deps.changedFiles(ready));
     const run = await deps.redAtHead(ready);
-    return run !== null && run.red === false;
-  } catch {
-    return false;
-  }
+    if (run) return run.red ? 'red' : testsOnly ? 'tests-pass' : 'green';
+  } catch { /* not judged */ }
+  return testsOnly ? 'tests-only' : 'unrun';
+}
+
+export interface HeadDeps { changedFiles(ready: TestsReady): string[]; redAtHead(ready: TestsReady): Promise<{ red: boolean } | null> }
+
+/** What is known about a testsReady head: the head run, nothingToImplement, the run declared in the card result, and a symptomCheck at that head. */
+export interface HeadEvidence { seen: boolean | HeadRun; claimed: boolean; declared: 'red' | 'green' | null; proven: boolean }
+
+/** The one rule for settling with no restart: nothing red is known, and something positive says the fix is in. */
+export function fixIsIn({ seen, claimed, declared, proven }: HeadEvidence): boolean {
+  if (seen === 'red' || declared === 'red') return false;
+  if (claimed || proven || seen === 'green') return true;
+  return (seen === 'unrun' || seen === true) && declared === 'green';
 }
 
 /** Settled for this agent: a checkpoint settled for an earlier assignee does not settle a card reassigned since (card 1183). */
@@ -100,6 +121,9 @@ export function checkpointSettledFor(card: { testsReady?: { head?: string } | un
 const LABEL_FIRST = /\b(pass|fail)(?:ed|ing|ures?|es|s)?\s*[:=]?\s*(\d+)/gi;
 /** "7 failed", "2 fail/3 pass": the count before its label. */
 const COUNT_FIRST = /(\d+)\s*(?:tests?\s+)?(pass|fail)(?:ed|ing|ures?|es|s)?\b/gi;
+
+/** "18 of 18 ok": every one passed. "3 of 18 ok": the other 15 failed. */
+const ALL_OF = /\b(\d+)\s*(?:of|\/)\s*(\d+)\s*(?:tests?\s+)?ok\b/gi;
 
 /** Pass and fail counts; a number a label already claimed ("pass 4 fail 0") is not read again as "4 fail". */
 function runCounts(text: string): { pass: number[]; fail: number[] } {
@@ -123,6 +147,11 @@ function runCounts(text: string): { pass: number[]; fail: number[] } {
   for (const m of countFirst) {
     if (!claimed.has(m.index ?? 0)) out[m[2].toLowerCase() as 'pass' | 'fail'].push(Number(m[1]));
   }
+  for (const m of text.matchAll(ALL_OF)) {
+    const short = Number(m[2]) - Number(m[1]);
+    if (short > 0) out.fail.push(short);
+    else if (short === 0) out.pass.push(Number(m[1]));
+  }
   return out;
 }
 
@@ -134,9 +163,26 @@ export function declaredRun(text: unknown): 'red' | 'green' | null {
   return pass.some((n) => n > 0) ? 'green' : null;
 }
 
-/** A no-restart checkpoint on a card whose own declared run is red: the tests head holds no fix, so the card is still on its tests step. */
-export function settledOnRedDeclaredRun(card: { result?: unknown; testsCheckpoint?: { outcome?: string } | undefined }): boolean {
-  return card.testsCheckpoint?.outcome === 'no-restart' && declaredRun(card.result) === 'red';
+interface SettledCard { result?: unknown; symptomCheck?: unknown; testsReady?: { head?: string; nothingToImplement?: unknown } | undefined; testsCheckpoint?: { outcome?: string; fixInHead?: FixInHead } | undefined }
+
+/** Whether the settled checkpoint found the fix in the head, or could not tell and the card now shows it at `head`: a symptomCheck there,
+ *  or the worker's nothingToImplement for that head with no red declared run. Read from the card, so a claim sent after the restart counts. */
+export function fixShownAt(card: SettledCard, head: string | undefined): boolean {
+  const found = card.testsCheckpoint?.fixInHead;
+  if (found !== 'unknown') return found === 'yes';
+  const claimed = card.testsReady?.nothingToImplement === true && head !== undefined && card.testsReady.head === head;
+  return provesFixAtHead(card.symptomCheck, head) || (claimed && declaredRun(card.result) !== 'red');
+}
+
+/** A no-restart checkpoint on a card whose own declared run is red: the tests head holds no fix, so the card is still on its tests step.
+ *  A red run quoted from before the fix (or with it reverted) does not count once the fix is shown in the head. */
+export function settledOnRedDeclaredRun(card: SettledCard): boolean {
+  return card.testsCheckpoint?.outcome === 'no-restart' && declaredRun(card.result) === 'red' && !fixShownAt(card, card.testsReady?.head);
+}
+
+/** What a worker is told when the harness did not see the tests fail at `head`: both ways on, with no filler commit. */
+export function noRedSeenHelp(head: string, engine: CampToolEngine): string {
+  return `Camp saw no test fail at ${head.slice(0, 8)}. If nothing is left to implement, add no commit: call ${campToolCall('finish_card', engine)} again with uncovered and nothingToImplement:true, quoting no failing run. Else implement.`;
 }
 
 /** A done written after the checkpoint resolved for its sender is finished work, even at the testsReady head (the fix sat
@@ -227,15 +273,17 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
       deps.tell(agentId, cardId, ALL_UNCOVERED_CONTINUE);
       return { fired: false };
     }
-    // Tests and fix in one commit: the work is finished. Settle so it never repeats; no restart or handoff, but tell
+    // The fix is in (fixIsIn): the work is finished. Settle so it never repeats; no restart or handoff, but tell
     // the worker to carry on, since it ended its turn expecting one.
-    let fixed = false;
-    // Non-test files alone are not the fix (compile stubs change source too): the worker's declared run must also read green.
-    try { fixed = (await deps.holdsFix?.(ready)) === true && declaredRun(card.result) === 'green'; } catch { /* unknown: restart as before */ }
+    let seen: boolean | HeadRun = false;
+    try { seen = (await deps.holdsFix?.(ready)) ?? false; } catch { /* the head shows nothing */ }
+    const claimed = ready.nothingToImplement === true;
+    const fixed = fixIsIn({ seen, claimed, declared: declaredRun(card.result), proven: provesFixAtHead(card.symptomCheck, ready.head) });
+    const headRun = { ...(typeof seen === 'string' ? { headRun: seen } : {}), ...(claimed ? { claimed } : {}) };
     if (!stillCurrent(agentId, cardId, ready)) return { fired: false };
     if (fixed) {
-      deps.settle(cardId, `Checkpoint: testsReady head ${ready.head.slice(0, 8)} already holds the fix; no implement session. The card goes to review on the worker's done.`, 'no-restart', ready.head);
-      deps.ledger({ kind: 'tests-checkpoint', phase: 'fix-in-head', agentId, cardId, branch: ready.branch, head: ready.head });
+      deps.settle(cardId, `Checkpoint: testsReady head ${ready.head.slice(0, 8)} already holds the fix; no implement session. The card goes to review on the worker's done.`, 'no-restart', ready.head, 'yes');
+      deps.ledger({ kind: 'tests-checkpoint', phase: 'fix-in-head', agentId, cardId, branch: ready.branch, head: ready.head, ...headRun });
       deps.tell(agentId, cardId, FIX_IN_HEAD_CONTINUE);
       return { fired: false };
     }
@@ -248,7 +296,8 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
     const note = repick
       ? `Checkpoint: failing tests committed; ${stepLabel(after)} starts in a fresh session on the engine its kind picks.`
       : `Checkpoint: failing tests committed; implementing on ${a.name}'s current model in a fresh session.`;
-    deps.settle(cardId, note, 'restart', ready.head);
+    // Only a run Camp saw fail holds the head for good: after any other restart the worker can still show nothing is left (fixShownAt).
+    deps.settle(cardId, note, 'restart', ready.head, seen === 'red' ? undefined : 'unknown');
     // The mail goes to the fresh session only: held until the restart runs, never read by this one.
     try { deps.holdMail(agentId, cardId); } catch (e) {
       // holdMail may have applied part of the hold before throwing; no signal holds the mail here, so free it unless another signal's hold is live.
@@ -279,7 +328,7 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
       deps.ledger({ kind: 'tests-checkpoint', phase: 'restart-failed', agentId, cardId, branch: ready.branch, head: ready.head });
       return { fired: false };
     }
-    deps.ledger({ kind: 'tests-checkpoint', phase: 'restarted', agentId, cardId, branch: ready.branch, head: ready.head });
+    deps.ledger({ kind: 'tests-checkpoint', phase: 'restarted', agentId, cardId, branch: ready.branch, head: ready.head, ...headRun });
     return { fired: true };
   }
 
@@ -291,8 +340,9 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
     if (holder.get(agentId) === key) holder.delete(agentId);
     const [cardId, head = ''] = key.split('\u0000');
     // holder is not cleared when a queued restart applies, so only a checkpoint still settled as 'restart' is ours to recover.
-    if ((deps.card(cardId) as { testsCheckpoint?: { outcome?: string } } | null)?.testsCheckpoint?.outcome !== 'restart') return false;
-    deps.settle(cardId, `Checkpoint: the queued restart for testsReady head ${head.slice(0, 8)} timed out; no implement session. The worker continues on the card.`, 'no-restart', head);
+    const settled = (deps.card(cardId) as { testsCheckpoint?: { outcome?: string; fixInHead?: FixInHead } } | null)?.testsCheckpoint;
+    if (settled?.outcome !== 'restart') return false;
+    deps.settle(cardId, `Checkpoint: the queued restart for testsReady head ${head.slice(0, 8)} timed out; no implement session. The worker continues on the card.`, 'no-restart', head, settled.fixInHead);
     deps.ledger({ kind: 'tests-checkpoint', phase: 'restart-failed', agentId, cardId, head });
     deps.tell(agentId, cardId, RESTART_FAILED_CONTINUE);
     return true;

@@ -18,6 +18,7 @@ import { branchInWorkerNamespace } from './doneCard';
 import { poolWorkError } from '../shared/poolCard';
 import { joinNote } from './taskPatch';
 import { askCostKey, costKey } from './askCost';
+import { acceptStandsAt } from './claudeCardState';
 import { heldWork, type HeldBranch, type HiveTask, type ReviewWait } from './hiveTypes';
 import type { HiveManager } from './hive';
 import { dropSentBackWork } from './sentBackWork';
@@ -260,12 +261,15 @@ function toReviewer(hive: HiveManager, card: HiveTask, reason: string, opts: Par
 function settleOpenedReview(hive: HiveManager, cardId: string, id: string | undefined, reason: string, head?: string, opts: Partial<Opts> = {}): ReviewRoute | undefined {
   const card = cardOf(hive, cardId);
   if (!card || closed(card)) return undefined;
+  if (card.askHold) return 'boss';
   const valid = hive.validReviewWait(card);
   if (id && valid) return 'reviewer';
   if (valid && card.review?.stage === 'no-reviewer') return 'awaiting-reviewer';
   // Someone else's ask is open: the card waits on that answer, and toLime writes no ask of its own.
   if (hasOpenAsk(card)) { toLime(hive, card, reason, head, 'auto-merge-refused', opts); return 'lime'; }
   const at = head ?? hive.reviewMergeInfo(card, card.review?.done).head ?? '';
+  // An accepted head takes no second review and another done would change nothing: the card keeps its accept for the Boss.
+  if (!id && acceptStandsAt(card, at)) { toBoss(hive, cardId, `accepted at ${at.slice(0, 8)}, not closed: ${reason}`); return 'boss'; }
   // openReviewCard already mailed the Boss about a loop, and another done would only run into it again.
   if ((card.bossExceptions ?? []).some((e) => e.key === `review_loop:${cardId}:${at}`)) { toBoss(hive, cardId, `review loop stopped: ${reason}`); return 'boss'; }
   const back = `no review could open on it (${reason}); finish the card's current step and send your done again`;

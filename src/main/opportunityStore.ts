@@ -13,6 +13,9 @@ import {
 
 export const OPPORTUNITIES_FILE = 'opportunities.json';
 export const OPPORTUNITY_CHANGES_DIR = 'opportunity-changes';
+const SEND_FAILURES_DIR = 'opportunity-alert-failures';
+
+export interface SendFailure { error: string; reminders: string[] }
 
 export interface QueuedChange { change: OpportunityChange; create: boolean; by: string; queuedAt: string }
 
@@ -120,8 +123,35 @@ function logChange(deps: Pick<OpportunityDeps, 'log'>, opp: { id: string; title:
   deps.log({ kind: 'opportunity', id: opp.id, title: opp.title, by, what: opp.history[opp.history.length - 1].what });
 }
 
+/** Left by the alert runner, which runs outside Camp, for the next tick to mail. Camp closed: it waits here. */
+export function queueSendFailure(hiveRoot: string, failure: SendFailure, now = new Date()): void {
+  if (!fs.existsSync(hiveRoot)) throw new Error(`hive root not found: ${hiveRoot}`);
+  const dir = path.join(hiveRoot, SEND_FAILURES_DIR);
+  fs.mkdirSync(dir, { recursive: true });
+  seq = (seq + 1) % 1_000_000;
+  writeJson(path.join(dir, `${now.getTime()}-${process.pid}-${seq}.json`), failure);
+}
+
+function mailSendFailures(hiveRoot: string, deps: OpportunityDeps): void {
+  const dir = path.join(hiveRoot, SEND_FAILURES_DIR);
+  if (!fs.existsSync(dir)) return;
+  for (const name of fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort()) {
+    const file = path.join(dir, name);
+    const { error, reminders } = JSON.parse(fs.readFileSync(file, 'utf8')) as SendFailure;
+    deps.mailBoss({
+      act: 'inform',
+      subject: `Opportunity reminder not sent: ${error}`,
+      body: `The reminder job failed to send: ${error}.\nNot sent:\n${reminders.map((r) => `- ${r}`).join('\n')}\nIt tries again each hour. This error is not reported again until a send succeeds. See journalctl --user -u opportunity-alerts.service.`
+    });
+    deps.log({ kind: 'opportunity-alert-failed', error, reminders });
+    // Removed only once mailed: a send that throws is tried again on the next tick.
+    fs.rmSync(file);
+  }
+}
+
 /** Applies the queue, stamps steps whose card closed, and mails the Boss each new problem with a step Camp holds. */
 export function opportunityTick(hiveRoot: string, deps: OpportunityDeps, now = new Date()): void {
+  mailSendFailures(hiveRoot, deps);
   const queue = queuedChanges(hiveRoot);
   if (!queue.length && !fs.existsSync(path.join(hiveRoot, OPPORTUNITIES_FILE))) return;
   const cards = cardList(deps.tasks());

@@ -90,7 +90,7 @@ test('defaultGit reports a signal-killed git as status 1 with the signal in stde
   }
 });
 
-test('defaultGit reports a spawn error (git not on PATH) as status 1 with the error message', (t) => {
+test('defaultGit reports a git that is not on PATH as a failed run that says so', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-git-enoent-'));
   t.after(() => rmTree(tmp));
   const empty = path.join(tmp, 'empty');
@@ -99,8 +99,9 @@ test('defaultGit reports a spawn error (git not on PATH) as status 1 with the er
   process.env.PATH = empty;
   try {
     const res = defaultGit(tmp, ['status']);
-    assert.equal(res.status, 1);
-    assert.match(res.stderr, /ENOENT/);
+    // Behind the host fence the fence's own exec reports it (127); inside a jail, which has no fence, the spawn does.
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /ENOENT|git: No such file or directory/);
   } finally {
     process.env.PATH = oldPath;
   }

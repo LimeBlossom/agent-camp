@@ -10,7 +10,7 @@
  * a hedged or negative answer) goes to the Boss.
  */
 
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from './childProcess';
 import { removeTreeSync } from './removeTree';
 import { HOST_HANG_MS } from './hostSupervisor';
 import * as fs from 'node:fs';

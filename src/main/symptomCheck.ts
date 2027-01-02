@@ -96,6 +96,15 @@ export function staleShaError(check: SymptomCheck, headSha: string, isAncestor: 
   return undefined;
 }
 
+/** Whether a symptom check shows the fix at `head`: valid, its branch side run on that head and its parent side on another commit. */
+export function provesFixAtHead(check: unknown, head: string | undefined): boolean {
+  // The engine only words the error, which is dropped here.
+  if (!head || symptomCheckError(check, 'claude-tool-use') !== undefined) return false;
+  const { branchSha, parentSha } = check as SymptomCheck;
+  const at = head.toLowerCase();
+  return at.startsWith(branchSha.toLowerCase()) && !at.startsWith(parentSha.toLowerCase());
+}
+
 /** The head a close is judged at: the head review passed, else the head review waits on. */
 export function reviewedHead(card: Raw): string | undefined {
   for (const f of ['reviewPassed', 'reviewWait']) {

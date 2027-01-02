@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type SpawnSyncOptions } from 'node:child_process';
+import { spawn, spawnSync, type SpawnSyncOptions } from './childProcess';
 import { createHash } from 'node:crypto';
 import { MergeEvalHost } from './mergeEvalHost';
 import { BROKER_CLAIM_WAIT_MS, brokerQueueWait } from './brokerQueueWait';

@@ -4,7 +4,7 @@
  * snip on its own (snipStandalone.ts) when no Camp answers. Anywhere else the shortcut stays Electron's
  * globalShortcut, which lives only as long as Camp does.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync } from './childProcess';
 import { unlinkSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { appImageEnv } from './campAppImageLaunch';

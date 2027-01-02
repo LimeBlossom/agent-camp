@@ -212,9 +212,9 @@ export function installPool(): void {
       const agents = hive.registry().agents;
       const starting = new Set(spawns.active());
       // The folder each session runs in: a card session's is its card worktree, while its registry cwd stays its workspace.
-      const running: { agentId: string; cwd: string | null }[] = ptyManager.list().flatMap(({ id, cwd }) => {
+      const running: { agentId: string; cwd: string | null; pid?: number }[] = ptyManager.list().flatMap(({ id, cwd, pid }) => {
         const agentId = ptyToAgent.get(id);
-        return agentId ? [{ agentId, cwd }] : [];
+        return agentId ? [{ agentId, cwd, pid }] : [];
       });
       for (const agentId of Object.keys(agents)) {
         const cwd = agentSdkWorker.runCwd(agentId);
@@ -222,7 +222,7 @@ export function installPool(): void {
       }
       // A session still starting may have no process yet.
       for (const agentId of starting) if (!running.some((r) => r.agentId === agentId)) running.push({ agentId, cwd: agents[agentId]?.cwd ?? null });
-      return running.map(({ agentId, cwd }) => ({ agentId, cwd, starting: starting.has(agentId), card: hive.sessionCardOf(agentId) ?? null }));
+      return running.map(({ agentId, cwd, pid }) => ({ agentId, cwd, pid, starting: starting.has(agentId), card: hive.sessionCardOf(agentId) ?? null }));
     },
     starting: () => spawns.active(),
     scratchRoots: () => [hiveScratchRoot(), join(homedir(), HIVE_SCRATCH_NAME)],
@@ -1274,6 +1274,7 @@ export function syncProjectSwitches(): void {
   lastProjectSwitches = now;
   if (before ? JSON.stringify(before) === JSON.stringify(now) : !now.fault) return;
   hive.appendLog({ kind: 'project-switches', off: [...now.off], previous: before ? [...before.off] : null, ...(now.fault ? { fault: now.fault, holdAll: !!now.holdAll } : {}) });
+  hive.rebaseWaitsOnSwitchChange(before, now);
   if (!before) return;
   schedulePoolPass();
   todoNudger.cardsChanged();
@@ -1341,6 +1342,7 @@ export function runPoolPass(): void {
   hive.reclaimUnavailablePoolCards();
   void hive.liftDirtyWaits().catch((e) => reportPoolFault('lifting dirty-worktree waits', e));
   void hive.liftBranchHeldWaits().catch((e) => reportPoolFault('lifting branch-held waits', e));
+  void hive.sweepBranchReleases().catch((e) => reportPoolFault('freeing released branches', e));
   void hive.liftLowDiskWaits().catch((e) => reportPoolFault('lifting low-disk waits', e));
   // Card 5567: a waiting pool card holding a passed review is closed (landed) or cleared before the pool plans (runs synchronously).
   void hive.settleStalePassedReviews().catch((e) => reportPoolFault('settling passed reviews', e));

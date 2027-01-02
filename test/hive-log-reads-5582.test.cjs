@@ -72,6 +72,7 @@ const ALLOWED = {
   'test/hive-seams-floor-unit.test.cjs': 1,
   'test/jsonl-follow.test.cjs': 1,
   'test/merge-review-by-model.test.cjs': 1,
+  'test/old-value-command.test.cjs': 2, // a hand-written history file and its name in the report, no hive runs
   'test/old-value-sweep.test.cjs': 2, // names in a sweep result, no read
   'test/palace-compact.test.cjs': 1,
   'test/session-dies-with-camp.electron.test.cjs': 1,

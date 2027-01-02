@@ -4,7 +4,7 @@
  * a terminal running agy with that same env; the user signs in there and Camp probes again
  * when the terminal closes. Nothing is typed, passed or stored.
  */
-import { spawn as nodeSpawn } from 'node:child_process';
+import { spawn as nodeSpawn } from './childProcess';
 import { existsSync, realpathSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { jailProviderEnv } from './agentJail';

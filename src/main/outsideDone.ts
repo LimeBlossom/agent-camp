@@ -17,9 +17,12 @@ export const OUTSIDE_DONE_DIR = 'outside-done';
 type Raw = Record<string, unknown>;
 export interface OutsideDone { cardId: string; result: string; limeApproval: string; source: string; queuedAt: string }
 
+export type CloseOutcome = 'closed' | 'held' | 'refused';
+
 export interface ApplyOutsideDoneDeps {
   tasks: () => unknown;
   patchTask: (id: string, patch: Record<string, unknown>) => boolean;
+  closeTask?: (id: string, patch: Record<string, unknown>) => CloseOutcome;
   log: (entry: Record<string, unknown>) => void;
   isBoss: (agentId: string) => boolean;
   /** A report main did not close itself: the Boss reviews it and closes the card. */
@@ -125,8 +128,15 @@ export function applyOutsideDone(hiveRoot: string, deps: ApplyOutsideDoneDeps): 
     };
     const joined = joinNote(card.notes, 'Closed on Lime\'s approval by a session outside the hive (' + from(report) + ') via report_card_done.');
     if (joined !== undefined) patch.notes = joined;
-    if (!deps.patchTask(report.cardId, patch)) continue;
+    const outcome: CloseOutcome = deps.closeTask
+      ? deps.closeTask(report.cardId, patch)
+      : (deps.patchTask(report.cardId, patch) ? 'closed' : 'refused');
+    if (outcome === 'refused') continue;
     moveTo(dir, '.done', f);
+    if (outcome === 'held') {
+      deps.log({ kind: 'outside-done-held', id: report.cardId, via: RELAY_VIA, source: report.source });
+      continue;
+    }
     deps.log({ kind: 'outside-done-closed', id: report.cardId, via: RELAY_VIA, source: report.source });
     closed++;
   }

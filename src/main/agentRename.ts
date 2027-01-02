@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -12,7 +12,7 @@ import { renamedId } from '../shared/agentRenameId';
 import { replayAuthor } from '../shared/settleHandoff';
 import { mayEnter, readText, replaceFile, sha256 } from './agentRenameRules';
 import { MUST_STEPS, planMoves, SIDE_STEPS, UNDO_STEPS, type Step, type StepContext } from './agentRenameSteps';
-import { sweepOldValues, type SweepMatch, type SweepResult } from './oldValueSweep';
+import { NOTHING_FOUND, sweepOldValues, type SweepMatch, type SweepResult } from './oldValueSweep';
 import { readProcBytes, settle } from './procEnviron';
 import { HOLD_IDLE_DAYS } from './scratchReclaim';
 import { campRepo, hiveScratchRoot } from './workspacePaths';
@@ -39,7 +39,7 @@ export function renamePlaces(harnessHome: string, userData: string): RenamePlace
   return { harnessHome, home: homedir(), userData, scratchRoot: hiveScratchRoot(), campRepo: campRepo(join(harnessHome, 'hive')) };
 }
 
-const MERGE_FIELDS = ['review', 'mergeWait', 'limeApproval', 'reviewPassed', 'branchHeldWait'];
+const MERGE_FIELDS = ['review', 'mergeWait', 'limeApproval', 'reviewPassed', 'branchHeldWait', 'branchRelease'];
 
 /** Why the rename may not run: `never` drops the request, `busy` keeps it for a later start. */
 function checks(places: RenamePlaces, r: Ask & { newId: string }): { never: string[]; busy: string[] } {
@@ -341,24 +341,31 @@ const listed = (items: { path: string; why?: string }[]): string =>
 
 /** Puts a sweep's result on the rename's record and in the Boss's inbox. The journal goes once no store is pending. A result
  *  whose journal was replaced by a later rename is ignored: that rename searches for these ids again. */
+/** True when the result that is on the record was mailed: it held a use, a waiting store or a place that failed. */
+function wasMailed(sweep: unknown): boolean {
+  const s = (sweep ?? {}) as { missed?: unknown[]; pending?: unknown[]; unsearched?: { failed?: true }[] };
+  return Boolean(s.missed?.length || s.pending?.length || s.unsearched?.some((x) => x.failed));
+}
+
 export function storeSweepResult(places: RenamePlaces, r: DueSweep): void {
   const root = hiveRootOf(places);
   const j = readJournals(root).find((e) => e.file === r.file)?.value;
   if (!j || j.phase !== 'moved' || j.sweep !== 'due' || j.request !== r.request || j.ids.join() !== r.ids.join()) return;
   const record = readRenameRecord(root);
   const row = record.renames.find((x) => x.request === r.request);
+  const failed = [...new Set(r.unsearched.filter((x) => x.failed).map((x) => x.place))];
+  // Nothing to act on and nothing said before: the result is on the record alone. A result after one that was mailed closes it.
+  const quiet = Boolean(row) && !r.missed.length && !r.pending.length && !failed.length && !wasMailed(row?.sweep);
   if (row) {
-    row.sweep = { at: new Date().toISOString(), ids: r.ids, missed: r.missed, pending: r.pending, unsearched: r.unsearched, history: r.history.length };
+    row.sweep = { at: new Date().toISOString(), ids: r.ids, read: r.read, missed: r.missed, pending: r.pending, unsearched: r.unsearched, history: r.history.length };
     replaceFile(join(root, RENAMES_FILE), JSON.stringify(record, null, 2) + '\n');
   }
   const open = [...r.missed, ...r.pending].map((x) => x.path).sort();
-  const unread = r.unsearched.filter((x) => x.why !== 'history, not read');
-  tellBoss(root, `sweep ${r.ids.join()} ${r.newId} ${sha256(open.join('\n'))}`, `${r.ids.join(', ')} is now ${r.newId} (${r.name}): ${r.missed.length} missed, ${r.pending.length} pending`, [
-    `Every live store was searched for ${r.ids.join(', ')}. ${r.history.length} places keep it as history.`,
-    r.missed.length ? `Still using the old id:\n${listed(r.missed)}` : 'Nothing live still uses it.',
+  if (!quiet) tellBoss(root, `sweep ${r.ids.join()} ${r.newId} ${sha256(open.join('\n'))}`, `${r.ids.join(', ')} is now ${r.newId} (${r.name}): ${r.missed.length} missed, ${r.pending.length} pending`, [
+    r.missed.length ? `Still using the old id:\n${listed(r.missed)}` : r.pending.length ? '' : NOTHING_FOUND,
     r.pending.length ? `Waiting for a locked store, retried at each start:\n${listed(r.pending)}` : '',
-    unread.length ? `Not searched:\n${listed(unread)}` : '',
-    `The full list is in ${join(root, RENAMES_FILE)}.`
+    failed.length ? `Could not be read, or did not finish: ${failed.join(', ')}` : '',
+    row ? `Places read and the full list: ${join(root, RENAMES_FILE)}` : `Places read: ${r.read.join(', ') || 'none'}`
   ].filter(Boolean).join('\n\n'));
   logRename(root, { oldId: j.oldId, newId: j.newId, sweep: { missed: r.missed.length, pending: r.pending.length, history: r.history.length } });
   if (!r.pending.length) rmSync(r.file, { force: true });

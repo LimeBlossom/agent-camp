@@ -10,6 +10,7 @@ function withFixedMemory(deps) {
   return {
     readMeminfo: () => `MemAvailable: ${FIXED_MEM_AVAILABLE_KB} kB\n`,
     cgroupIo: NO_CGROUPS,
+    earlyoomArgs: () => null,
     ...deps,
   };
 }

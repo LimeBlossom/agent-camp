@@ -15,6 +15,16 @@
  * older than the boot                      | cleared whatever runs                 | 8
  * main checkout, other worktree, ref locks | untouched                             | 9
  * orphaned, dead holder on another branch  | cleared, files parked or discarded    | 10
+ *
+ * A git the host will not let us inspect keeps every lock, and any other agent on the machine may be running one. So
+ * each test reads only its own processes (ownProcs), except the one that checks the whole host's table is the default.
+ *
+ * process in the table                      | path                                  | test
+ * unreadable git elsewhere, own procs       | not seen: cleared by every caller     | card start, park, worker, direct
+ * unreadable git, default table             | left                                  | default table
+ * read in the middle of its execve          | read again, then judged               | environ, cmdline
+ * command line that never settles           | left                                  | never settles
+ * zombie, or no memory image                | not a git: cleared                    | zombie, memory image
  */
 
 require('../test-support/fixture-identity.cjs');
@@ -37,6 +47,13 @@ const { ensureCardClone, gitRun } = loadTs('src/main/cardClone.ts');
 const { clearOrphanLocks } = loadTs('src/main/worktreeLocks.ts');
 const { applyAnswer, parkHolders } = loadTs('src/main/cardPark.ts');
 const { dirtyHash } = loadTs('src/main/cardClone.ts');
+const { readProcEntries } = loadTs('src/main/agentJobs.ts');
+const { midExec } = require('../test-support/mid-exec.cjs');
+const { until } = require('../test-support/wait.cjs');
+
+/** This process and the ones a test adds: the table every test but the default-table one reads. */
+const own = new Set([process.pid]);
+const ownProcs = () => readProcEntries().filter((p) => own.has(p.pid));
 
 const linuxOnly = { skip: process.platform === 'linux' ? false : 'holders are read from /proc' };
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -65,8 +82,8 @@ function fixture(t) {
   fs.mkdirSync(own, { recursive: true });
   const dir = path.join(own, 'repo-x');
   const seen = [];
-  const start = (card, more = {}) => ensureCardClone({ repo, cardId: card, base: 'main', own, scratchRoots: [scratch], dir, branch: `fx/${card}`, onLock: (e) => seen.push(e), ...more });
-  const clear = (wt, waitMs = 0) => clearOrphanLocks(wt, runGit, { waitMs, onLock: (e) => seen.push(e) });
+  const start = (card, more = {}) => ensureCardClone({ repo, cardId: card, base: 'main', own, scratchRoots: [scratch], dir, branch: `fx/${card}`, onLock: (e) => seen.push(e), procs: ownProcs, ...more });
+  const clear = (wt, waitMs = 0, procs = ownProcs) => clearOrphanLocks(wt, runGit, { waitMs, procs, onLock: (e) => seen.push(e) });
   return { tmp, repo, scratch, dir, seen, start, clear };
 }
 
@@ -76,8 +93,40 @@ function runningGit(t, cwd, before = [], env = {}) {
   const ended = new Promise((resolve) => child.on('exit', resolve));
   const stop = () => { child.kill('SIGKILL'); return ended; };
   t.after(stop);
+  own.add(child.pid);
   return { pid: child.pid, stop };
 }
+
+/** A card-a worktree with an orphaned index.lock. */
+async function orphaned(t) {
+  const f = fixture(t);
+  await f.start('card-a');
+  return { ...f, index: lock(gitDirOf(f.dir)) };
+}
+
+const unreadable = { skip: linuxOnly.skip || (process.getuid?.() === 0 && 'root reads every process') };
+
+/** A live git of another repo whose cwd and environ cannot be read: a copy of git that may only be executed. */
+function unreadableGit(t) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-locks-other-')));
+  const bin = path.join(tmp, 'git');
+  fs.copyFileSync(execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim(), bin);
+  fs.chmodSync(bin, 0o111);
+  git(tmp, 'init', '-q', '--bare', 'other.git');
+  const child = spawn(bin, ['cat-file', '--batch'], { cwd: path.join(tmp, 'other.git'), stdio: ['pipe', 'ignore', 'ignore'] });
+  const ended = new Promise((resolve) => child.on('exit', resolve));
+  t.after(async () => { child.kill('SIGKILL'); await ended; rmTree(tmp); });
+  assert.throws(() => fs.readlinkSync(`/proc/${child.pid}/cwd`), /EACCES/);
+}
+
+/** A faked /proc is undone when the test ends, whatever it did. */
+function faked(t, how) {
+  const fake = midExec(how);
+  t.after(fake.restore);
+  return fake;
+}
+
+const actions = (f) => f.seen.map((e) => [e.action, e.path]);
 
 test('1: the next start on a worktree clears its orphaned locks and can commit', linuxOnly, async (t) => {
   const f = fixture(t);
@@ -112,7 +161,7 @@ test('3: a dead holder\'s lock is cleared and logged, and its files are parked f
   commitFile(wt, 'work.txt', 'work\n');
   fs.writeFileSync(path.join(wt, 'a.txt'), 'edited\n');
   const index = lock(gitDirOf(wt));
-  const hive = new HiveManager(() => f.tmp);
+  const hive = new HiveManager(() => f.tmp, undefined, ownProcs);
   for (const id of ['god', 'h3', 'w3']) await hive.ensureAgent({ id, name: id, provider: 'claude', cwd: path.join(f.tmp, id) });
   hive.writeTasks([{ id: 'card-3', title: 'T', status: 'doing', kind: 'code', project: 'TestProj', assignment: 'pool', assignee: 'w3', dependsOn: [] }]);
   const ctx = await hive.workerContext(hive.registry().agents.w3, hiveRoot, false);
@@ -210,7 +259,7 @@ test('9: the main checkout\'s lock, another worktree\'s and the shared ref locks
 });
 
 /** The request a card start parks or discards with, before the card's branch is picked. */
-const holdersOf = (f) => ({ repo: f.repo, cardId: 'card-a', base: 'main', own: path.dirname(f.dir), scratchRoots: [f.scratch], dir: f.dir, liveHolder: () => null, onLock: (e) => f.seen.push(e) });
+const holdersOf = (f) => ({ repo: f.repo, cardId: 'card-a', base: 'main', own: path.dirname(f.dir), scratchRoots: [f.scratch], dir: f.dir, liveHolder: () => null, onLock: (e) => f.seen.push(e), procs: ownProcs });
 
 const writers = {
   parked: async (f, wt) => {
@@ -238,3 +287,119 @@ for (const [how, write] of Object.entries(writers)) {
     assert.deepEqual(f.seen.map((e) => [e.action, e.path]), [['cleared', index]]);
   });
 }
+
+test('an unrelated unreadable git does not stop a card start clearing its locks', unreadable, async (t) => {
+  const f = await orphaned(t);
+  unreadableGit(t);
+  assert.ok('cwd' in await f.start('card-a'), 'the worktree already on the card');
+  const next = lock(gitDirOf(f.dir));
+  const got = await f.start('card-b');
+  assert.ok('cwd' in got, JSON.stringify(got));
+  assert.deepEqual(actions(f), [['cleared', f.index], ['cleared', next]]);
+});
+
+test('an unrelated unreadable git does not stop a holder\'s files being parked or discarded', unreadable, async (t) => {
+  unreadableGit(t);
+  for (const [how, write] of Object.entries(writers)) {
+    const f = fixture(t);
+    const wt = path.join(f.scratch, 'h', 'repo');
+    git(f.repo, 'worktree', 'add', '-q', '-b', 'h/card-a', wt, 'main');
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'edited\n');
+    const index = lock(gitDirOf(wt));
+    await write(f, wt);
+    assert.deepEqual(actions(f), [['cleared', index]], how);
+  }
+});
+
+test('an unrelated unreadable git does not stop a worker start', unreadable, async (t) => {
+  const f = fixture(t);
+  const hiveRoot = path.join(f.tmp, 'hive');
+  fs.mkdirSync(hiveRoot);
+  fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify([{ name: 'TestProj', repo: f.repo, base: 'main' }]));
+  const wt = path.join(scratchRoot, 'h11', 'repo');
+  git(f.repo, 'worktree', 'add', '-q', '-b', 'h11/card-11', wt, 'main');
+  fs.writeFileSync(path.join(wt, 'a.txt'), 'edited\n');
+  const index = lock(gitDirOf(wt));
+  unreadableGit(t);
+  const hive = new HiveManager(() => f.tmp, undefined, ownProcs);
+  for (const id of ['god', 'h11', 'w11']) await hive.ensureAgent({ id, name: id, provider: 'claude', cwd: path.join(f.tmp, id) });
+  hive.writeTasks([{ id: 'card-11', title: 'T', status: 'doing', kind: 'code', project: 'TestProj', assignment: 'pool', assignee: 'w11', dependsOn: [] }]);
+  await hive.workerContext(hive.registry().agents.w11, hiveRoot, false);
+  assert.equal(git(f.repo, 'show', 'h11/card-11:a.txt'), 'edited');
+  await hive.flushWrites();
+  const rows = logRows(hive).filter((e) => String(e.kind).startsWith('worktree-lock-'));
+  assert.deepEqual(rows.map((e) => [e.kind, e.path]), [['worktree-lock-cleared', index]]);
+});
+
+test('an unrelated unreadable git does not change the verdict of a scoped clear', unreadable, async (t) => {
+  const f = await orphaned(t);
+  unreadableGit(t);
+  const held = runningGit(t, f.dir);
+  await f.clear(f.dir);
+  assert.deepEqual(f.seen.map((e) => [e.action, e.why]), [['left', `git process ${held.pid} is running in the worktree`]]);
+  await held.stop();
+  await f.clear(f.dir);
+  assert.ok(!fs.existsSync(f.index));
+});
+
+test('the default process table keeps a lock for an unreadable git', unreadable, async (t) => {
+  const f = await orphaned(t);
+  unreadableGit(t);
+  await clearOrphanLocks(f.dir, runGit, { waitMs: 0, onLock: (e) => f.seen.push(e) });
+  assert.equal(f.seen[0].action, 'left');
+  assert.match(f.seen[0].why, /^git process \d+ cannot be inspected$/);
+  assert.ok(fs.existsSync(f.index));
+});
+
+test('an environ read mid-exec is judged on the settled read', linuxOnly, async (t) => {
+  const f = await orphaned(t);
+  const running = runningGit(t, f.tmp, [], { GIT_DIR: gitDirOf(f.dir) });
+  const fake = faked(t, { pids: [running.pid], reads: 1 });
+  await f.clear(f.dir);
+  assert.deepEqual(f.seen.map((e) => [e.action, e.why]), [['left', `git process ${running.pid} is running in the worktree`]]);
+  assert.equal(fake.reads(running.pid), 2);
+});
+
+test('a cmdline read mid-exec is judged on the settled read', linuxOnly, async (t) => {
+  const f = await orphaned(t);
+  const running = runningGit(t, f.dir);
+  faked(t, { pids: [running.pid], reads: 1 });
+  await f.clear(f.dir);
+  assert.deepEqual(f.seen.map((e) => [e.action, e.why]), [['left', `git process ${running.pid} is running in the worktree`]]);
+});
+
+test('a cmdline that never settles keeps the lock', linuxOnly, async (t) => {
+  const f = await orphaned(t);
+  const running = runningGit(t, f.dir);
+  faked(t, { pids: [running.pid], pause: 'none' });
+  await f.clear(f.dir);
+  assert.deepEqual(f.seen.map((e) => [e.action, e.why]), [['left', `process ${running.pid} cannot be inspected`]]);
+});
+
+test('a zombie does not keep an orphan lock', linuxOnly, async (t) => {
+  const f = await orphaned(t);
+  // The shell becomes a cat, which never waits for the child the shell left it.
+  const holder = spawn('sh', ['-c', 'cat <&3 >/dev/null & echo $!; exec cat'], { stdio: ['pipe', 'pipe', 'ignore', 'pipe'] });
+  const ended = new Promise((resolve) => holder.on('exit', resolve));
+  t.after(() => { holder.kill('SIGKILL'); return ended; });
+  let out = '';
+  holder.stdout.on('data', (d) => { out += d; });
+  holder.stdin.write('up\n');
+  await until(() => out.includes('up\n'), 'the shell to become the cat');
+  const child = Number(out.split('\n')[0]);
+  own.add(holder.pid).add(child);
+  process.kill(child, 'SIGKILL');
+  await until(() => /\) Z /.test(fs.readFileSync(`/proc/${child}/stat`, 'utf8')), 'a zombie');
+  await f.clear(f.dir);
+  holder.stdio[3].destroy();
+  assert.deepEqual(actions(f), [['cleared', f.index]]);
+});
+
+test('an empty command line with no memory image does not keep an orphan lock', linuxOnly, async (t) => {
+  const f = await orphaned(t);
+  const running = runningGit(t, f.dir);
+  const fake = faked(t, { pids: [running.pid], stat: { vsize: '0' }, pause: 'none' });
+  await f.clear(f.dir);
+  assert.deepEqual(actions(f), [['cleared', f.index]]);
+  assert.ok(fake.reads(running.pid, 'cmdline') >= 2, 'read again before it was judged');
+});

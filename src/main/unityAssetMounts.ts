@@ -1,7 +1,7 @@
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import * as realFs from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn } from './childProcess';
 
 /** The fs subset and git runner this module uses; tests swap them with setAssetMountsOs. */
 export interface AssetMountsOs {

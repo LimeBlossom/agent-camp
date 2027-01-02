@@ -648,8 +648,8 @@ async function answer(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; er
 async function saveSecret(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; error?: string }> {
   const b = body as { taskId?: unknown; q?: unknown; value?: unknown };
   if (typeof b.taskId !== 'string' || typeof b.q !== 'string' || typeof b.value !== 'string') return { ok: false, error: 'missing fields' };
-  const value = b.value.trim();
-  if (!value) return { ok: false, error: 'Paste the key first' };
+  const value = b.value; // setBackendKey trims an API key; a password keeps its spaces
+  if (!value.trim()) return { ok: false, error: 'Paste the key first' };
   const task = taskList(deps.tasks()).find((t) => t.id === b.taskId);
   const open = task && openQuestion(task);
   if (!task || !open || open.q !== b.q) return { ok: false, error: 'question changed; refresh' };

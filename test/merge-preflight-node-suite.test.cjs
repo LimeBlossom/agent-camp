@@ -12,6 +12,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { spawnHeld } = require('../test-support/held-child.cjs');
 
 const { mergePreflight } = loadTs('src/main/mergePreflight.ts');
 const { handleCampMcpCall, CAMP_MCP_TOOLS } = loadTs('src/main/campTools.ts');
@@ -149,7 +150,7 @@ test('setup and read failures come back as failed checks, never throw', (t) => {
 });
 
 test('a timeout kills only the owned process tree', (t) => {
-  const bystander = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const bystander = spawnHeld();
   t.after(() => { try { bystander.kill('SIGKILL'); } catch { /* gone */ } });
   const marker = path.join(os.tmpdir(), `md-pf-own-${process.pid}`);
   t.after(() => fs.rmSync(marker, { force: true }));
@@ -268,7 +269,7 @@ t('leaves a descendant', () => {
 test('a timeout terminates the owned descendants and leaves a bystander alone', (t) => {
   const marker = path.join(os.tmpdir(), `md-pf-desc-${process.pid}-a`);
   t.after(() => fs.rmSync(marker, { force: true }));
-  const bystander = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const bystander = spawnHeld();
   t.after(() => { try { bystander.kill('SIGKILL'); } catch { /* gone */ } });
   const hang = `${leaver(marker)}\nrequire('node:test')('hangs', async () => { await new Promise(() => setInterval(() => {}, 1000)); });`;
   const { opts } = rig(t, { 'h.test.cjs': hang });
@@ -281,7 +282,7 @@ test('a timeout terminates the owned descendants and leaves a bystander alone', 
 test('normal exit: a leftover descendant of the run is cleaned up as under the original contract; bystander survives', (t) => {
   const marker = path.join(os.tmpdir(), `md-pf-desc-${process.pid}-b`);
   t.after(() => fs.rmSync(marker, { force: true }));
-  const bystander = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const bystander = spawnHeld();
   t.after(() => { try { bystander.kill('SIGKILL'); } catch { /* gone */ } });
   const { opts } = rig(t, { 'l.test.cjs': leaver(marker) });
   const r = mergePreflight(opts);
@@ -335,7 +336,7 @@ t('kills its real supervisor', () => {
 
 test('a supervisor that dies without a result: no status, bounded failure, bystander survives, owned children are cleaned up', (t) => {
   const marker = path.join(os.tmpdir(), `md-pf-desc-${process.pid}-d`);
-  const bystander = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const bystander = spawnHeld();
   t.after(() => {
     try { bystander.kill('SIGKILL'); } catch { /* gone */ }
     try { const r = JSON.parse(fs.readFileSync(marker, 'utf8')); for (const pid of [r.desc, r.runner]) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } } catch { /* never written */ }

@@ -1,6 +1,6 @@
 /** The one non-forced push of a landed target, shared by the merge tool and the approved merge. */
 
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { cleanGitEnv } from './suiteNode';
 
 /** Camp's main process runs this synchronously, so a hung remote must end the push rather than freeze the app. */

@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { existsSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { branchCarries, isContinuation } from './cardClone';

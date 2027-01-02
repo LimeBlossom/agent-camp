@@ -13,6 +13,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { spawnHeldShell } = require('../test-support/held-child.cjs');
 
 const { UnityBroker, logStalled } = loadTs('src/main/unityBroker.ts');
 const { standupProblems } = loadTs('src/main/standupGate.ts');
@@ -40,7 +41,7 @@ function rig(t) {
   }));
   /** A stand-in for the orphaned Unity: its own process group, a -logFile in the results folder. */
   const fakeUnity = () => {
-    const child = spawn('sh', ['-c', 'sleep 300', 'fake-unity', '-logFile', path.join(resultsDir, 'unity.log')], { detached: true, stdio: 'ignore' });
+    const child = spawnHeldShell(['fake-unity', '-logFile', path.join(resultsDir, 'unity.log')], { detached: true });
     child.unref();
     t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
     return child.pid;

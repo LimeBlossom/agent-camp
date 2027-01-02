@@ -128,6 +128,15 @@ test('Save writes the value through the backend key store; the card and every hi
   assert.ok(!PHONE_PAGE.includes(VALUE));
 });
 
+test('Save keeps the spaces of a win11 password, which are part of it', async () => {
+  const slot = 'apikey:win11-password';
+  const tasks = [{ ...keyCard(), humanQA: [{ q: Q, askedAt: '2026-12-01T00:00:00Z', secret: slot }] }];
+  const p = phone(tasks);
+  const r = await p.request('/api/secret', { taskId: 'pilot', q: Q, value: ' made up ' });
+  assert.equal(r.body.ok, true, r.body.error);
+  assert.deepEqual(p.stored, { [slot]: ' made up ' });
+});
+
 test('Save settles every open copy of the secret ask', async () => {
   const ask = { q: Q, askedAt: '2026-12-01T00:00:00Z', secret: SLOT };
   const tasks = [{ ...keyCard(), humanQA: [ask, { ...ask, askedAt: '2026-12-01T01:00:00Z' }] }];

@@ -11,7 +11,7 @@ const { execFileSync } = require('node:child_process');
 const { CARD, TOKENS, git, floor, seedReviews, addCommit, floorOpen, loopMails, reviewCount, closeReviews, HiveManager, REVIEW_LOOP_LIMIT, OP_ROW, skipRows } = require('../test-support/accepted-review-5582-fixture.cjs');
 
 // by 'rev-parse --git-dir' and the accept head still on the merged head); a git error is neither, it never closes.
-const cp = require('node:child_process');
+const cp = require('../test-support/load-ts.cjs')('src/main/childProcess.ts');
 
 // Intercepts spawnSync only for the guard helpers (tipOnMerged, acceptedHeadOnMerged); rule(argv) -> result | undefined = real git.
 function stubGuard(t, rule) {

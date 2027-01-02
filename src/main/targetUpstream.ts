@@ -3,7 +3,7 @@
  *  dirty checkout that cannot take the fast-forward is held with a named reason, and an unreachable remote holds a card whose
  *  last logged state was already held. The Boss hears one mail per held episode; the episode state lives in the log. */
 
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { cleanGitEnv } from './suiteNode';
 
 export const TARGET_UPSTREAM_KIND = 'target-upstream-sync';

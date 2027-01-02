@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { createHash, type Hash } from 'node:crypto';
 import { copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, unlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
@@ -10,7 +10,7 @@ import { resolveProjectInWorkspace } from './unityBroker';
 import { unquotePath, withoutMountLinks } from './mountLinks';
 import { seedVendorDirs, vendorDirsForRepo } from './vendorDirs';
 import { PARK_COMMIT_SUBJECT, isParkCommitSubject } from '../shared/parkCommit';
-import { clearOrphanLocks, type LockEvent } from './worktreeLocks';
+import { clearOrphanLocks, type LockEvent, type LockOptions } from './worktreeLocks';
 import { agentRescueBranch, branchesButBackups, cardRescueBranch } from './backupBranches';
 import { moveWorktreeGuarded, removeWorktreeGuarded } from './worktreeGuard';
 
@@ -110,7 +110,7 @@ const real = (p: string): string => { try { return realpathSync(p); } catch { re
 /** `real` for a path that may not exist yet: its nearest existing parent is resolved, so a symlinked
  *  parent does not hide that two spellings name one place. */
 export const realLoose = (p: string): string => { try { return realpathSync(p); } catch { const up = dirname(p); return up === p ? p : `${realLoose(up).replace(/[\\/]$/, '')}${sep}${basename(p)}`; } };
-const inside = (p: string, root: string): boolean => { const r = real(root); const q = real(p); return q === r || q.startsWith(r + sep); };
+export const inside = (p: string, root: string): boolean => { const r = real(root); const q = real(p); return q === r || q.startsWith(r + sep); };
 
 async function commonDir(dir: string): Promise<string | null> {
   if (!existsSync(dir)) return null;
@@ -213,7 +213,7 @@ export const isContinuation = (segment: string, cardId: string): boolean =>
   segment.startsWith(`${cardId}-`) && /^[cr]\d+$/.test(segment.slice(cardId.length + 1));
 /** Whether a live holder's branch may be its own card's: the card id as a segment, any
  *  `<card>-...` last segment, or the card's tests branch. Errs toward keeping the holder. */
-const holdersBranch = (branch: string, h: LiveHolder & { card: string }): boolean =>
+const holdersBranch = (branch: string, h: { card: string; testsBranch?: string }): boolean =>
   branchCarries(branch, h.card) || (branch.split('/').pop() ?? '').startsWith(`${h.card}-`) || branch === h.testsBranch;
 /** A card's worktree of a repo, `<Repo>-<card number>` (card 2180): whoever holds the card works in
  *  that folder, and a new card takes over a finished one before a worktree is added, so the Unity
@@ -241,7 +241,7 @@ export function namedCardBranches(branches: Iterable<string>, cardId: string, te
 /** Whether a checked-out branch is one a start of this card can pick (cardBranch): the card id as a path
  *  segment, a `-c2`/`-r2` round of it, or testsReady.branch by any name. Never the base. A holder on any of
  *  these has to be parked, or the start that picks it is refused on every claim. */
-const isCardCheckout = (branch: string, o: { cardId: string; base?: string; testsBranch?: string }): boolean =>
+export const isCardCheckout = (branch: string, o: { cardId: string; base?: string; testsBranch?: string }): boolean =>
   branch !== o.base && (branch === o.testsBranch?.trim() || branchCarries(branch, o.cardId) || isContinuation(branch.split('/').pop()!, o.cardId));
 
 export interface BranchRequest {
@@ -368,7 +368,23 @@ export interface LiveHolder {
   atRestKnown?: boolean;
   /** That card's testsReady.branch. */
   testsBranch?: string;
+  /** What its running session is on, which the ledger need not say: the card it started on, that card's
+   *  testsReady.branch, and the folders it runs in. Unset when any of it is not known. */
+  session?: { card: string; testsBranch?: string; cwds: string[] };
 }
+
+/** What Camp knows about a holder and one of its worktrees; cardClone.holderUse decides from it. */
+export interface HolderState {
+  path: string;
+  live: LiveHolder | null;
+  /** Unity runs queued or running there. */
+  queuedUnity: number;
+  /** Other jobs queued or running there (jobRunner.jobsIn). */
+  queuedJobs?: number;
+  /** Whether a process has its cwd or an open file there; read only when nothing cheaper decides. */
+  folderOpen?: () => HolderUse;
+}
+export type HolderUse = 'free' | 'using' | 'unknown';
 
 export interface CloneRequest {
   /** Why a new Unity checkout must wait for free space now, or null. */
@@ -393,6 +409,10 @@ export interface CloneRequest {
   /** Unity broker runs (queued or running) for an agent, by agent id. A checkout whose agent has
    *  any is never switched to another card's branch: its requests run in that worktree. */
   queuedUnityRuns?: (agentId: string, worktree: string) => number;
+  /** Other jobs (queued or running) of an agent in a worktree of its, by agent id. */
+  queuedJobs?: (agentId: string, worktree: string) => number;
+  /** Whether a process uses an agent's worktree. Unset counts as not known. */
+  folderOpen?: (agentId: string, worktree: string) => HolderUse;
   /** Worktrees the Boss answered `keep` for on this card (cardPark.applyAnswer). */
   kept?: KeptWorktree[];
   /** A keep or discard recorded before any question was asked: it is about the worker's own folder. */
@@ -401,6 +421,8 @@ export interface CloneRequest {
   testsBranch?: string;
   /** Told of each git lock found in a worktree the start writes: cleared as orphaned, or left to a live process. */
   onLock?: (e: LockEvent) => void;
+  /** The process table a lock's holder is looked for in (LockOptions.procs). */
+  procs?: LockOptions['procs'];
   /** Gitignored vendor folders of the repo (projects.json) seeded into the worktree from the main checkout. */
   vendorDirs?: string[];
   /** Test seam: awaited after a killed add's rollback, just before the check for a dir that a
@@ -419,7 +441,7 @@ export function cardCloneRequest(p: {
   hiveRoot: string; repo: string; base?: string; own: string; dir: string; branch: string; cardId: string;
   scratchRoots: string[]; liveHolder?: (agentId: string) => LiveHolder | null;
   kept?: KeptWorktree[]; answer?: CloneRequest['answer']; testsBranch?: string; lowDisk?: CloneRequest['lowDisk'];
-  onLock?: (e: LockEvent) => void;
+  onLock?: (e: LockEvent) => void; procs?: CloneRequest['procs']; queuedJobs?: CloneRequest['queuedJobs']; folderOpen?: CloneRequest['folderOpen'];
 }): CloneRequest {
   const { hiveRoot, ...rest } = p;
   const vendorDirs = vendorDirsForRepo(hiveRoot, p.repo);
@@ -465,18 +487,52 @@ export function unityQueuedRuns(agentDir: string, worktree: string): number {
 /** Sub-workers' worktrees sit at `<scratch>/worktrees/<workerId>` (worktreeRoot.ts), agents' at
  *  `<scratch>/<agentId>/...`. */
 const WORKER_TREES = 'worktrees';
-/** Whether a holder's worktree on `branch` is in use, so nothing touches it: a Unity run is queued or running
- *  there, or the holder is mid-turn, or live on this card or on one that holds the branch. */
-export function holderBusy(s: { live: LiveHolder | null; queuedUnity: number }, branch: string, cardId: string): boolean {
-  if (s.queuedUnity > 0) return true;
-  if (!s.live) return false;
-  const { card } = s.live;
-  return !s.live.atRest || card === cardId || (!!card && holdersBranch(branch, { ...s.live, card }));
+/** Whether a holder's worktree on `branch` is in use, so nothing may touch it: a Unity run or job is queued or running
+ *  there, or the holder is live on this card or on one that holds the branch, or its turn or a process is in the folder.
+ *  A turn Camp cannot place is 'unknown'. Only 'free' lets a start park, detach or move the worktree. */
+export function holderUse(s: HolderState, branch: string, cardId: string): HolderUse {
+  if (s.queuedUnity > 0 || (s.queuedJobs ?? 0) > 0) return 'using';
+  if (!s.live) return 'free';
+  const { card, atRest, atRestKnown, testsBranch, session } = s.live;
+  const wants = (c: { card: string; testsBranch?: string }): boolean => c.card === cardId || holdersBranch(branch, c);
+  if (card && wants({ card, testsBranch })) return 'using';
+  if (atRest) return 'free';
+  if (session && (wants(session) || session.cwds.some((d) => inside(d, s.path)))) return 'using';
+  if (!atRestKnown || !session) return 'unknown';
+  return s.folderOpen?.() ?? 'unknown';
 }
 
-/** Whether a branch-held wait is over: the worktree is gone or off the branch, or its holder is no longer busy. */
-export function branchHeldWaitEnds(s: { checkedOut: string | null; live: LiveHolder | null; queuedUnity: number }, branch: string, cardId: string): boolean {
-  return s.checkedOut !== branch || !holderBusy(s, branch, cardId);
+/** The facts holderUse reads, as they are now. */
+export const holderState = (o: Pick<CloneRequest, 'liveHolder' | 'queuedUnityRuns' | 'queuedJobs' | 'folderOpen'>, holder: string, path: string): HolderState => ({
+  path, live: o.liveHolder?.(holder) ?? null, queuedUnity: o.queuedUnityRuns?.(holder, path) ?? 0, queuedJobs: o.queuedJobs?.(holder, path) ?? 0,
+  folderOpen: () => o.folderOpen?.(holder, path) ?? 'unknown'
+});
+
+/** The facts for a claimant's start: none of its own sessions is in the way of it, so its own folder is held only by
+ *  the runs and jobs there. The refusal and the wait it leaves must both ask with these, or the wait never ends. */
+export const factsForClaimant = <T extends Pick<CloneRequest, 'liveHolder'>>(o: T, holder: string, claimant: string | undefined): T =>
+  holder === claimant ? { ...o, liveHolder: undefined } : o;
+
+/** Why a start cannot have a worktree holderUse did not call free. */
+export function inUseWhy(s: HolderState, h: { holder: string; branch: string }, claimant: string): string {
+  const at = `branch ${h.branch} is checked out at ${s.path} by ${h.holder}, which`;
+  if (s.queuedUnity > 0) return `${at} has ${s.queuedUnity} Unity runs queued or running there; they must finish before ${claimant} can take the card`;
+  if (s.queuedJobs) return `${at} has ${s.queuedJobs} jobs queued or running there; they must finish before ${claimant} can take the card`;
+  if (s.live && !s.live.atRest) return `${at} is mid-turn in a live session; it must reach the end of its turn before ${claimant} can take the card`;
+  return `${at} has a live session on card ${s.live?.card}; it must finish before ${claimant} can take the card`;
+}
+
+/** Takes the branch off a holder's worktree, which keeps its commit, index and files. The one detach of a holder: it
+ *  reads the facts again with nothing awaited before git runs, since a turn can enter the folder while files are parked. */
+export async function releaseFolder(o: Omit<CloneRequest, 'branch'>, t: { holder: string; path: string; branch: string }): Promise<'freed' | 'failed' | { busy: HolderState }> {
+  const state = holderState(o, t.holder, t.path);
+  if (holderUse(state, t.branch, o.cardId) !== 'free') return { busy: state };
+  return await git(t.path, ['switch', '--detach']) === null ? 'failed' : 'freed';
+}
+
+/** Whether a branch-held wait is over: the worktree is gone or off the branch, or its holder no longer uses it. */
+export function branchHeldWaitEnds(s: HolderState & { checkedOut: string | null }, branch: string, cardId: string): boolean {
+  return s.checkedOut !== branch || holderUse(s, branch, cardId) === 'free';
 }
 
 export function holderOf(root: string, path: string): string {
@@ -674,8 +730,9 @@ export async function parkFiles(dir: string, label: string, body: (count: number
 export interface HolderTree { path: string; holder: string; branch: string; checkedOut: string }
 
 /** Other agents' worktrees under a scratch root on a branch of the card. A detached one whose card commits are on
- *  no branch is pinned on a rescue branch first (card 851), which changes nothing in the worktree. */
-export async function holderTrees(o: CloneRequest): Promise<HolderTree[]> {
+ *  no branch is pinned on a rescue branch first (card 851), which changes nothing in the worktree. `attached` leaves
+ *  detached ones out, and then no git runs in any of them. */
+export async function holderTrees(o: CloneRequest, { attached = false } = {}): Promise<HolderTree[]> {
   const list = await git(o.repo, ['worktree', 'list', '--porcelain']) ?? '';
   const ownId = basename(o.own);
   const out: HolderTree[] = [];
@@ -688,7 +745,7 @@ export async function holderTrees(o: CloneRequest): Promise<HolderTree[]> {
     if (!root) continue;
     const holder = holderOf(root, path);
     if (holder === ownId) continue;
-    const branch = on ?? await pinDetachedHead(o, path, holder);
+    const branch = on ?? (attached ? null : await pinDetachedHead(o, path, holder));
     if (branch && isCardCheckout(branch, o)) out.push({ path, holder, branch, checkedOut: on ?? 'HEAD' });
   }
   return out;
@@ -854,13 +911,16 @@ async function moveWorktree(o: CloneRequest, path: string, reason: string): Prom
 /** Moves a free folder of this repo to the card's absent folder, so the card starts in a warm checkout
  *  (the caller then switches it to the card's branch off the base). Free: an agent's `<Repo>-*`
  *  folder (never a sub-worker's or the main checkout) whose holder is this agent or has no live
- *  session, healthy, clean, with no Unity runs queued from it, and whose HEAD is already in the base,
- *  so no unmerged work leaves it. This agent's own come first, then its scratch root's. */
+ *  session, healthy, clean, with no Unity runs queued from it, and whose HEAD is already in the base or is
+ *  the tip of the card's unmerged branch, so no unmerged work leaves it. A folder on that tip comes first,
+ *  whatever its name: the card was worked there and branchRelease.ts took the branch off it. Then this agent's own, then its scratch root's. */
 export async function recycleFolder(o: CloneRequest, list: string, repoTop: string): Promise<void> {
   if (!o.base) return;
   const ownId = basename(o.own);
   const prefix = cloneFolder(o.repo, '');
   const ownRoot = o.scratchRoots.find((r) => inside(o.own, r));
+  const branchTip = await git(o.repo, ['rev-parse', '--verify', '--quiet', headRef(o.branch)]);
+  const tip = branchTip && await git(o.repo, ['merge-base', '--is-ancestor', branchTip, headRef(o.base)]) === null ? branchTip : null;
   const found: { path: string; holder: string; rank: number }[] = [];
   for (const block of list.split('\n\n')) {
     const path = /^worktree (.+)$/m.exec(block)?.[1];
@@ -868,17 +928,18 @@ export async function recycleFolder(o: CloneRequest, list: string, repoTop: stri
     const root = o.scratchRoots.find((r) => inside(path, r));
     if (!root) continue;
     const segs = relative(real(root), real(path)).split(sep);
-    if (segs.length !== 2 || segs[0] === WORKER_TREES || !segs[1].startsWith(prefix)) continue;
+    const onTip = tip !== null && /^HEAD (.+)$/m.exec(block)?.[1] === tip;
+    if (segs.length !== 2 || segs[0] === WORKER_TREES || (!onTip && !segs[1].startsWith(prefix))) continue;
     const holder = segs[0];
     if (holder !== ownId && (!o.liveHolder || o.liveHolder(holder) !== null)) continue;
-    found.push({ path, holder, rank: holder === ownId ? 0 : root === ownRoot ? 1 : 2 });
+    found.push({ path, holder, rank: onTip ? -1 : holder === ownId ? 0 : root === ownRoot ? 1 : 2 });
   }
   found.sort((a, b) => a.rank - b.rank);
   for (const c of found) {
-    if ((o.queuedUnityRuns?.(c.holder, c.path) ?? 0) > 0) continue;
+    if ((o.queuedUnityRuns?.(c.holder, c.path) ?? 0) > 0 || (o.queuedJobs?.(c.holder, c.path) ?? 0) > 0) continue;
     // Cheapest refusal first, one git run per fact: each run is a fork of the main process, and a repo can hold hundreds of candidates.
     const head = await git(c.path, ['rev-parse', '--verify', '--quiet', 'HEAD']);
-    if (!head || await git(o.repo, ['merge-base', '--is-ancestor', head, headRef(o.base)]) === null) continue;
+    if (!head || (head !== tip && await git(o.repo, ['merge-base', '--is-ancestor', head, headRef(o.base)]) === null)) continue;
     const status = await git(c.path, ['status', '--porcelain', '--untracked-files=all']);
     if (status === null || withoutMountLinks(c.path, status.split('\n').filter(Boolean)).length > 0) continue;
     if (await moveWorktree(o, c.path, `reuse for card ${o.cardId}`)) return;
@@ -915,7 +976,7 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     const mine = inside(path, o.own) || (isOwnCheckout(path, o.own, o.scratchRoots) && await dirtyCount(path) > 0);
     // Before anything below writes the index. A folder whose holder is not live is about to become this card's.
     const heldIn = o.scratchRoots.find((r) => inside(path, r));
-    if (mine || (heldIn && !o.liveHolder?.(holderOf(heldIn, path)))) await clearOrphanLocks(path, git, { onLock: o.onLock });
+    if (mine || (heldIn && !o.liveHolder?.(holderOf(heldIn, path)))) await clearOrphanLocks(path, git, { onLock: o.onLock, procs: o.procs });
     const subs = mine ? await ensureSubmodules(path) : { worktree: path, fixed: [], errors: [], skipped: [] };
     if (!await healthy(path)) return broken(path, subs);
     if (mine) {
@@ -934,18 +995,12 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     }
     const holder = holderOf(root, path);
     const ownId = basename(o.own);
-    const live = holder === ownId ? null : o.liveHolder?.(holder) ?? null;
-    const card = live?.card;
-    const related = !!live && !!card && (card === o.cardId || holdersBranch(o.branch, { ...live, card }));
-    // A holder mid-turn on an unrelated card (its at-rest status known) is released like an idle one when its checkout is clean and unqueued.
-    const unrelatedTurn = !!live && !!card && !related && live.atRestKnown === true;
-    const busyHolder = { holder, path, branch: o.branch };
-    if (live && !live.atRest && !unrelatedTurn) return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which is mid-turn in a live session; it must reach the end of its turn before ${ownId} can take the card`, busyHolder };
-    if (related) {
-      return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which has a live session on card ${card}; it must finish before ${ownId} can take the card`, busyHolder };
-    }
-    const queued = o.queuedUnityRuns?.(holder, path) ?? 0;
-    if (queued > 0) return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which has ${queued} Unity runs queued or running there; they must finish before ${ownId} can take that worktree, and the start is retried on a later wake`, busyHolder };
+    // The holder can be the claimant: its own folder in another scratch root.
+    const held = factsForClaimant(o, holder, ownId);
+    const busy = (s: HolderState): CloneRefusal => ({ error: inUseWhy(s, { holder, branch: o.branch }, ownId), busyHolder: { holder, path, branch: o.branch } });
+    const state = holderState(held, holder, path);
+    if (holderUse(state, o.branch, o.cardId) !== 'free') return busy(state);
+    const { live } = state;
     const n = await dirtyCount(path);
     if (n > 0) {
       const at = { path, count: n, holder, branch: o.branch, head: await headOf(path) };
@@ -955,7 +1010,9 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
         const gone = { ...at, deadHolder: true, files: await dirtyFiles(path) };
         if (keep) {
           // A switch that fails leaves the branch held, so the worktree add below can never succeed: refuse now and say why.
-          if ((await git(path, ['switch', '--detach'])) === null) {
+          const freed = await releaseFolder(held, { holder, path, branch: o.branch });
+          if (typeof freed === 'object') return busy(freed.busy);
+          if (freed === 'failed') {
             return { error: `branch ${o.branch} is checked out at ${path} by ${holder} (no longer live) with ${n} uncommitted files; the recorded keep could not detach that worktree, so ${ownId} cannot take the branch until it is detached or discarded`, dirty: gone };
           }
           break;
@@ -967,8 +1024,12 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     // The card's folder moves to its new holder, Library and all; a move git refuses (another
     // filesystem, submodules) falls back to releasing the branch, and the card gets a new worktree.
     // A live holder's session still runs in that folder, so it only gives up the branch.
-    if (!live && await moveWorktree(o, path, `${holder} is gone; its folder moves to card ${o.cardId}`)) break;
-    if (await git(path, ['switch', '--detach']) === null) return { error: `could not release branch ${o.branch} from ${path}` };
+    const now = holderState(held, holder, path);
+    if (holderUse(now, o.branch, o.cardId) !== 'free') return busy(now);
+    if (!now.live && await moveWorktree(o, path, `${holder} is gone; its folder moves to card ${o.cardId}`)) break;
+    const freed = await releaseFolder(held, { holder, path, branch: o.branch });
+    if (typeof freed === 'object') return busy(freed.busy);
+    if (freed === 'failed') return { error: `could not release branch ${o.branch} from ${path}` };
     break;
   }
 
@@ -977,7 +1038,7 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
   if (!existsSync(o.dir)) await recycleFolder(o, list, repoTop);
   if (existsSync(o.dir)) {
     if (!await same(o.dir)) return { error: `${o.dir} exists and is not a worktree of ${o.repo}` };
-    await clearOrphanLocks(o.dir, git, { onLock: o.onLock });
+    await clearOrphanLocks(o.dir, git, { onLock: o.onLock, procs: o.procs });
     const subs = await ensureSubmodules(o.dir);
     if (!await healthy(o.dir)) return broken(o.dir, subs);
     const gate = await submoduleGate(o.dir, subs);

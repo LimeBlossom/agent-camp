@@ -323,6 +323,60 @@ test('an agent with a stuck undo cannot be archived or removed', async (t) => {
   assert.equal(manager(g).setArchived(NEW, true, { caller: 'act:archive-agent', reason: 'test' }), true, 'a pending side store holds nothing');
 });
 
+test('the mail after a rename says what still uses the old id, names a failed place in one line and leaves the rest to the record', async (t) => {
+  const NOTHING = 'Nothing found in the places read. This does not prove that nothing is left.';
+  const waiting = [{ place: 'hive', path: '/locked/store' }];
+  for (const [what, change, says] of [
+    ['no hit', { missed: [], pending: [] }, true],
+    ['a store that waits still holds the old id', { missed: [], pending: waiting }, false],
+    ['a hit', { missed: waiting, pending: [] }, false]
+  ]) {
+    const f = F.floor(t);
+    await F.renamed(f);
+    fs.rmSync(f.scratch, { recursive: true });
+    const due = only(F.rename.searchDueSweeps(f.places));
+    F.rename.storeSweepResult(f.places, { ...due, ...change });
+    const { body } = only(F.bossMail(f));
+    const failed = body.split('\n').filter((l) => /\bscratch\b/.test(l));
+    assert.equal(failed.length, 1, what + ': a place that was not read is said in one line\n' + body);
+    assert.match(failed[0], /^Could not be read, or did not finish: /, what);
+    assert.equal(body.includes(NOTHING), says, what);
+    assert.doesNotMatch(body, /Every live store|Nothing live|Places read: |Not searched:|keep it as history/, what);
+    assert.ok(body.includes(f.file.renames), what + ': the mail names the saved report');
+    assert.ok(body.split('\n').filter(Boolean).length <= (says ? 3 : 4), what + ': no more lines than the result needs\n' + body);
+    const saved = F.json(f.file.renames).renames.at(-1).sweep;
+    assert.ok(saved.read.includes('hive'), what + ': the record says what was read');
+    assert.ok(!saved.read.some((p) => /\bscratch\b/.test(p)), what + ': a missing place was not read');
+    assert.ok(saved.unsearched.some((u) => u.failed && u.place === 'scratch'), what);
+  }
+});
+
+test('a rename with nothing found and every place read sends no mail, and a result after a mailed one closes it', async (t) => {
+  const NOTHING = 'Nothing found in the places read. This does not prove that nothing is left.';
+  const whole = async () => {
+    const f = F.floor(t);
+    await F.renamed(f);
+    for (const u of only(F.rename.searchDueSweeps(f.places)).unsearched.filter((x) => x.failed)) fs.mkdirSync(u.path, { recursive: true });
+    const due = only(F.rename.searchDueSweeps(f.places));
+    assert.deepEqual(due.unsearched.filter((x) => x.failed), [], 'every place of this floor is read');
+    return { f, due };
+  };
+  const quiet = await whole();
+  F.rename.storeSweepResult(quiet.f.places, { ...quiet.due, missed: [], pending: [] });
+  assert.deepEqual(F.bossMail(quiet.f), [], 'nothing to act on, so no mail');
+  const saved = F.json(quiet.f.file.renames).renames.at(-1).sweep;
+  assert.deepEqual([saved.missed, saved.pending, saved.read.includes('vault')], [[], [], true], 'the result is on the record');
+  assert.equal(fs.existsSync(quiet.f.journal(OLD)), false, 'the sweep is over');
+
+  const later = await whole();
+  F.rename.storeSweepResult(later.f.places, { ...later.due, missed: [], pending: [{ place: 'hive', path: '/locked/store' }] });
+  assert.equal(F.bossMail(later.f).length, 1, 'a store that waits is said');
+  F.rename.storeSweepResult(later.f.places, { ...later.due, missed: [], pending: [] });
+  const mails = F.bossMail(later.f);
+  assert.equal(mails.length, 2, 'the Boss was told of a waiting store, so he is told when it is over');
+  assert.ok(mails.some((m) => m.body.includes(NOTHING)));
+});
+
 test('a queued rename of a removed agent changes nothing', async (t) => {
   const f = F.floor(t);
   await F.ask(f);
@@ -430,7 +484,8 @@ test('a folder Camp may not read moves with its parent and holds nothing', { ski
       assert.equal(F.rename.renameHold(f.hive, NEW), null);
       assert.equal(fs.readlinkSync(path.join(f.scratch, NEW, 'z-link')), path.join(f.scratch, NEW), 'the links it can reach are repaired');
       await F.rename.runDueSweeps(f.places);
-      assert.ok(F.bossMail(f).some((m) => /Not searched:[\s\S]*shut/.test(JSON.stringify(m))), 'the Boss is told which folder was not read');
+      assert.match(only(F.bossMail(f)).body, /^Could not be read, or did not finish: .*\bagent-folders, scratch\b/m, 'the Boss is told in one line which places were not read');
+      assert.equal(F.json(f.file.renames).renames.at(-1).sweep.unsearched.filter((u) => u.failed && /shut/.test(u.path)).length, 2, 'the record names the folders');
     } finally {
       // Here and not in t.after: the temp folder's own removal runs first there and needs these open.
       for (const dir of places.flat().map(shut)) if (fs.existsSync(dir)) fs.chmodSync(dir, 0o700);

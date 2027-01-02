@@ -37,9 +37,9 @@ export const PLAYER_TEXT_PATHS: Array<{ repo: RegExp; code: Array<[RegExp, CodeS
 /** Editor tools and tests: their strings never reach a player. */
 const NOT_SHIPPED = /(?:^|\/)(?:(?:[^/]*\.)?Editor|[^/]*Tests?|tests)\/|Tests?\.cs$|_tests?\.rs$/;
 const UNITY_YAML = /\.(?:prefab|unity)$/;
-/** Never text data, even inside a Localization folder: Unity's own files, and the WWR .asset tables generated from
- *  UI.csv and Content.csv. */
-const NOT_DATA = /\.(?:meta|asmdef)$|Assets\/_Project\/Localization\/[^/]*\.asset$/;
+/** Never text data, even inside a Localization folder: Unity's own files, the WWR .asset tables generated from
+ *  UI.csv and Content.csv, and notes for developers (.md). */
+const NOT_DATA = /\.(?:meta|asmdef)$|Assets\/_Project\/Localization\/.*\.asset$|Localization\/.*\.md$/i;
 const PROSE_LITERAL = /'((?:[^'\\]|\\.){3,})'|"((?:[^"\\]|\\.){3,})"|`((?:[^`\\]|\\.){3,})`/g;
 const TWO_WORDS = /[A-Za-z]{2}[,.;:!?]?\s+[A-Za-z]/;
 /** A comment, or an error for a programmer. */
@@ -108,8 +108,56 @@ export const checksPlayerText = (repo: string): boolean => entryFor(repo) !== un
  *  default 3 lines lose it in a long concatenated description or a folded m_text value. */
 export const PLAYER_TEXT_CONTEXT = '-U25';
 
-/** Per file, the player text a game repo's diff adds. Wording the same diff also removes was moved, not written. */
-function addedTextByFile(repo: string, diff: string): Map<string, string[]> {
+/** Sentence ends a joined line can be split at; the captured gap lets neighbours be rejoined exactly. */
+const SENTENCE_GAP = /(?<=[.!?…])(\s+)/;
+
+/** A string as the player reads it, from a source literal or a table cell: escapes undone, and a placeholder's name
+ *  dropped, since code says {d} where its table says {damage}. */
+const asShown = (s: string): string => s.replace(/\\n/g, '\n').replace(/\\(["'\\])/g, '$1').replace(/\{[^{}]*\}/g, '{}');
+
+/** True when the wording already ships: whole, or split at sentence ends into parts that all do. A part before the
+ *  last may have gained its period where the code joined it. */
+function ships(line: string, shipped: ReadonlySet<string>): boolean {
+  const parts = asShown(line).split(SENTENCE_GAP);
+  const from = (i: number): boolean => {
+    for (let end = i; end < parts.length; end += 2) {
+      const piece = parts.slice(i, end + 1).join('');
+      const last = end === parts.length - 1;
+      if ((shipped.has(piece) || (!last && shipped.has(piece.replace(/\.$/, '')))) && (last || from(end + 2))) return true;
+    }
+    return false;
+  };
+  return from(0);
+}
+
+/** What to search the merge base for, one fixed string per sentence of each English table line the diff adds: the
+ *  longest run that source code spells the same way. */
+export function shippedSearchTerms(repo: string, diff: string): string[] {
+  const entry = entryFor(repo);
+  const terms = new Set<string>();
+  for (const [file, strings] of addedTextByFile(repo, diff)) {
+    if (!entry?.tables.some((r) => r.test(file))) continue;
+    for (const sentence of strings.flatMap((s) => s.split(/(?<=[.!?…])\s+/))) {
+      const runs = sentence.replace(/\{[^{}]*\}/g, '\n').split(/["'\\\n]/).map((r) => r.replace(/[.!?…]+$/, '').trim());
+      const longest = runs.reduce((a, b) => (b.length > a.length ? b : a), '');
+      if (longest) terms.add(longest);
+    }
+  }
+  return [...terms];
+}
+
+/** The files of a list whose text reaches the player. */
+export function playerTextFiles(repo: string, files: readonly string[]): string[] {
+  const entry = entryFor(repo);
+  return entry ? files.filter((f) => readerFor(entry, f)) : [];
+}
+
+/** The player text of a tree, given as its diff from the empty tree. */
+export const shippedText = (repo: string, treeDiff: string): Set<string> => new Set(addedPlayerText(repo, treeDiff).map(asShown));
+
+/** Per file, the player text a game repo's diff adds. Wording the same diff also removes was moved, not written, and so
+ *  is a table line that already ships. */
+function addedTextByFile(repo: string, diff: string, shipped?: ReadonlySet<string>): Map<string, string[]> {
   const entry = entryFor(repo);
   const added = new Map<string, string[]>();
   if (!entry) return added;
@@ -120,19 +168,22 @@ function addedTextByFile(repo: string, diff: string): Map<string, string[]> {
     for (const h of hunks) for (const s of read(h.before)) removed.add(s);
     added.set(file, hunks.flatMap((h) => read(h.after)));
   }
-  for (const [file, strings] of added) added.set(file, strings.filter((s) => !removed.has(s)));
+  for (const [file, strings] of added) {
+    const known = shipped && entry.tables.some((r) => r.test(file)) ? shipped : undefined;
+    added.set(file, strings.filter((s) => !removed.has(s) && !(known && ships(s, known))));
+  }
   return added;
 }
 
 /** The player text a game repo's diff adds: wording in code, prefabs and scenes, English table cells, data lines. */
-export function addedPlayerText(repo: string, diff: string): string[] {
-  return [...addedTextByFile(repo, diff).values()].flat();
+export function addedPlayerText(repo: string, diff: string, shipped?: ReadonlySet<string>): string[] {
+  return [...addedTextByFile(repo, diff, shipped).values()].flat();
 }
 
 /** The blocking finding text, or undefined when no player text changed or the change is accounted for.
  *  `sources` is the card brief plus commit messages: the places an Inspired-by line may live. */
-export function playerTextFinding(opts: { repo: string; diff: string; card?: string; commits?: string }): string | undefined {
-  const added = addedPlayerText(opts.repo, opts.diff);
+export function playerTextFinding(opts: { repo: string; diff: string; card?: string; commits?: string; shipped?: ReadonlySet<string> }): string | undefined {
+  const added = addedPlayerText(opts.repo, opts.diff, opts.shipped);
   if (!added.length) return undefined;
   const sources = `${opts.card ?? ''}\n${opts.commits ?? ''}`;
   if (INSPIRED_BY.test(sources)) return undefined;
@@ -170,16 +221,19 @@ export function isExemptPlayerString(s: string): boolean {
 const WORDING_REQUEST = /\b(add|adds|adding|write|writes|change|reword|rewrite|rename|update|new)\b[^.\n]{0,40}?\b(subtitles?|taglines?|captions?|flavou?r|lines?|text|dialogue|tooltips?|descriptions?|names?|messages?|hints?|blurbs?|copy|intro|outro|quotes?)\b/gi;
 
 export interface PlayerTextCommit { sha: string; diff: string; load: true | false | 'unknown' }
-export interface PlayerTextReview { findings: string[]; ask: string[]; unknownLoads?: string[] }
+/** `flagged` is the wording the findings name that the Boss may keep: everything they quote, and nothing while a string Lime cut is still there. */
+export interface PlayerTextReview { findings: string[]; ask: string[]; flagged?: string[]; unknownLoads?: string[] }
 const quoted = (xs: readonly string[]): string => xs.map((x) => `«${x}»`).join(', ');
 
-export function reviewPlayerText(o: { repo: string; card: string; messages: string; commits: readonly PlayerTextCommit[]; approved?: readonly string[]; cut?: readonly string[]; finalDiff?: string }): PlayerTextReview {
+export function reviewPlayerText(o: { repo: string; card: string; messages: string; commits: readonly PlayerTextCommit[]; approved?: readonly string[]; cut?: readonly string[]; finalDiff?: string; shipped?: ReadonlySet<string> }): PlayerTextReview {
   const cardLow = o.card.toLowerCase();
-  const still = o.finalDiff === undefined ? undefined : new Set(addedPlayerText(o.repo, o.finalDiff));
+  const still = o.finalDiff === undefined ? undefined : new Set(addedPlayerText(o.repo, o.finalDiff, o.shipped));
+  // Wording the Boss or Lime kept raises no finding, unless Lime also cut it. An unreadable skill load still holds.
+  const kept = new Set((o.approved ?? []).filter((s) => !o.cut?.includes(s)));
   // string -> the commit that last added it, and the file it is in
   const seen = new Map<string, { sha: string; load: PlayerTextCommit['load']; file: string }>();
   for (const c of o.commits) {
-    for (const [file, strings] of addedTextByFile(o.repo, c.diff)) {
+    for (const [file, strings] of addedTextByFile(o.repo, c.diff, o.shipped)) {
       for (const s of strings) {
         if (isExemptPlayerString(s) || cardLow.includes(s.toLowerCase()) || (still && !still.has(s))) continue;
         seen.set(s, { sha: c.sha, load: c.load, file });
@@ -189,17 +243,20 @@ export function reviewPlayerText(o: { repo: string; card: string; messages: stri
   if (!seen.size) return { findings: [], ask: [] };
   const requests = (o.card.match(WORDING_REQUEST) ?? []).length;
   const requestedFiles = [...new Set([...seen.values()].map((v) => v.file))].slice(0, requests);
-  const approved = new Set(o.approved ?? []);
-  const unasked = [...seen.keys()].filter((s) => !approved.has(s) && !requestedFiles.includes(seen.get(s)!.file));
+  const unasked = [...seen.keys()].filter((s) => !kept.has(s) && !requestedFiles.includes(seen.get(s)!.file));
   const findings: string[] = [];
   const cut = [...seen.keys()].filter((s) => o.cut?.includes(s));
   if (cut.length) findings.push(`Lime cut ${quoted(cut)}; remove it from the branch.`);
-  const noLoad = [...seen].filter(([, v]) => v.load === false);
+  const noLoad = [...seen].filter(([s, v]) => v.load === false && !kept.has(s));
   if (noLoad.length) findings.push(`Player-facing text ${quoted(noLoad.map(([s]) => s))} was committed without loading the game-writing skill first (commit ${[...new Set(noLoad.map(([, v]) => v.sha.slice(0, 7)))].join(', ')}). Load game-writing, revise the wording under its rules, and commit again.`);
-  if (!INSPIRED_BY.test(`${o.card}\n${o.messages}`)) findings.push(`Player-facing text ${quoted([...seen.keys()])} has no "Inspired by: <work>, <specific detail taken>" line in the card result or a branch commit.`);
+  const open = [...seen.keys()].filter((s) => !kept.has(s));
+  const cited = !open.length || INSPIRED_BY.test(`${o.card}\n${o.messages}`);
+  if (!cited) findings.push(`Player-facing text ${quoted(open)} has no "Inspired by: <work>, <specific detail taken>" line in the card result or a branch commit.`);
   if (findings.length) {
     if (unasked.length) findings.push(`The card did not ask for ${quoted(unasked)}: that wording was not asked for, so once fixed it goes to Lime as a proposal before it merges.`);
-    return { findings, ask: [] };
+    const named = cited ? [...noLoad.map(([s]) => s), ...(noLoad.length ? unasked : [])] : [...open, ...unasked];
+    // A keep never clears Lime's cut, so nothing is offered until the cut wording is gone.
+    return { findings, ask: [], ...(cut.length ? {} : { flagged: [...new Set(named)] }) };
   }
   const unknown = [...new Set([...seen.values()].filter((v) => v.load === 'unknown').map((v) => v.sha))];
   if (unknown.length) return { findings: [], ask: [], unknownLoads: unknown };

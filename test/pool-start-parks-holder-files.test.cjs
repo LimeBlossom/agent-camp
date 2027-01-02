@@ -352,7 +352,8 @@ test("a detached holder's files are committed on a rescue branch", async (t) => 
   const [rescue, ...more] = rescueBranches(f);
   assert.equal(more.length, 0);
   assertParked(f, rescue);
-  assert.equal(git(wt, 'status', '--porcelain'), '');
+  assert.equal(fs.existsSync(wt), false, 'the gone holder leaves no folder behind: it moved to the start');
+  assert.equal(git(ctx.cwd, 'status', '--porcelain'), '');
   assert.equal(read(ctx.cwd, 'new-x.txt'), 'untracked x\n');
 });
 

@@ -15,6 +15,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { spawnHeldShell } = require('../test-support/held-child.cjs');
 
 const { UNITY_DISPLAY_HELPER } = loadTs('src/main/unityDisplayHelper.ts');
 const hasPython = spawnSync('python3', ['-c', 'pass']).status === 0;
@@ -50,7 +51,7 @@ function startHelper(t) {
 /** A stand-in run in its own process group (a leader plus a child, like bwrap and Unity). */
 function fakeRun(t, { ignoreTerm = false } = {}) {
   const trap = ignoreTerm ? "trap '' TERM; " : '';
-  const run = spawn('sh', ['-c', `${trap}sleep 300 & wait`], { detached: true, stdio: 'ignore' });
+  const run = spawnHeldShell([], { before: `${trap}trap 'kill -9 0' EXIT; sleep 300 & `, detached: true });
   run.unref();
   t.after(() => { try { process.kill(-run.pid, 'SIGKILL'); } catch { /* gone */ } });
   return run.pid;

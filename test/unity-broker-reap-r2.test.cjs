@@ -15,6 +15,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { spawnHeldShell } = require('../test-support/held-child.cjs');
 
 const { UnityBroker, stallMinutesFor, UNITY_STALL_MINUTES_DEFAULT } = loadTs('src/main/unityBroker.ts');
 const { unityBrokerConfigDeps } = loadTs('src/main/unityBrokerConfig.ts');
@@ -46,7 +47,7 @@ function orphanRig(t, { agentKnown = true, resultsUnderOtherRoot = false } = {})
     unityProcesses: () => []
   }));
   const spawnGroup = (args) => {
-    const child = spawn('sh', ['-c', 'sleep 300', 'fake-unity', ...args], { detached: true, stdio: 'ignore' });
+    const child = spawnHeldShell(['fake-unity', ...args], { detached: true });
     child.unref();
     t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
     return child.pid;

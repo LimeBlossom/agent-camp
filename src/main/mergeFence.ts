@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { cardBase } from './cardRange';
 import { normalizeClaudeConfigFence } from './claudeConfigFence';
 

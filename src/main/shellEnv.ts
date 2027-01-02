@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from './childProcess';
 
 // These helpers mirror the resolution logic in pty.ts. They exist separately so
 // headless child processes can launch `claude` with the same PATH the user's

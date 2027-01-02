@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { promisify } from 'node:util';
 import { cleanGitEnv } from './suiteNode';
 import type { GitCmd, GtPhase, GtPhaseReporter } from './gtMergeSuite';

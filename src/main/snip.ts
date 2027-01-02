@@ -9,7 +9,7 @@
  * transparent: what Lime drags over is exactly what gets cropped.
  */
 import { BrowserWindow, desktopCapturer, ipcMain, nativeImage, screen, type NativeImage, type WebContents } from 'electron';
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { loadRendererView } from './campRenderer';

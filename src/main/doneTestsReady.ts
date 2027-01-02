@@ -10,7 +10,7 @@ export interface DoneTestsReadyRefusal { id: string; reason: string }
 
 /** The testsReady a worker sends before its done: the exact shape the refusal names. */
 export const testsReadyPatchShape = (id: string, engine: CampToolEngine): string =>
-  `${campToolCall('finish_card', engine)} {"cardId":"${id}","uncovered":[{"step":<n>,"why":"<text>"}] (one per step not covered; [] if none),"brief":...,"summary":...} (it records the testsReady branch, worktree and head itself)`;
+  `${campToolCall('finish_card', engine)} {"cardId":"${id}","uncovered":[{"step":<n>,"why":"<text>"}] (one per step not covered; [] if none),"brief":...,"summary":...,"nothingToImplement":true if nothing is left to implement} (it records the testsReady branch, worktree and head itself)`;
 
 /** Card 2345: the sha a done claims its fix already landed at ("landed at <sha>" in its subject or body), or undefined. */
 export function landedClaim(msg: { subject?: unknown; body?: unknown }): string | undefined {

@@ -84,6 +84,8 @@ export default defineConfig({
           mergeEvalChild: resolve(__dirname, 'src/main/mergeEvalChild.ts'),
           // hive-rename-agent and the search after a rename: forked under ELECTRON_RUN_AS_NODE, so no electron imports.
           agentRenameCli: resolve(__dirname, 'src/main/agentRenameCli.ts'),
+          // hive-old-value: under plain node, so no electron imports.
+          oldValueCli: resolve(__dirname, 'src/main/oldValueCommand.ts'),
           // Outside sessions' propose-only MCP; runs under plain node, so no electron imports.
           campProposeMcpServer: resolve(__dirname, 'src/main/campProposeMcpServer.ts'),
           // Opportunity alerts, run by a timer outside Camp under plain node, so no electron imports.

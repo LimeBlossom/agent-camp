@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import type { ChildProcess } from 'node:child_process';
 
 /** Skip compaction below this size: nothing to win, and VACUUM rewrites the whole file. */

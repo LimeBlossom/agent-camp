@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from './childProcess';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { HarnessFfMergeOutcome, HiveMessageLike, QueuedCampSuite, RosterEntry } from './harnessFfMerge';

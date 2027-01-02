@@ -58,7 +58,7 @@ export function normalizeUncovered(v: unknown): { step: number; why: string }[] 
 function badTestsReady(v: unknown): string | null {
   if (v === null) return null; // the Boss clears the checkpoint; planTaskMessage refuses a worker's null
   if (!isRaw(v)) return TESTS_READY_FORM;
-  const extra = Object.keys(v).filter((k) => !['branch', 'worktree', 'head', 'then', 'uncovered', 'evidence', 'kind'].includes(k));
+  const extra = Object.keys(v).filter((k) => !['branch', 'worktree', 'head', 'then', 'uncovered', 'evidence', 'kind', 'nothingToImplement'].includes(k));
   if (extra.length) return `testsReady field not allowed: ${extra.join(', ')}`;
   if (typeof v.branch !== 'string' || !REF.test(v.branch)) return 'testsReady needs branch, a plain branch name';
   if (typeof v.worktree !== 'string' || !v.worktree.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(v.worktree)) return 'testsReady worktree must be an absolute path';

@@ -3,7 +3,7 @@
  * this runs the merge-review reviewer on the table with a design prompt, then finishes the step and advances to tests
  * on a clean review, or sends the step back to the worker on a blocking finding. No Boss turn on either path.
  */
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { ROOT_CAUSE_STEP_TITLE } from './bugOrigin';
 import { parseReview } from './mergeReview';
 import { NO_REVIEW_ENGINE } from './subscriptionReview';

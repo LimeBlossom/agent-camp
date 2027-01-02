@@ -1,6 +1,6 @@
 /** The state of a checkout's code: HEAD plus a digest of what differs from it. Two equal states
  *  build the same picture. Null when git cannot say in time. */
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { createHash } from 'node:crypto';
 
 /** code is null when git did not run to an exit (missing, timed out, output too large). */

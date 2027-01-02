@@ -234,3 +234,23 @@ test('a leak whose move fails is reported once under its claimed name', (t) => {
     assert.equal(got[1].file, 'b.cjs');
   }
 });
+
+test('a folder made by a helper running Camp source is removed, not reported as a leak, when the helper is killed before its cleanup', (t) => {
+  const dir = fs.mkdtempSync(path.join(process.platform === 'win32' ? os.tmpdir() : '/tmp', 'md-helper-'));
+  t.after(() => rmTree(dir));
+  const run = path.join(dir, 'run');
+  fs.mkdirSync(run);
+  const loader = JSON.stringify(path.join(__dirname, '..', 'test-support', 'load-ts.cjs'));
+  const helper = `require(${loader});
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+fs.writeFileSync(process.env.MADE, fs.mkdtempSync(path.join(os.tmpdir(), 'md-render-tree-')));
+process.kill(process.pid, 'SIGKILL');`;
+  put(dir, 'file.cjs', `require('node:child_process').spawnSync(process.execPath, ['-e', ${JSON.stringify(helper)}]);\n`);
+  const made = path.join(dir, 'made');
+  const env = { ...process.env, TMPDIR: run, MADE: made, CAMP_SUITE_TMP_LEDGER: path.join(dir, 'ledger'), NODE_TEST_CONTEXT: 'child' };
+  delete env.NODE_OPTIONS;
+  const r = spawnSync(process.execPath, ['--require', PRELOAD, path.join(dir, 'file.cjs')], { env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(path.basename(fs.readFileSync(made, 'utf8')), /^md-render-tree-/);
+  assert.deepEqual(fs.readdirSync(run), []);
+});

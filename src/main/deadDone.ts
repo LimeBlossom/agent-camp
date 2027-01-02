@@ -12,7 +12,7 @@ export type DeadDoneReason = 'review-replay-moot' | 'review-replay-superseded' |
 
 /** Whether a harness replay of an accepted done still has a card to close. */
 export function staleReplayOf(card: HiveTask | undefined, sender: string): 'review-replay-moot' | 'review-replay-superseded' | undefined {
-  if (!card || card.status === 'done') return 'review-replay-moot';
+  if (!card || card.status === 'done' || card.askHold) return 'review-replay-moot';
   return replayAuthor(card) !== sender ? 'review-replay-superseded' : undefined;
 }
 

@@ -84,7 +84,7 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       triageResolved: { type: 'boolean', enum: [true], description: 'Boss: the ruling is made; drop this card from the waiting-on-you list without a note' },
       blocksMergesOf: BLOCKS_MERGES_SCHEMA,
       writingLoadAccept: { type: 'boolean', enum: [true], description: 'Accept the commits held as "game-writing load could not be verified"; the merge resumes' },
-      playerTextAnswer: { type: 'string', enum: ['keep', 'cut'], description: 'Rule on wording held as not asked for' },
+      playerTextAnswer: { type: 'string', enum: ['keep', 'cut'], description: 'Rule on held or flagged wording' },
       steps: STEPS_SCHEMA,
       tests: TESTS_SCHEMA,
       lane: LANE_SCHEMA,

@@ -14,6 +14,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { spawnHeldShell } = require('../test-support/held-child.cjs');
 
 const { UnityBroker, updateRunOwner, writeRunOwner } = loadTs('src/main/unityBroker.ts');
 
@@ -43,7 +44,7 @@ function rig(t, extraDeps = {}) {
     ...extraDeps
   }));
   const fakeUnity = () => {
-    const child = spawn('sh', ['-c', 'sleep 300', 'fake-unity', '-logFile', path.join(resultsDir, 'unity.log')], { detached: true, stdio: 'ignore' });
+    const child = spawnHeldShell(['fake-unity', '-logFile', path.join(resultsDir, 'unity.log')], { detached: true });
     child.unref();
     t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
     return child.pid;

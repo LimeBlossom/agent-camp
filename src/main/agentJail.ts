@@ -16,7 +16,7 @@
  * refused, so a jailed agent is never silently spawned unjailed.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { basename, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { liveClaudeGitDirs } from './claudeConfigFence';
 import { gitDirsOf } from './gitDirs';
@@ -249,6 +249,12 @@ export function isJailed(cfg: { sandboxedAgents?: string[] }, agentId: string, r
 
 function real(p: string): string | null {
   try { return realpathSync(p); } catch { return null; }
+}
+
+/** The home folders no agent-written code may read, as real paths; one that does not exist is left out. The jail and
+ *  the sandboxes of broker runs all cover these. */
+export function hiddenHomeDirs(home: string): string[] {
+  return HIDDEN_HOME.map((p) => real(join(home, p))).filter((p): p is string => !!p);
 }
 
 function inside(child: string, parent: string): boolean {
@@ -546,7 +552,7 @@ export function jailPlan(o: {
   const gitMetaReadOnly = [...new Set([...gitMeta.paths, ...liveClaude.filter((g) => [...writable, ...gitOver].some((w) => inside(g, w) && w !== g))])];
   const readOnly = [...[join(o.hiveRoot, 'bin'), ...state.readOnly.map((p) => join(o.home, p)), ...providerRo]
     .map(real).filter((p): p is string => !!p), ...runtime, ...mainTrees];
-  const hidden = HIDDEN_HOME.map((p) => real(join(o.home, p))).filter((p): p is string => !!p);
+  const hidden = hiddenHomeDirs(o.home);
   if (harden.privateShellSnapshots) { const r = real(join(o.home, '.claude', 'shell-snapshots')); if (r) hidden.push(r); }
   const reveal: string[] = [];
   if (harden.hideRun) {

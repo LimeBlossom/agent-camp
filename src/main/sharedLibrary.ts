@@ -13,7 +13,7 @@
  */
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { join } from 'node:path';
 import { removeTree } from './removeTree';
 

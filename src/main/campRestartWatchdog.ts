@@ -1,5 +1,5 @@
 import { launchAppImage } from './campAppImageLaunch';
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { basename, join } from 'node:path';

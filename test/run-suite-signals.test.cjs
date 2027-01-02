@@ -38,6 +38,7 @@ for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) 
 const test = require('node:test');
 const { spawn } = require('node:child_process');
 test('hangs', async () => {
+  // outlives-parent: the signal to the wrapper must end it, not its parent's death.
   const kid = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   require('node:fs').mkdirSync(${JSON.stringify(leakDir)});
   require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, process.pid + ',' + kid.pid);

@@ -5,7 +5,7 @@
  * when in doubt, and only acts under the scratch root.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { removeTree, removeTreeSync } from './removeTree';

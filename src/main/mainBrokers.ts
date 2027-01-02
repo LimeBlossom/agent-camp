@@ -24,7 +24,7 @@ import { applyAskAnswers, rejectionMail } from './askRelay';
 import { applyRulingCloses, closeRejectionMail } from './rulingClose';
 import { applyOutsideDone, outsideDoneRejectionMail, outsideDoneReviewMail } from './outsideDone';
 import { opportunityTick, type OpportunityDeps } from './opportunityStore';
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, existsSync, statSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { type SdkWakeRecord, sdkWakeEntry } from './fleetEngine';
@@ -35,7 +35,7 @@ import { compactAtFor } from '../shared/bossLane';
 import { type ProcRow, parseProcStat, createAgentInterrupter, FREEZE_ACTOR } from './agentInterrupt';
 import { isAlive } from './procKill';
 import type { HiveTask } from './hive';
-import { providerKeyRef } from './backendKeys';
+import { providerKeyRef, WIN11_PASSWORD_BACKEND } from './backendKeys';
 import { SdkCostTotals } from './sdkCostTotals';
 import * as integrations from './integrations';
 import type { NudgeCard } from './todoNudge';
@@ -127,7 +127,11 @@ export function installBrokers(): void {
   libvirtBroker = new LibvirtBroker({
     hiveRoot: () => hive.root() ?? '',
     allowed: (id) => hive.capabilitiesOf(id).libvirt,
+    isBoss: (id) => hive.isBossActor(id),
     run: runVirsh,
+    password: () => integrations.getSecret(providerKeyRef(WIN11_PASSWORD_BACKEND)) ?? undefined,
+    signInState: () => join(app.getPath('userData'), 'libvirt-signin.json'),
+    wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log: (event) => hive.appendLog(event)
   });
   creditsJobBroker = new CreditsJobBroker({
@@ -371,6 +375,7 @@ export function askRelayTick(): void {
     applyRulingCloses(root, {
       tasks: () => hive.tasks(),
       patchTask: (id, patch) => hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
+      closeTask: (id, patch) => hive.closeTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
       log: (entry) => hive.appendLog(entry),
       reject: (close, reason) => {
         hive.send({ to: 'boss', act: 'inform', ...closeRejectionMail(close, reason) }, 'harness');
@@ -379,6 +384,7 @@ export function askRelayTick(): void {
     applyOutsideDone(root, {
       tasks: () => hive.tasks(),
       patchTask: (id, patch) => hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
+      closeTask: (id, patch) => hive.closeTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
       log: (entry) => hive.appendLog(entry),
       isBoss: (agentId) => hive.isBossActor(agentId),
       review: (report, why) => {

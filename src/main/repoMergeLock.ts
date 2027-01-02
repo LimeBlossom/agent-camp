@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 

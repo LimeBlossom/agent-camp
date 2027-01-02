@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { loadavg } from 'node:os';
 import { join } from 'node:path';

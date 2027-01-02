@@ -5,7 +5,7 @@
  * open Editor and uncommitted work there are never read. Only the paths the tool's report names are committed in the
  * vault, by pathspec, so other sessions' staged work there is never swept in.
  */
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { isAbsolute, normalize } from 'node:path';
 import { DEFAULT_PRIORITY } from '../shared/taskPriority';
 import { tipFetchArgs } from './gitFetchTip';

@@ -558,8 +558,8 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     input.setAttribute('aria-label', 'Key');
     var b = el('button', 'send', 'Save');
     b.onclick = function () {
-      var value = input.value.trim();
-      if (!value) { errors[key] = 'Paste the key first'; render(); return; }
+      var value = input.value;
+      if (!value.trim()) { errors[key] = 'Paste the key first'; render(); return; }
       b.disabled = true;
       api('/api/secret', { taskId: q.id, q: q.q, value: value }).then(function (r) {
         input.value = '';

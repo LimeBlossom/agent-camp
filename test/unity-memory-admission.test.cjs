@@ -933,3 +933,19 @@ test('a rerun that ended while Camp was down is reported from its own folder', l
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(next.disk.existsSync(request), false);
 });
+
+// The 21:36 merge check: 8 GB free of 47 GB, a run peaking at 5.2 GB, earlyoom killing under 12%.
+test('a run that would push itself under the earlyoom line does not start', linuxOnly, async (t) => {
+  let freeGb = 8;
+  const h = harness(t, {
+    readMeminfo: () => `MemTotal: 49026304 kB\nMemAvailable: ${Math.round(freeGb * 1024 * 1024)} kB\n`,
+    earlyoomArgs: () => '/usr/bin/earlyoom -r 3600 -m 12,9 -s 100,100 --prefer Unity'.split(' '),
+    memorySettings: () => ({ expectedGb: 5.2 })
+  });
+  const project = h.project('G1');
+  const refused = await h.refuseGate(h.gateRequest(project));
+  assert.match(refused.reason, /unity memory: MemAvailable 8\.0 GB is under the 10\.8 GB this run needs \(5\.2 GB expected, low-memory guard at 5\.6 GB\)/);
+  freeGb = 11;
+  const run = await h.startGate(project);
+  await h.exit(run);
+});

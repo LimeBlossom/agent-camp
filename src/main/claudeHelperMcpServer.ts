@@ -6,7 +6,7 @@
  */
 
 import { launchFolder } from './sessionFolder';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { createConnection } from 'node:net';
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';

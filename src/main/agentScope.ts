@@ -1,4 +1,4 @@
-import { execFile, spawnSync } from 'child_process';
+import { execFile, spawnSync } from './childProcess';
 import { randomBytes } from 'crypto';
 import { existsSync } from 'fs';
 import { delimiter, join } from 'path';

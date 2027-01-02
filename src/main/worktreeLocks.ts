@@ -7,8 +7,8 @@ import { lstatSync, readdirSync, readlinkSync, realpathSync, unlinkSync } from '
 import { uptime } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { readProcEntries, type ProcEntry } from './agentJobs';
-import { readProcBytes } from './procEnviron';
+import { parseProcCmdline, readProcEntries, type ProcEntry } from './agentJobs';
+import { readProcBytes, settle, type ProcBytes } from './procEnviron';
 import { KILL_GRACE_MS } from './procKill';
 
 /** The per-worktree locks. Ref locks live in the common dir, shared by every worktree, and are never touched. */
@@ -30,6 +30,8 @@ export interface LockOptions {
   onLock?: (e: LockEvent) => void;
   /** How long a live holder may take to end before the lock is left alone. */
   waitMs?: number;
+  /** The processes holders are looked for in, read again on every poll; the whole host's when unset. */
+  procs?: () => ProcEntry[];
 }
 
 const real = (p: string): string => { try { return realpathSync(p); } catch { return p; } };
@@ -37,7 +39,7 @@ const within = (p: string, root: string): boolean => p === root || p.startsWith(
 const lockStat = (p: string): { ino: number; mtimeMs: number; size: number } | null => {
   try { const s = lstatSync(p); return s.isFile() ? s : null; } catch { return null; }
 };
-const isGit = (p: ProcEntry): boolean => /^git(-|$)/.test(basename(p.argv[0] ?? ''));
+const isGit = (argv: readonly string[]): boolean => /^git(-|$)/.test(basename(argv[0] ?? ''));
 const isGone = (e: unknown): boolean => ['ENOENT', 'ESRCH'].includes((e as NodeJS.ErrnoException).code ?? '');
 
 function hasOpen(pid: number, file: string): boolean {
@@ -50,22 +52,37 @@ function hasOpen(pid: number, file: string): boolean {
 const names = (text: string, roots: readonly string[]): boolean =>
   [text, text.slice(text.indexOf('=') + 1)].some((v) => roots.some((r) => within(v, r)));
 
+/** A process's environment, or its command line, read again for as long as an execve in progress leaves it untrustworthy. */
+function settled(pid: number, name?: 'cmdline'): ProcBytes {
+  let bytes: ProcBytes = 'unsettled';
+  settle([pid], () => (bytes = readProcBytes(pid, name)) !== 'unsettled');
+  return bytes;
+}
+
 /** The live process that may still need `lock`, in words; null when there is none. What cannot be read counts as one. */
-function liveHolder(lock: string, dir: string, gitDir: string): string | null {
-  const procs = readProcEntries();
+function liveHolder(lock: string, dir: string, gitDir: string, table: () => ProcEntry[]): string | null {
+  const procs = table();
   if (!procs.length) return 'the running processes cannot be read';
   const roots = [...new Set([dir, real(dir), gitDir])];
   for (const p of procs) {
     if (p.state === 'Z' || p.state === 'X') continue;
     if (hasOpen(p.pid, lock)) return `process ${p.pid} has it open`;
-    if (!isGit(p)) continue;
+    // An empty command line can be a git in the middle of its execve. A kernel thread's or a zombie's settles as empty.
+    let { argv } = p;
+    if (!argv.length) {
+      const bytes = settled(p.pid, 'cmdline');
+      if (bytes === 'gone') continue;
+      if (bytes === 'unsettled') return `process ${p.pid} cannot be inspected`;
+      argv = parseProcCmdline(bytes);
+    }
+    if (!isGit(argv)) continue;
     try {
       const cwd = readlinkSync(`/proc/${p.pid}/cwd`);
-      const bytes = readProcBytes(p.pid);
+      const bytes = settled(p.pid);
       if (bytes === 'gone') continue;
       if (bytes === 'unsettled') return `git process ${p.pid} cannot be inspected`;
       const env = bytes.toString('utf8').split('\0').filter((v) => v.startsWith('GIT_'));
-      if (roots.some((r) => within(cwd, r)) || [...p.argv, ...env].some((v) => names(v, roots))) return `git process ${p.pid} is running in the worktree`;
+      if (roots.some((r) => within(cwd, r)) || [...argv, ...env].some((v) => names(v, roots))) return `git process ${p.pid} is running in the worktree`;
     } catch (e) {
       if (!isGone(e)) return `git process ${p.pid} cannot be inspected`;
     }
@@ -82,7 +99,7 @@ async function clearLock(lock: string, dir: string, gitDir: string, o: LockOptio
       o.onLock?.({ action, path: lock, size: st.size, ageMs: Math.max(0, Math.round(Date.now() - st.mtimeMs)), why });
     // No process outlives a reboot, so an older lock is orphaned whatever runs in the worktree now.
     const beforeBoot = st.mtimeMs < Date.now() - uptime() * 1000;
-    const holder = beforeBoot ? null : liveHolder(lock, dir, gitDir);
+    const holder = beforeBoot ? null : liveHolder(lock, dir, gitDir, o.procs ?? readProcEntries);
     if (!holder) {
       const now = lockStat(lock);
       if (!now) return;

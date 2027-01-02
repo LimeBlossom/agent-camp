@@ -14,7 +14,7 @@ import { cardReviewPassedAtTip, deriveDoneTokens, resolveRepoKind, targetBranch,
 import { mergeRoster } from './harnessFfMergeRepo';
 import { cardWithId, cardsAssignedTo, resolveDoneCardCached, resolveHeldDoneCard } from './doneCard';
 import { coverageText, tokensReviewText } from '../shared/closeFields';
-import { checkpointSettledFor, coversNoStep, declaredRun, finishedAfterCheckpoint, onlyTestFiles, settledOnRedDeclaredRun } from './testsCheckpoint';
+import { checkpointSettledFor, coversNoStep, declaredRun, finishedAfterCheckpoint, fixShownAt, noRedSeenHelp, onlyTestFiles, settledOnRedDeclaredRun } from './testsCheckpoint';
 import { doneTestsReadyRefusal, landedClaim } from './doneTestsReady';
 import { doneTokensRefusal } from './doneTokens';
 import { noRepoCard } from './noRepoCard';
@@ -36,7 +36,7 @@ import { NO_CODE_CHANGE_ASK } from '../shared/reworkEscalate';
 import { precheckKey, type PrecheckJob } from './donePrecheck';
 import { precheckLane } from './donePrecheckVerdict';
 import { planTaskMessage, sentBackWorkHead } from './taskPatch';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { rulePieceLanded } from './ruleHold';
 import { GIT_NO_DIR_STATUS, PIECE_HOLD_NOTE, PIECE_LABEL, type HeldDone, type HiveMessage, type HiveTask, type PieceHeldDone, type ReviewHeldDone } from './hiveTypes';
 import type { HiveManager } from './hive';
@@ -246,17 +246,17 @@ export function finishReviewPassed(this: HiveManager, cardId: string, rp: Review
   const note = `Review passed at ${rp.head.slice(0, 8)}; the branch carries only the reviewed changes (same patch ids), so the harness ${how}. ${landNote(landed, rp.target)}`;
   const result = [note, tokensReviewText(rp.tokens), ...(rp.coverage ?? []).map((c) => `Coverage ${c.step}: ${coverageText(c)}`)].filter((l): l is string => !!l && l.trim().length > 0).join('\n');
   const p = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: { id: card.id, status: 'done', result, notesAppend: note, ...(rp.tokens ? { tokens: rp.tokens } : {}), ...(rp.coverage ? { coverage: rp.coverage } : {}) } });
-  const closed = p.ok && p.kind === 'patch' && this.patchTask(card.id, { ...(p.patch as Partial<Omit<HiveTask, 'id'>>), reviewPassed: undefined });
+  const outcome = p.ok && p.kind === 'patch' ? this.closeTask(card.id, { ...(p.patch as Partial<Omit<HiveTask, 'id'>>), reviewPassed: undefined }) : 'refused';
   this.flushDeferredAsks();
-  if (!closed) {
+  if (outcome === 'refused') {
     this.recordCardMerge(card.id, { sha: attempt.head, repo: rp.repo, target: rp.target, source: rp.head });
     this.appendLog({ kind: 'review-passed-fallback', id: card.id, branch: rp.branch, reviewedHead: rp.head, reason: `merged to ${sha}, but the ledger refused to close the card${p.ok ? '' : `: ${p.reason}`}` });
     this.send({ to: godId, act: 'inform', subject: `${card.id} merged to ${sha} but not closed`, body: `The harness ${how} on the passed review, but the ledger refused to close ${card.id}; close it yourself.` }, 'harness');
     return;
   }
-  this.appendLog({ kind: 'review-passed-merge', id: card.id, branch: rp.branch, target: rp.target, head: attempt.head, reviewedHead: rp.head, mode: attempt.mode });
+  this.appendLog({ kind: outcome === 'held' ? 'review-passed-merge-held' : 'review-passed-merge', id: card.id, branch: rp.branch, target: rp.target, head: attempt.head, reviewedHead: rp.head, mode: attempt.mode });
   this.postMergeCloseout({ repo: rp.repo, worktree: rp.worktree, branch: rp.branch, target: rp.target, head: attempt.head, source: attempt.tip ?? rp.head, before: attempt.before, workerId: sender, picked: attempt.mode === 'cherry-pick' }, 'review-passed-cleanup', card.id);
-  if (landed.state === 'push-failed') this.send({ to: godId, act: 'inform', subject: `${card.id} auto-merged: rebase-only after your passed review`, body: `${card.id}: ${rp.branch} @ ${sha} merged into ${rp.target} (review passed at ${rp.head.slice(0, 8)}, patch ids unchanged, suite green); ${(this.cardRecord(card.id) as HiveTask | null)?.askHold ? 'card waits on your ask' : 'card closed'}.` }, 'harness');
+  if (landed.state === 'push-failed') this.send({ to: godId, act: 'inform', subject: `${card.id} auto-merged: rebase-only after your passed review`, body: `${card.id}: ${rp.branch} @ ${sha} merged into ${rp.target} (review passed at ${rp.head.slice(0, 8)}, patch ids unchanged, suite green); ${outcome === 'held' ? 'card waits on your ask' : 'card closed'}.` }, 'harness');
 }
 
 
@@ -555,15 +555,20 @@ export function refuseDoneAtTestsStep(this: HiveManager, msg: HiveMessage, parti
     // Only the done's own patch counts here: none or a malformed one is an empty patch, never the card's stored one.
     const patch = claudeChangeShapeError(claudeChange) ? [] : (claudeChange as ClaudeChangeArg).paths;
     heldWhy = this.testsStepHeadHeld(card.id, ready, review?.head, [review?.repo, ready.worktree], patch);
-    // The fix sat in the tests commit: a done after the checkpoint goes to review, whatever its text quotes, when the branch
+    // The fix sat in the tests commit (or a later merge/test-only commit when Camp did not see red): a done after the checkpoint goes to review, whatever its text quotes, when the branch
     // changes non-test files (or, for a fix inside the tests, it declares a green run). A tests-only head stays refused.
-    if (!heldWhy || (heldWhy === 'tests-head' && finishedAfterCheckpoint(card as never, sender, writtenAtMs)
+    if (!heldWhy || ((heldWhy === 'tests-head' || (heldWhy === 'tests-only-past-head' && !!cp?.fixInHead)) && finishedAfterCheckpoint(card as never, sender, writtenAtMs)
       && (declaredRun(msg.body) === 'green' || carriesSource(ready)))) return false;
     head = review?.head ?? this.worktreeHead(ready.worktree, ready.branch) ?? ready.head ?? '';
   } catch (e) {
     if (e instanceof GitReadPending) throw e;
     // Fail open: a throwing git read must not hold a worker's done; the done routes as before.
     this.appendLog({ kind: 'done-tests-step-check-failed', from: sender, id: card.id, error: String((e as Error)?.message ?? e) });
+    return false;
+  }
+  // The harness did not see the tests fail, and the card now shows the fix at this head (fixShownAt): the done goes to review.
+  if (cp?.state === 'done' && fixShownAt(card, head)) {
+    this.appendLog({ kind: 'done-tests-step-fix-shown', from: sender, id: card.id, head });
     return false;
   }
   // Card task-20261213-done-gate-tests-step: judge by how the checkpoint settles, not by file names (a Rust tests
@@ -584,7 +589,9 @@ export function refuseDoneAtTestsStep(this: HiveManager, msg: HiveMessage, parti
   }
   heldRearmed.get(this)?.delete(full);
   const testFixHint = ' If your tests commit is the whole fix (the bug is in the test itself), mail the Boss to turn the tests step off.';
-  const reason = (cp?.state === 'done'
+  const reason = (cp?.state === 'done' && cp.fixInHead === 'unknown'
+    ? `card ${id}: this done is refused at the testsReady head. ${noRedSeenHelp(head, campToolEngine(agent?.provider))}`
+    : cp?.state === 'done'
     ? `card ${id}: this done is refused because it cites the testsReady head ${head.slice(0, 8)} and the checkpoint restarted you for the implement step, so it would open a review on the failing tests. You are still on the tests step's head: implement, commit, then send your done.`
     : `card ${id}: this done is refused because the card is still on its tests step (testsReady head ${head.slice(0, 8)}, checkpoint not settled), so no review opens on the failing tests. The checkpoint restarts you for the implement step; if it settles with no restart, send your done again.`) + testFixHint;
   this.appendLog({ kind: 'done-refused-tests-step', from: sender, id, head, reason: heldWhy });

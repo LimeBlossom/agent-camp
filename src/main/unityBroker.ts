@@ -22,7 +22,7 @@ import { isCardBlocked } from '../shared/waitingOn';
 import type { JobResult } from '../shared/jobResults';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn } from './childProcess';
 import { inUnityScope, unityGamingProperties } from './agentScope';
 import { CappedScopeWatch, memoryShortageReason, readSignal, type CgroupIo } from './cgroupMemory';
 import { expandTilde } from './fs';
@@ -30,12 +30,17 @@ import { BUNDLED_MESSAGE_TEMPLATES, renderMessageTemplate } from './messageTempl
 import { UNITY_DISPLAY_HELPER } from './unityDisplayHelper';
 import { brokerSharedLibraries, layerOverlay, withOverlays, type HeldLibrary, type SharedLayer, type SharedLibraryBrokerDeps } from './sharedLibrary';
 import { isWebBuild, webLibraryStore, webLibraryHolder, heldWebLibrary, settleWebLibrary, swapInWebLibrary } from './webLibrary';
+import { ArtSourceHolds } from './unityArtSource';
 import { realAssetSource, makeMountPoints, removeMountPoints, AssetMountPlanner, copyIgnoredAssets, type GitignoredAssets } from './unityAssetMounts';
 import { artHandoverLine, PrivateAssets, type ArtHandover, type ArtLayer, type ArtLayers } from './unityPrivateAssets';
 export * from './unityAssetMounts';
-import { bwrapArgv, earlyoomJournalArgs, earlyoomKillLine, earlyoomReason, playerPrefsDir, unityCommand, unityEditorRootUnder, unityEnv, unityLogProblem, unityOutputsLine, unityUserDirs, UNITY_TESTS_FAILED_EXIT } from './unityLaunch';
+import { hiddenHomeDirs } from './agentJail';
+import { bwrapArgv, earlyoomJournalArgs, playerPrefsDir, unityCommand, unityEditorRootUnder, unityEnv, unityLogProblem, unityOutputsLine, unityUserDirs, UNITY_TESTS_FAILED_EXIT } from './unityLaunch';
 export * from './unityLaunch';
+import { DEFAULT_TEST_RESULTS, testFailureReason, testRunProblem, TESTS_FAILED_LINE } from './unityTestResults';
+export { testFailureReason, testRunProblem } from './unityTestResults';
 import { disk, groupAlive, os_ } from './unityBrokerOs';
+import { announceEarlyoomRetry, earlyoomBlame, earlyoomGuardGb, EarlyoomRetries, NOT_OUR_KILL, queuedPathOf, readEarlyoomArgs, unityPidsUnder, UnityRunPids } from './unityEarlyoom';
 export { setBrokerOs, type BrokerDisk, type BrokerOs } from './unityBrokerOs';
 import { UNITY_MACHINE_INSTANCE_LIMIT, type UnityLimitSource, unityLimits, unityLimitsText } from './unityBrokerConfig';
 export { UNITY_AGENT_COOLDOWN_DEFAULT_SEC, UNITY_MACHINE_INSTANCE_LIMIT, UNITY_MAX_CONCURRENT_DEFAULT } from './unityBrokerConfig';
@@ -79,7 +84,7 @@ export const UNITY_TIMEOUT_MAX_SEC = 3600;
 export const UNITY_HELPER_REAP_SLACK_SEC = 30;
 export const DEFAULT_UNITY_EDITOR_ROOT = unityEditorRootUnder(homedir());
 const BWRAP = '/usr/bin/bwrap';
-const GPU_NODES = ['/dev/dri', '/dev/nvidia0', '/dev/nvidiactl', '/dev/nvidia-modeset', '/dev/nvidia-uvm', '/dev/nvidia-uvm-tools'];
+export const GPU_NODES = ['/dev/dri', '/dev/nvidia0', '/dev/nvidiactl', '/dev/nvidia-modeset', '/dev/nvidia-uvm', '/dev/nvidia-uvm-tools'];
 /** Files the harness writes into a results folder; everything else there is an output. */
 const HARNESS_FILES = new Set(['result.json', 'unity.log', 'console.log', 'owner.json', 'boss-watch.json', ...STARTUP_HANG_FILES]);
 /** In a run's results folder: the Boss notice still owed for the card the run's worker blocked on it. Written when the
@@ -311,71 +316,6 @@ export function playModeRefusal(args: string[] | undefined, projectReal: string)
   return `PlayMode -runTests hangs silently on ${TEST_FRAMEWORK} ${version} (needs 1.4 or later); run PlayMode tests as an executeMethod harness instead, e.g. {"executeMethod":"PresentBoxPlayTests.Run","args":["-quit"]}`;
 }
 
-const DEFAULT_TEST_RESULTS = 'test-results.xml';
-const NO_TESTS_REASON = 'no tests ran: the -testFilter matched nothing (NUnit wants namespace-qualified names, not bare class names)';
-
-/** The -testResults file a -runTests run writes: the one buildUnityArgs pinned into the
- *  results folder, else the default name the broker adds. */
-function testResultsPath(args: string[], resultsDir: string): string {
-  const i = args.indexOf('-testResults');
-  return i >= 0 && args[i + 1] ? args[i + 1] : join(resultsDir, DEFAULT_TEST_RESULTS);
-}
-
-/** Why a -runTests run did not run any test, or null. A filter that matches nothing exits
- *  0 with no results.xml (or total="0"), which must not read as green. */
-export function testRunProblem(args: string[] | undefined, resultsDir: string): string | null {
-  if (!args || !args.includes('-runTests')) return null;
-  let xml: string;
-  try { xml = disk.readFileSync(testResultsPath(args, resultsDir), 'utf8'); } catch { return `${NO_TESTS_REASON}; no results.xml was written`; }
-  const m = /<test-run\b[^>]*\btotal="(\d+)"/.exec(xml);
-  if (!m) return `${NO_TESTS_REASON}; results.xml has no <test-run total>`;
-  return Number(m[1]) === 0 ? `${NO_TESTS_REASON}; results.xml total is 0` : null;
-}
-
-/** The line Unity writes once a -runTests run has finished and some test failed. A log with it
- *  ran its tests to the end, so its failure is the tests', not an environment cause. */
-const TESTS_FAILED_LINE = /^Test run completed\. Exiting with code 2 \(Failed\)\./m;
-
-function unescapeXml(s: string): string {
-  return s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-}
-
-/** The first failing test in a results XML as "<fullname>: <first message line>", or null. */
-function firstFailure(xml: string): string | null {
-  const starts = [...xml.matchAll(/<test-case\b([^>]*)>/g)];
-  for (let i = 0; i < starts.length; i++) {
-    const attrs = starts[i][1];
-    if (!/\bresult="Failed"/.test(attrs)) continue;
-    const name = /\bfullname="([^"]*)"/.exec(attrs)?.[1] ?? /\bname="([^"]*)"/.exec(attrs)?.[1] ?? '?';
-    const end = i + 1 < starts.length ? starts[i + 1].index ?? xml.length : xml.length;
-    const body = xml.slice(starts[i].index ?? 0, end);
-    const msg = /<message><!\[CDATA\[([\s\S]*?)\]\]>/.exec(body)?.[1].trim().split('\n')[0].trim() ?? '';
-    const text = unescapeXml(msg).slice(0, 160);
-    return text ? `${unescapeXml(name)}: ${text}` : unescapeXml(name);
-  }
-  return null;
-}
-
-/** The reason for a -runTests run whose tests failed: the counts from its results XML and the
- *  first failure. Null when there is no results XML with a failed count to name. */
-export function testFailureReason(args: string[] | undefined, resultsDir: string): string | null {
-  if (!args || !args.includes('-runTests')) return null;
-  let xml: string;
-  try { xml = disk.readFileSync(testResultsPath(args, resultsDir), 'utf8'); } catch { return null; }
-  const run = /<test-run\b([^>]*)>/.exec(xml);
-  if (!run) return null;
-  const count = (key: string): number | null => {
-    const m = new RegExp(`\\b${key}="(\\d+)"`).exec(run[1]);
-    return m ? Number(m[1]) : null;
-  };
-  const total = count('total');
-  const failed = count('failed');
-  if (total === null || failed === null || failed === 0) return null;
-  const passed = count('passed') ?? 0;
-  const skipped = count('skipped') ?? 0;
-  const first = firstFailure(xml);
-  return `tests failed: ${failed} of ${total} (${passed} passed, ${skipped} skipped)${first ? `; first: ${first}` : ''}`;
-}
 
 /** The end of unity.log that the cause classifier reads: the fatal lines are near the end. */
 const UNITY_LOG_TAIL_BYTES = 512 * 1024;
@@ -733,6 +673,10 @@ export interface BrokerDeps extends SharedLibraryBrokerDeps {
   earlyoomJournal?(sinceMs: number): Promise<string>;
   /** Raw /proc/meminfo text; defaults to the real file. May throw. */
   readMeminfo?(): string;
+  /** The Unity pids of a run's process groups (test seam; defaults to reading /proc). */
+  unityPids?(roots: number[]): number[] | null;
+  /** The running earlyoom's argv (test seam; defaults to reading /proc). */
+  earlyoomArgs?(): string[] | null;
   /** The cgroup and /proc files about memory; defaults to the real ones. May throw. */
   cgroupIo?: CgroupIo;
   /** The Boss, who is never sent a memory-limit notice. */
@@ -824,8 +768,7 @@ const requestId = (filePath: string): string =>
 export class UnityBroker {
   /** Real project path → the run holding it. One broker run per project. */
   private readonly running = new Map<string, string>();
-  /** Real gitignored-asset source path → the run whose art layer reads it. */
-  private readonly runningAssetSources = new Map<string, string>();
+  private readonly artSources = new ArtSourceHolds(this.running, (project) => projectBusyReason(project, this.unityProcesses()));
   /** The same runs with start and timeout, for the standup. */
   private readonly runInfo = new Map<string, { id: string; agentId: string; startedMs: number; timeoutSec: number; clock?: RunClock }>();
   /** Stops the spawned Unity of a project's run in flight, by project path. */
@@ -845,6 +788,7 @@ export class UnityBroker {
     settings: () => this.deps.memorySettings?.(),
     availableGb: () => this.memAvailableGb(),
     reserveGb: () => nonNegativeNumber(this.deps.minMemAvailableGb?.(), UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT),
+    guardGb: () => earlyoomGuardGb((this.deps.earlyoomArgs ?? readEarlyoomArgs)(), this.meminfo()),
     root: () => this.deps.hiveRoot(),
     disk: () => disk,
     log: (row) => this.deps.log(row),
@@ -865,6 +809,8 @@ export class UnityBroker {
     },
     clearCooldown: (agentId) => { this.lastStart.delete(agentId); }
   });
+  private readonly earlyoomRetries = new EarlyoomRetries();
+  private readonly runPids = new UnityRunPids((roots) => (this.deps.unityPids ?? unityPidsUnder)(roots));
   private readonly repeat = new UnityRepeat({
     root: () => this.deps.hiveRoot(), disk: () => disk, now: () => this.now(), load: () => this.deps.machineLoad?.() ?? null,
     codeState: () => this.deps.codeState?.bind(this.deps), limit: () => this.deps.repeatFailureLimit?.(), overloadAt: () => this.deps.overloadLoadPerCore?.(),
@@ -943,6 +889,7 @@ export class UnityBroker {
     this.ticking = true;
     try {
       this.memory.sample();
+      this.runPids.sample();
       this.noticeStillBlocked();
       const root = this.deps.hiveRoot();
       if (!root) return;
@@ -955,8 +902,8 @@ export class UnityBroker {
         const orphaned = this.reapOrphans(root);
         // Before any result is written, so each can name the art its run changed.
         if (this.art.hasLeftovers()) await this.recoverArt(orphaned);
-        for (const id of ids) this.recoverInterrupted(root, id, orphaned);
-        this.recoverInterruptedPreflight(root, orphaned);
+        for (const id of ids) await this.recoverInterrupted(root, id, orphaned);
+        await this.recoverInterruptedPreflight(root, orphaned);
         this.finishUnrecordedOrphans(root, orphaned);
         this.mailUnclaimedArt();
       }
@@ -1116,7 +1063,8 @@ export class UnityBroker {
     const planned = this.mounts.plan(filePath, project.value, env.value);
     if (!planned.ok) return reject(planned.reason);
     const { mounts: assetMounts, copies: assetCopies, filling: assetFilling, source: assetSource } = planned.value;
-    const sourceBusy = this.waitOn(filePath, () => this.assetSourceBusyReason(project.value, assetSource));
+    const sourceBusy = this.waitOn(filePath, () => this.artSources.busyReason(project.value, assetSource) ?? this.artSources.wantedReason(assetSource));
+    this.artSources.noteWait(filePath, project.value);
     if (sourceBusy) return Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, sourceBusy));
     clearStaleUnityLock(project.value, this.unityProcesses());
     const busy = projectBusyReason(project.value, this.unityProcesses());
@@ -1159,7 +1107,7 @@ export class UnityBroker {
     this.memory.start(`${agentId}/${reqId}`, memoryPlan, filePath);
     if (capture) this.captures.started(filePath, `${agentId}/${reqId}`, resultsDir, capture.facts);
     this.heavy.note(`${agentId}/${reqId}`, req.executeMethod, req.args);
-    if (assetSource) this.runningAssetSources.set(assetSource, `${agentId}/${reqId}`);
+    if (assetSource) this.artSources.started(project.value, assetSource);
     this.lastStart.set(agentId, this.now());
     this.deferNotified.delete(filePath);
     const releaseLocks = (): void => {
@@ -1167,7 +1115,7 @@ export class UnityBroker {
       this.withdrawn.delete(`${agentId}/${reqId}`);
       this.gateStops.ended(`${agentId}/${reqId}`);
       this.running.delete(project.value);
-      if (assetSource) this.runningAssetSources.delete(assetSource);
+      this.artSources.ended(project.value);
     };
     // Anything that throws between here and run() must release the project, or every
     // later request for it is deferred until the app restarts (a full disk did this).
@@ -1252,21 +1200,21 @@ export class UnityBroker {
         return this.run(bwrap, project.value, resultsDir, command, env.value, timeoutSec, runLimitSecFor(this.deps.runLimitMinutes?.(), timeoutSec, false), art?.value, limit, layer);
       })
       .then(async (r) => {
+        // Settled here, once: settle() hands the changed art over only on its first call, and a requeue below moves resultsDir.
+        const handover = await this.art.settle(resultsDir);
         // Only a run that ended as the gate's own cancel goes back; one that ended by itself reports as usual.
         if (this.gateStops.isStopping(`${agentId}/${reqId}`) && r.reason === GATE_STOP_CANCEL) {
-          await this.art.settle(resultsDir);
           const back = this.gateStops.requeue(agentId, reqId, filePath, claimed, () => this.captures.finished(resultsDir, false, []));
           return 'deferred' in back ? { status: 'deferred' as const, reason: back.deferred }
-            : this.finish(agentId, reqId, claimed, resultsDir, agentDir, { ...r, ok: false, reason: back.refused, logPath: join(resultsDir, 'unity.log'), outputs: [] });
+            : this.finish(agentId, reqId, claimed, resultsDir, agentDir, { ...r, ...handover, ok: false, reason: back.refused, logPath: join(resultsDir, 'unity.log'), outputs: [] });
         }
         let problem = r.ok ? testRunProblem(args.value, resultsDir) : null;
-        const ranTests = !!args.value?.includes('-runTests');
-        const notOurKill = /^(timed out|stalled|hung after work|hung on a repeated log line|could not start|bwrap failed|ran out of its memory|refused: )/.test(r.reason ?? '');
-        if (ranTests && (!r.ok || problem) && !notOurKill && this.deps.earlyoomJournal) {
-          try {
-            const line = earlyoomKillLine(await this.deps.earlyoomJournal(runStartMs));
-            if (line) problem = earlyoomReason(line);
-          } catch { /* no journal access: keep the plain reason */ }
+        const notOurKill = NOT_OUR_KILL.test(r.reason ?? '');
+        const killed = !r.ok || problem ? await this.earlyoomEnd(r, runStartMs, logPath) : null;
+        if (killed) {
+          const back = this.retryAfterEarlyoom(agentId, reqId, claimed, resultsDir, () => this.captures.finished(resultsDir, false, []));
+          if (back) return { status: 'deferred' as const, reason: back };
+          problem = killed;
         }
         // A failed run names the cause its own log shows, in place of "exited with code N".
         let environment = false;
@@ -1281,7 +1229,7 @@ export class UnityBroker {
         if (limit?.fired && r.reason?.startsWith('timed out')) r.reason += limit.note;
         if (r.ok && !problem && !r.reason) this.history.record(kind, r.durationSec);
         return this.finish(agentId, reqId, claimed, resultsDir, agentDir,
-          { ...r, ...(await this.art.settle(resultsDir)), ...(problem ? { ok: false, reason: problem } : {}), ...(environment ? { environment } : {}), logPath: r.reason?.startsWith(REPEAT_REFUSAL_PREFIX) ? null : logPath, outputs: [] });
+          { ...r, ...handover, ...(problem ? { ok: false, reason: problem } : {}), ...(environment ? { environment } : {}), logPath: r.reason?.startsWith(REPEAT_REFUSAL_PREFIX) ? null : logPath, outputs: [] });
       })
       .finally(() => {
         // The run's pids mean nothing outside its namespace; leave none for the user's editor.
@@ -1346,7 +1294,8 @@ export class UnityBroker {
     const planned = this.mounts.plan(filePath, projectReal, env.value);
     if (!planned.ok) return reject(planned.reason);
     const { mounts: assetMounts, copies: assetCopies, filling: assetFilling, source: assetSource } = planned.value;
-    const sourceBusy = this.waitOn(filePath, () => this.assetSourceBusyReason(projectReal, assetSource));
+    const sourceBusy = this.waitOn(filePath, () => this.artSources.busyReason(projectReal, assetSource));
+    this.artSources.noteWait(filePath, projectReal);
     if (sourceBusy) return Promise.resolve({ status: 'deferred', reason: sourceBusy });
     clearStaleUnityLock(projectReal, this.unityProcesses());
     const busy = projectBusyReason(projectReal, this.unityProcesses());
@@ -1372,11 +1321,11 @@ export class UnityBroker {
     const memoryPlan = this.memory.plan(projectReal, method.value, args.value, this.heavy.isHeavy(req.executeMethod, req.args));
     this.memory.start(`unity-preflight/${reqId}`, memoryPlan, filePath);
     this.heavy.note(`unity-preflight/${reqId}`, req.executeMethod, req.args);
-    if (assetSource) this.runningAssetSources.set(assetSource, `unity-preflight/${reqId}`);
+    if (assetSource) this.artSources.started(projectReal, assetSource);
     const releaseLocks = (): void => {
       this.memory.drop(`unity-preflight/${reqId}`);
       this.running.delete(projectReal); this.withdrawn.delete(`unity-preflight/${reqId}`);
-      if (assetSource) this.runningAssetSources.delete(assetSource);
+      this.artSources.ended(projectReal);
     };
     const timeoutSec = clampTimeoutSec(req.timeoutSec);
     const startedMs = this.now();
@@ -1433,8 +1382,16 @@ export class UnityBroker {
         if (this.art.has(resultsDir)) await this.art.settle(resultsDir);
         let problem: string | null = null;
         let environment = false;
-        const notOurKill = /^(timed out|stalled|hung after work|hung on a repeated log line|cancelled|could not start|bwrap failed|ran out of its memory)/.test(r.reason ?? '');
-        if (!r.ok && !notOurKill) {
+        const killed = r.ok ? null : await this.earlyoomEnd(r, startedMs, logPath);
+        if (killed) {
+          const back = this.retryAfterEarlyoom('unity-preflight', reqId, claimed, resultsDir);
+          if (back) {
+            this.gateHold.gateRunEnded();
+            return { status: 'deferred' as const, reason: back };
+          }
+          problem = killed;
+        }
+        if (!killed && !r.ok && !NOT_OUR_KILL.test(r.reason ?? '')) {
           const tail = readLogTail(logPath);
           const cause = unityLogProblem(tail, r.exitCode);
           if (cause) { problem = cause.reason; environment = cause.environment; }
@@ -1469,23 +1426,6 @@ export class UnityBroker {
   activeRuns(): Array<{ id: string; agentId: string; startedMs: number; ageSec: number; timeoutSec: number }> {
     return [...this.runInfo.values()].map((r) => ({ id: r.id, agentId: r.agentId, startedMs: r.startedMs, ageSec: Math.round((this.now() - r.startedMs) / 1000),
       timeoutSec: r.clock ? Math.round((r.clock.endsAtMs() - r.clock.startedMs) / 1000) : r.timeoutSec }));
-  }
-
-  /** Why this run must wait for another run sharing the same gitignored-asset source,
-   *  or null. Serializes clone<->clone on the same source and clone<->main checkout in both directions,
-   *  and waits while a Unity outside the broker has the source open. */
-  private assetSourceBusyReason(projectReal: string, assetSourceReal: string | null): string | null {
-    const onProject = this.runningAssetSources.get(projectReal);
-    if (onProject) return `broker run ${onProject} mounts gitignored assets from ${projectReal}`;
-    if (!assetSourceReal) return null;
-    const onSource = this.runningAssetSources.get(assetSourceReal);
-    if (onSource) return `broker run ${onSource} holds gitignored asset source ${assetSourceReal}`;
-    const directOnSource = this.running.get(assetSourceReal);
-    if (directOnSource) return `broker run ${directOnSource} holds ${assetSourceReal}`;
-    // The run reads the source's files in place, so an editor open on it (Lime's own) would change them under the run.
-    const editor = projectBusyReason(assetSourceReal, this.unityProcesses());
-    if (editor) return `gitignored asset source ${assetSourceReal} is in use: ${editor}`;
-    return null;
   }
 
   /** Why the shared WebGL Library is not free, or null. */
@@ -1617,8 +1557,22 @@ export class UnityBroker {
     }
   }
 
+  private earlyoomEnd(r: { exitCode: number | null; reason?: string | null }, startedMs: number, logPath: string): Promise<string | null> {
+    return earlyoomBlame(r, startedMs, dirname(logPath), this.deps.earlyoomJournal?.bind(this.deps), () => TESTS_FAILED_LINE.test(readLogTail(logPath)));
+  }
+
+  /** Requeues a run earlyoom killed, once; returns the deferral reason, or null to report the kill. */
+  private retryAfterEarlyoom(agentId: string, reqId: string, claimed: string, resultsDir: string, dropResults?: () => void): string | null {
+    if (!this.earlyoomRetries.requeue(`${agentId}/${reqId}`, claimed, resultsDir)) return null;
+    dropResults?.();
+    this.memory.forget(queuedPathOf(claimed));
+    // The requester's cooldown would hold back a run it did not choose to repeat.
+    if (agentId !== 'unity-preflight') this.lastStart.delete(agentId);
+    return announceEarlyoomRetry(this.deps, agentId, reqId);
+  }
+
   /** Holds a start while the machine is short of memory. */
-  private memoryBusyReason(): string | null {
+  memoryBusyReason(): string | null {
     return memoryShortageReason({
       minGb: nonNegativeNumber(this.deps.minMemAvailableGb?.(), UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT),
       maxPsi: nonNegativeNumber(this.deps.maxMemPressureAvg10?.(), UNITY_MAX_MEM_PSI_AVG10_DEFAULT),
@@ -1629,8 +1583,11 @@ export class UnityBroker {
   }
 
   private memAvailableGb(): number | null {
-    const text = this.deps.readMeminfo ?? (() => disk.readFileSync('/proc/meminfo', 'utf8'));
-    return readSignal('MemAvailable', () => parseMemAvailableGb(text()), (message) => this.deps.log({ kind: 'unity-broker-warn', message }));
+    return readSignal('MemAvailable', () => parseMemAvailableGb(this.meminfo()), (message) => this.deps.log({ kind: 'unity-broker-warn', message }));
+  }
+
+  private meminfo(): string {
+    return this.deps.readMeminfo?.() ?? disk.readFileSync('/proc/meminfo', 'utf8');
   }
 
   /** Defers a request and tells its agent once per request file, not on every tick. */
@@ -1756,6 +1713,7 @@ export class UnityBroker {
       unshareNet: this.deps.unshareNet ?? true,
       ...audioMounts(env.XDG_RUNTIME_DIR),
       overlays,
+      hiddenDirs: hiddenHomeDirs(home),
       command
     });
     const inner = withOverlays([...(layer ? [layerOverlay(layer)] : []), ...(art?.overlays ?? [])], bwrap, argv);
@@ -1780,7 +1738,7 @@ export class UnityBroker {
         updateRunOwner(resultsDir, { scopeUnit: unitName });
         this.memory.attach(this.running.get(project) ?? '', unitName);
       }
-      if (child.pid) onSpawn?.(child.pid);
+      if (child.pid) { onSpawn?.(child.pid); this.runPids.watch(resultsDir, [child.pid]); }
       const killGroup = (sig: NodeJS.Signals): void => {
         try { if (child.pid) io.killGroup(child.pid, sig); } catch { /* already gone */ }
       };
@@ -1902,6 +1860,7 @@ export class UnityBroker {
     agentDir: string, result: UnityResult, detail?: string
   ): HandleOutcome {
     this.gateStops.reported(`${agentId}/${reqId}`);
+    this.earlyoomRetries.reported(`${agentId}/${reqId}`);
     this.memory.forget(join(agentDir, 'unity-requests', basename(requestPath)));
     const dir = resultsDir ?? this.freshResultsDir(this.resultsBase(agentDir, agentId), reqId);
     disk.mkdirSync(dir, { recursive: true });
@@ -2073,6 +2032,7 @@ export class UnityBroker {
     preflightDir: string, result: UnityResult
   ): HandleOutcome {
     this.memory.forget(join(preflightDir, 'requests', basename(requestPath)));
+    this.earlyoomRetries.reported(`unity-preflight/${reqId}`);
     const dir = resultsDir ?? this.freshResultsDir(join(preflightDir, 'results'), reqId);
     disk.mkdirSync(dir, { recursive: true });
     result.outputs = listOutputs(dir);
@@ -2152,8 +2112,22 @@ export class UnityBroker {
     }
   }
 
+  /** For a run that ended while no Camp was watching: what its log says, and whether the guard's journal says it was killed. */
+  private async endedUnwatched(owner: RunOwnerInfo | null, claimed: string, dir: string) {
+    const logPath = join(dir, 'unity.log');
+    const tail = owner ? readLogTail(logPath) : '';
+    let exit: ReturnType<typeof adoptedExitResult> | null = null;
+    if (owner && unityLogExitCode(tail) !== null) {
+      const req = readJsonOrNull(claimed) as { args?: unknown } | null;
+      const args = Array.isArray(req?.args) ? req.args.filter((a): a is string => typeof a === 'string') : undefined;
+      exit = adoptedExitResult(tail, args, dir);
+    }
+    const killed = owner && !exit?.ok ? await this.earlyoomEnd(exit ?? { exitCode: null }, owner.startedMs, logPath) : null;
+    return { exit, killed };
+  }
+
   /** A preflight request still in .running when the harness starts belonged to a run that died with the previous process. */
-  private recoverInterruptedPreflight(root: string, orphaned: Map<string, OrphanRun> = new Map()): void {
+  private async recoverInterruptedPreflight(root: string, orphaned: Map<string, OrphanRun> = new Map()): Promise<void> {
     const preflightDir = join(root, 'unity-preflight');
     const runningDir = join(preflightDir, 'requests', '.running');
     let files: string[] = [];
@@ -2169,18 +2143,18 @@ export class UnityBroker {
       if (!existing) removeLeftMounts(dir);
       const logPath = disk.existsSync(join(dir, 'unity.log')) ? join(dir, 'unity.log') : null;
       const owner = !reaped && !existing ? adoptableOwner(readJsonOrNull(join(dir, 'owner.json'))) : null;
-      const tail = owner && logPath ? readLogTail(logPath) : '';
-      if (owner && unityLogExitCode(tail) !== null) {
+      const { exit, killed } = await this.endedUnwatched(owner, join(runningDir, f), dir);
+      // A gate request of an ended Camp has no reader left, so queuing it again would only replace its reason.
+      if (killed && !gateRequestAbandoned(reqId) && this.retryAfterEarlyoom('unity-preflight', reqId, join(runningDir, f), dir)) continue;
+      if (exit) {
         // It ended between the old Camp's exit and this boot: its log still has the real result.
-        const req = readJsonOrNull(join(runningDir, f)) as { args?: unknown } | null;
-        const args = Array.isArray(req?.args) ? req.args.filter((a): a is string => typeof a === 'string') : undefined;
         this.finishPreflight(reqId, join(runningDir, f), dir, preflightDir, {
-          ...adoptedExitResult(tail, args, dir), adopted: true, durationSec: 0, logPath, outputs: []
+          ...exit, ...(killed ? { reason: killed } : {}), adopted: true, durationSec: 0, logPath, outputs: []
         });
         continue;
       }
       this.finishPreflight(reqId, join(runningDir, f), existing ? this.freshResultsDir(resultsBase, reqId) : dir, preflightDir, {
-        ok: false, exitCode: null, reason: reaped ? ORPHAN_REASON : 'Camp restarted while this run was in flight; resubmit',
+        ok: false, exitCode: null, reason: killed ?? (reaped ? ORPHAN_REASON : 'Camp restarted while this run was in flight; resubmit'),
         durationSec: 0, logPath: disk.existsSync(join(dir, 'unity.log')) ? join(dir, 'unity.log') : null, outputs: []
       });
     }
@@ -2210,9 +2184,10 @@ export class UnityBroker {
     });
     this.adopted.set(id, { ...o, ...run, ...extra, agentDir, requestPath, ...(args ? { args } : {}), stopping: null, loop: new LogLoopWatch(join(o.resultsDir, 'unity.log')), hardKillAtMs: null, clock, stopNote: null });
     this.running.set(run.project, id);
+    this.runPids.watch(o.resultsDir, runGroups(o));
     // A mount binds <source>/x onto <project>/x, so any one of them gives the source the run holds.
     const mount = extra.mounts?.[0];
-    if (mount) this.runningAssetSources.set(realAssetSource(resolve(mount.src, relative(mount.dst, run.project))), id);
+    if (mount) this.artSources.started(run.project, realAssetSource(resolve(mount.src, relative(mount.dst, run.project))));
     this.runInfo.set(run.project, { id, agentId: o.agentId, startedMs: run.startedMs, timeoutSec: run.timeoutSec, clock });
     this.restoreMemory(id, readJsonOrNull(join(o.resultsDir, 'owner.json')));
     this.deps.log({ kind: 'unity-run-adopted', agentId: o.agentId, reqId: o.reqId, pgid: o.pgid, project: run.project });
@@ -2263,9 +2238,11 @@ export class UnityBroker {
         continue;
       }
       const art = this.art.has(run.resultsDir) ? await this.art.settle(run.resultsDir) : {};
+      // The run stays adopted until the journal has answered, so its project is held meanwhile.
+      const killed = run.stopping ? null : await this.earlyoomEndAdopted(run);
       this.adopted.delete(id);
       try {
-        this.finishAdopted(run, now, art);
+        this.finishAdopted(run, now, art, killed);
       } catch (e) {
         console.error('[unity] adopted run result failed:', e);
       } finally {
@@ -2276,14 +2253,20 @@ export class UnityBroker {
         clearStaleUnityLock(run.project, this.unityProcesses());
         this.returnHeldWebLibrary(run.project);
         this.running.delete(run.project);
-        for (const [source, holder] of this.runningAssetSources) if (holder === id) this.runningAssetSources.delete(source);
+        this.artSources.ended(run.project);
         this.runInfo.delete(run.project);
         dropLoadScan(join(run.resultsDir, 'unity.log'));
       }
     }
   }
 
-  private finishAdopted(run: AdoptedRun, nowMs: number, art: ArtHandover): void {
+  private earlyoomEndAdopted(run: AdoptedRun): Promise<string | null> {
+    const logPath = join(run.resultsDir, 'unity.log');
+    const r = adoptedExitResult(readLogTail(logPath), run.args, run.resultsDir);
+    return r.ok ? Promise.resolve(null) : this.earlyoomEnd(r, run.startedMs, logPath);
+  }
+
+  private finishAdopted(run: AdoptedRun, nowMs: number, art: ArtHandover, killed: string | null): void {
     const logPath = join(run.resultsDir, 'unity.log');
     const tail = readLogTail(logPath);
     const durationSec = Math.round((nowMs - run.startedMs) / 100) / 10;
@@ -2307,6 +2290,13 @@ export class UnityBroker {
     }
     const { oomReason, ...peaks } = this.memory.end(`${run.agentId}/${run.reqId}`, { ok: result.ok, code: result.exitCode, ourKill: !!run.stopping });
     run.clock.follow(nowMs);
+    if (killed) {
+      if (this.retryAfterEarlyoom(run.agentId, run.reqId, run.requestPath, run.resultsDir)) {
+        if (run.agentId === 'unity-preflight') this.gateHold.gateRunEnded();
+        return;
+      }
+      result = { ...result, reason: killed + ADOPTED_SUFFIX };
+    }
     const full = { ...result, ...peaks, ...run.clock.facts(nowMs), ...(run.stopNote ? { ranOut: run.stopNote.ranOut } : {}), ...(oomReason ? { reason: oomReason + ADOPTED_SUFFIX } : {}), adopted: true, logPath: disk.existsSync(logPath) ? logPath : null, outputs: [], ...art };
     if (run.agentId === 'unity-preflight') { this.gateHold.gateRunEnded(); this.finishPreflight(run.reqId, run.requestPath, run.resultsDir, run.agentDir, full); }
     else this.finish(run.agentId, run.reqId, run.requestPath, run.resultsDir, run.agentDir, full);
@@ -2314,7 +2304,7 @@ export class UnityBroker {
 
   /** A request still in .running when the harness starts whose run this broker did not adopt: it was
    *  reaped as an orphan, or it ended while no Camp was running (then unity.log holds its exit code). */
-  private recoverInterrupted(root: string, agentId: string, orphaned: Map<string, OrphanRun> = new Map()): void {
+  private async recoverInterrupted(root: string, agentId: string, orphaned: Map<string, OrphanRun> = new Map()): Promise<void> {
     const runningDir = join(root, 'agents', agentId, 'unity-requests', '.running');
     let files: string[] = [];
     try { files = disk.readdirSync(runningDir).filter((f) => f.endsWith('.json')); } catch { return; }
@@ -2330,18 +2320,17 @@ export class UnityBroker {
       if (!existing) removeLeftMounts(dir);
       const logPath = disk.existsSync(join(dir, 'unity.log')) ? join(dir, 'unity.log') : null;
       const owner = !reaped && !existing ? adoptableOwner(readJsonOrNull(join(dir, 'owner.json'))) : null;
-      const tail = owner && logPath ? readLogTail(logPath) : '';
-      if (owner && unityLogExitCode(tail) !== null) {
+      const { exit, killed } = await this.endedUnwatched(owner, join(runningDir, f), dir);
+      if (killed && this.retryAfterEarlyoom(agentId, reqId, join(runningDir, f), dir)) continue;
+      if (exit) {
         // It ended between the old Camp's exit and this boot: its log still has the real result.
-        const req = readJsonOrNull(join(runningDir, f)) as { args?: unknown } | null;
-        const args = Array.isArray(req?.args) ? req.args.filter((a): a is string => typeof a === 'string') : undefined;
         this.finish(agentId, reqId, join(runningDir, f), dir, agentDir, {
-          ...adoptedExitResult(tail, args, dir), adopted: true, durationSec: 0, logPath, outputs: [], ...this.art.recoveredFor(`${agentId}/${reqId}`, dir)
+          ...exit, ...(killed ? { reason: killed } : {}), adopted: true, durationSec: 0, logPath, outputs: [], ...this.art.recoveredFor(`${agentId}/${reqId}`, dir)
         });
         continue;
       }
       this.finish(agentId, reqId, join(runningDir, f), existing ? this.freshResultsDir(resultsBase, reqId) : dir, agentDir, {
-        ok: false, exitCode: null, reason: reaped ? ORPHAN_REASON : 'Camp restarted while this run was in flight; resubmit',
+        ok: false, exitCode: null, reason: killed ?? (reaped ? ORPHAN_REASON : 'Camp restarted while this run was in flight; resubmit'),
         durationSec: 0, logPath, outputs: [], ...this.art.recoveredFor(`${agentId}/${reqId}`, dir)
       });
     }

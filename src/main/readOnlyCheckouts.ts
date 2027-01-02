@@ -2,7 +2,7 @@
 // session on it started, so finish_card counts only what changed since. The harness records it at the spawn and the
 // worker's finish_card compares against it, both through the functions here.
 
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { lstat, readFile, readlink } from 'node:fs/promises';

@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { CAMP_TEMP_PREFIX, campTempDir, isOrphan, processCwds } from './campTempDir';
 import { removeTreeSync } from './removeTree';
 import { cardBaseAsync } from './cardRange';

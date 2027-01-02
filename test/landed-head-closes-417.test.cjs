@@ -248,3 +248,41 @@ test('a hold on the second branch stays held', async (t) => {
   f.hive.holdForBoss('bulbasaur', 'god', f.initial, 'not merged', 'the merge was refused');
   assertOpen(f, 'the held branch is not on the target');
 });
+
+const OWED = { question: 'Which roof colour?', options: ['red', 'blue'], at: CREATED_AT };
+const owedCard = (extra = {}) => ({
+  id: CARD, title: 'landed owed card', assignee: 'bulbasaur', status: 'todo', project: 'HoHo', branch: BRANCH, dependsOn: [],
+  createdAt: CREATED_AT, steps: [{ title: 'work', kind: 'code' }], tokens: TOKENS, owedQuestion: OWED, ...extra
+});
+
+test('a landed owed-question card held by closeIfLanded stops holdForBoss, pre-merge review and reviewSendBack', async (t) => {
+  // holdForBoss: must not fall through to blocked->todo (which clears askHold), review routing or a hand-merge mail.
+  const fHold = await floor(t, 'ancestor', owedCard({ status: 'blocked' }));
+  fHold.hive.holdForBoss('bulbasaur', 'god', { repo: fHold.repo, branch: BRANCH, head: fHold.tip, target: TARGET, cardId: CARD }, 'not merged', 'the merge was refused');
+  assert.equal(fHold.cardNow().status, 'blocked', 'holdForBoss does not patch blocked to todo');
+  assert.equal(fHold.cardNow().askHold, true, 'askHold stays set on holdForBoss');
+  assert.equal(fHold.cardNow().review?.merged?.head, fHold.tip);
+  assert.equal(fHold.cardNow().review?.by, undefined, 'holdForBoss does not route to a reviewer');
+  assert.equal(fHold.hive.logTail(500).filter((r) => r.kind === 'landed-close-held' && r.id === CARD).length, 1);
+  assert.equal(fHold.hive.logTail(500).filter((r) => r.kind === 'auto-merge-held' && r.id === CARD).length, 0);
+
+  // runPreMergeReviewAndFinish: must not run merge review on an already-landed owed-question card.
+  const fPre = await floor(t, 'ancestor', owedCard());
+  await fPre.preMerge();
+  await fPre.hive.flushWrites();
+  assert.equal(fPre.reviews(), 0, 'no merge review ran on landed owed-question card');
+  assert.notEqual(fPre.cardNow().status, 'done');
+  assert.equal(fPre.cardNow().askHold, true);
+  assert.equal(fPre.cardNow().review?.merged?.head, fPre.tip);
+  assert.equal(fPre.hive.logTail(500).filter((r) => r.kind === 'landed-close-held' && r.id === CARD).length, 1);
+
+  // reviewSendBack: must not increment reviewSendBacks or rework an already-landed owed-question card.
+  const fSb = await floor(t, 'ancestor', owedCard());
+  fSb.sendBack();
+  assert.notEqual(fSb.cardNow().status, 'done');
+  assert.equal(fSb.cardNow().askHold, true);
+  assert.equal(fSb.cardNow().reviewSendBacks, undefined, 'reviewSendBacks is not incremented');
+  assert.equal(fSb.cardNow().sentBackHead, undefined, 'card is not reworked');
+  assert.equal(fSb.cardNow().review?.merged?.head, fSb.tip);
+  assert.equal(fSb.hive.logTail(500).filter((r) => r.kind === 'landed-close-held' && r.id === CARD).length, 1);
+});

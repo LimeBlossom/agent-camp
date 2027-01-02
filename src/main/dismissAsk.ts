@@ -5,7 +5,7 @@
  * to the card. Nothing here deletes or closes anything.
  */
 import { withoutConfigDiff } from './claudeConfigApply';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { targetBranch, type HarnessFfMergeDeps } from './harnessFfMerge';

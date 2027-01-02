@@ -353,7 +353,7 @@ function poolRig(t) {
   const scope = {
     ...h.scope, turnsHeld,
     hive: {
-      root: () => '/hive', reclaimUnavailablePoolCards: () => {}, liftDirtyWaits: async () => {}, liftBranchHeldWaits: async () => {}, liftLowDiskWaits: async () => {}, settleStalePassedReviews: async () => {}, tasks: () => [card], inbox: () => [], wakingInbox: () => [], heldOff: () => false,
+      root: () => '/hive', reclaimUnavailablePoolCards: () => {}, liftDirtyWaits: async () => {}, liftBranchHeldWaits: async () => {}, sweepBranchReleases: async () => {}, liftLowDiskWaits: async () => {}, settleStalePassedReviews: async () => {}, tasks: () => [card], inbox: () => [], wakingInbox: () => [], heldOff: () => false,
       registry: () => ({ godId: 'boss', agents: { grookey: { id: 'grookey', role: 'Senior Software Developer', dormant: true } } }),
       claimPoolTask: (c, assignee) => { s.claims.push(`${c.id}->${assignee}`); return true; },
       cloneRefusalHeld: off, appendLog: (r) => s.logs.push(r.kind)

@@ -3,7 +3,7 @@
  */
 import { type AgentMcp, cleanAgentMcp, enabledAgentMcp } from '../shared/agentMcp';
 import { CARD_NEEDS, type CardNeed, cardNeedsOf } from '../shared/cardNeeds';
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 import { dirname, join } from 'node:path';
 import { existsSync, mkdirSync } from 'node:fs';
 import { cleanExtraDirs, extraDirsOf } from '../shared/workspace';

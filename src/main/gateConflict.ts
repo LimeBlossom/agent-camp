@@ -7,7 +7,7 @@
  * parsed {ok: true} verdict is a failure, and the caller falls back to sending the card back. The worker's own checkout and ref
  * are never touched; the result has the shape of a scratch rebase (candidate + rebasedFrom).
  */
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';

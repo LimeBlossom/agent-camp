@@ -16,6 +16,7 @@
  * Nothing here imports electron: the URL/artifact/script logic is all pure, so it
  * is testable without booting an app.
  */
+import { execFileSync } from './childProcess';
 
 /** Lowest Node major we consider usable. Below this we offer the upgrade; at or
  *  above it we leave the user's own install completely alone — an existing,
@@ -55,9 +56,7 @@ export function nodeIsUsable(version: string | null | undefined): boolean {
 type VersionProbe = (nodePath: string) => string;
 
 const execNodeVersion: VersionProbe = (nodePath) =>
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  require('node:child_process')
-    .execFileSync(nodePath, ['--version'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+  execFileSync(nodePath, ['--version'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
 
 /** `node --version` from the binary the user's PATH actually resolves (see
  *  pty.commandPath). Null when node is absent or the probe fails at all — both

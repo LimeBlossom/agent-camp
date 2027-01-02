@@ -1,7 +1,7 @@
 // Card 615: where a bug came from. A fix card records the commits that may have introduced it, each mapped through the
 // merge links (card.merges) to the card, agent, model and step kind behind it; the root cause step confirms one.
 // Record and report only: nothing here blocks or delays a fix card, and no prompt shows an agent who wrote what.
-import { execFileSync } from 'node:child_process';
+import { execFileSync } from './childProcess';
 import { mergesOf } from './reviewVerdicts';
 
 /** The root cause step's title (designReview.ts re-exports it). */

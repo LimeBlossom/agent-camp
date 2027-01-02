@@ -31,7 +31,8 @@ export function verdictsLanded(this: HiveManager, id: string): void {
   const replayed = !!card.reviewPassed && card.replayedHead === card.reviewPassed.head;
   const verdict = replayed ? this.closeVerdictOf(card) : undefined;
   const waitsOnLime = verdict?.close === false && verdict.who === 'lime';
-  const outcome = replayed && !waitsOnLime && this.closeReplayedReviewDone(id, last.sha, last.target, true) ? 'closed' : this.closeAfterMerge('harness', (this.cardRecord(id) as HiveTask | null) ?? card, true, false);
+  const replayedOut = replayed && !waitsOnLime ? this.closeReplayedReviewDone(id, last.sha, last.target, true) : 'refused';
+  const outcome = replayedOut !== 'refused' ? replayedOut : this.closeAfterMerge('harness', (this.cardRecord(id) as HiveTask | null) ?? card, true, false);
   this.appendLog({ kind: 'verdicts-complete', id, outcome });
   // 'worker': the worker's own paperwork closes it; 'lime': an approval is pending that the Boss cannot give.
   if (outcome !== 'boss') return;

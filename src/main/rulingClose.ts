@@ -17,9 +17,12 @@ export const RULING_CLOSES_DIR = 'ruling-closes';
 type Raw = Record<string, unknown>;
 export interface RulingClose { cardId: string; answer: string; source: string; queuedAt: string }
 
+export type CloseOutcome = 'closed' | 'held' | 'refused';
+
 export interface ApplyCloseDeps {
   tasks: () => unknown;
   patchTask: (id: string, patch: Record<string, unknown>) => boolean;
+  closeTask?: (id: string, patch: Record<string, unknown>) => CloseOutcome;
   log: (entry: Record<string, unknown>) => void;
   /** A queued close that can no longer land. */
   reject: (close: RulingClose, reason: string) => void;
@@ -101,8 +104,15 @@ export function applyRulingCloses(hiveRoot: string, deps: ApplyCloseDeps): numbe
     if (open) {
       patch.humanQA = answerOpenAsks(card.humanQA as never, open as never, { a: close.answer, answeredAt: new Date().toISOString(), via: RELAY_VIA, relayedFrom: close.source }, true);
     }
-    if (!deps.patchTask(close.cardId, patch)) continue;
+    const outcome: CloseOutcome = deps.closeTask
+      ? deps.closeTask(close.cardId, patch)
+      : (deps.patchTask(close.cardId, patch) ? 'closed' : 'refused');
+    if (outcome === 'refused') continue;
     moveTo(dir, '.done', f);
+    if (outcome === 'held') {
+      deps.log({ kind: 'ruling-close-held', id: close.cardId, via: RELAY_VIA, source: close.source });
+      continue;
+    }
     deps.log({ kind: 'ruling-closed', id: close.cardId, via: RELAY_VIA, source: close.source });
     applied++;
   }

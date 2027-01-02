@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync } from './childProcess';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { PROJECTS_FILE, cleanVendorDirs } from './projects';

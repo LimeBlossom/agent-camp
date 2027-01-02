@@ -1,5 +1,5 @@
 /** Card-start exploration (card 2479): a throwaway cheap-model helper reads what the card points at and its findings go on the card. */
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn } from './childProcess';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { SHORT_CACHE_ENV } from '../shared/claudeCacheEnv';

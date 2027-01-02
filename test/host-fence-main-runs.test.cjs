@@ -160,7 +160,8 @@ test('a prompt render of a commit under review is fenced', (t) => {
   r.head = git(r.dir, 'rev-parse', 'HEAD');
   const ran = [];
   const marker = fence.fenceHost;
-  fence.fenceHost = (file, args) => { ran.push(args); return marker(file, args); };
+  // The git archive that fills the tree is fenced too, by childProcess.ts; this counts the render itself.
+  fence.fenceHost = (file, args) => { if (file === process.execPath) ran.push(args); return marker(file, args); };
   t.after(() => { fence.fenceHost = marker; });
   fs.mkdirSync(path.join(r.dir, 'node_modules'));
   renderedPromptChars(r.dir, r.head, (cwd, args) => ({ status: 0, stdout: git(cwd, ...args), stderr: '' }));

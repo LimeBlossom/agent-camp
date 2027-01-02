@@ -124,6 +124,18 @@ test('the agent is told where its changed files are', linuxOnly, async (t) => {
   assert.ok(h.notes[0].body.includes(handover(h)), h.notes[0].body);
 });
 
+test('a run earlyoom kills twice reports where the art it changed is', linuxOnly, async (t) => {
+  const line = 'Nov 23 19:31:02 devbox earlyoom[1432]: sending SIGTERM to process 88123 uid 1000 "Unity": oom_score 812';
+  const h = rig(t, { broker: { earlyoomJournal: async () => line, unityPids: () => [88123] } });
+  h.plan(BAKE, { code: 137 });
+  assert.equal((await h.run('agent')).status, 'deferred');
+  const again = await h.broker.handle('a1', path.join(h.hive, 'agents', 'a1', 'unity-requests', 'r1.json'));
+  assert.match(again.result.reason, /killed by earlyoom/);
+  assert.equal(h.result('agent').privateAssets, handover(h));
+  assert.ok(h.notes.at(-1).body.includes(handover(h)), h.notes.at(-1).body);
+  assert.deepEqual(h.result('agent').outputs.filter((f) => f.startsWith(handover(h))), []);
+});
+
 test('a merge gate run leaves the main checkout unchanged and keeps none of its changes', linuxOnly, async (t) => {
   const h = rig(t);
   h.plan(BAKE);
@@ -346,6 +358,43 @@ test("a worktree of a repo with no asset setting that holds hardlinks to main's 
   ok(await mainUnchanged(h, () => h.run('agent')));
   assert.deepEqual(handedOver(handover(h)), LINKED);
 });
+
+/** Two runs, on two checkouts, hold at the same point with each one's own write to the same file in place. */
+async function overlapApart(t, over) {
+  const h = rig(t, { ...over, maxConcurrent: () => 2 });
+  const second = path.join(h.ws, 'Clone2');
+  h.git(h.main, 'worktree', 'add', '-q', '--detach', second);
+  put(h.clone, 'who.txt', 'first');
+  put(second, 'who.txt', 'second');
+  // Each holds in its own checkout: a real sandbox lets a run write nowhere else.
+  const wait = JSON.stringify(require.resolve('../test-support/wait.cjs'));
+  h.plan(`async (u) => {
+    const me = u.read('who.txt');
+    const art = 'Assets/Pack/edit.meta';
+    const before = u.read(art);
+    u.write(art, me);
+    u.write('wrote.txt', '');
+    await require(${wait}).until(() => u.exists('go.txt'));
+    u.save('saw.json', [before, u.read(art)]);
+  }`);
+  const outs = await mainUnchanged(h, async () => {
+    const runs = [h.run('agent', h.clone, 'r1'), h.run('gate', second, 'r2')];
+    let ended = false;
+    for (const run of runs) void run.finally(() => { ended = true; });
+    await until(() => ended || [h.clone, second].every((p) => fs.existsSync(path.join(p, 'wrote.txt'))));
+    for (const p of [h.clone, second]) put(p, 'go.txt', '');
+    return Promise.all(runs);
+  });
+  outs.forEach(ok);
+  const saw = (door, reqId) => JSON.parse(fs.readFileSync(path.join(h.results(door, reqId), 'saw.json'), 'utf8'));
+  assert.deepEqual(saw('agent', 'r1'), ['main Assets/Pack/edit.meta', 'first']);
+  assert.deepEqual(saw('gate', 'r2'), ['main Assets/Pack/edit.meta', 'second']);
+  assert.deepEqual(handedOver(handover(h)), { 'Assets/Pack/edit.meta': 'first' });
+}
+
+test("two runs at once from different checkouts see main's art and not each other's writes", linuxOnly, (t) => overlapApart(t, {}));
+
+test('two runs at once stay apart under the real bwrap and a real overlay', { skip: linuxOnly.skip || nestedSandboxSkip() }, (t) => overlapApart(t, { real: true }));
 
 test("under the real bwrap and a real overlay a run changes none of main's files and hands over its own", { skip: linuxOnly.skip || nestedSandboxSkip() }, async (t) => {
   const h = rig(t, { real: true });

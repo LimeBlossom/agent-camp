@@ -36,12 +36,17 @@ function owedCloseRefusal(card: HiveTask, patch: Patch, tasks: readonly HiveTask
 }
 
 /** A harness close of such a card: the rest of its patch is kept and the card is held open for the Boss's close.
- *  One mail for each question, and none when the ask is already on the card: Lime's answer is the wake. */
+ *  An existing accept (reviewPassed) is kept and any active review wait is cleared so nothing replays or opens a new
+ *  review. One mail for each question, and none when the ask is already on the card: Lime's answer is the wake. */
 function holdForBossClose(this: HiveManager, card: HiveTask, patch: Patch, tasks: readonly HiveTask[]): void {
   const owed = (patch.owedQuestion ?? card.owedQuestion) as NonNullable<HiveTask['owedQuestion']>;
   const { status: _status, ...rest } = patch;
+  if ('reviewPassed' in rest && rest.reviewPassed === undefined) delete rest.reviewPassed;
+  const review = rest.review && typeof rest.review === 'object' && 'merged' in rest.review
+    ? ({ merged: (rest.review as { merged?: unknown }).merged } as HiveTask['review'])
+    : undefined;
   // The wait is derived from askHold (cardHold); an older bossTriage is replaced by it.
-  this.patchTask(card.id, { ...rest, askHold: true, bossTriage: undefined });
+  this.patchTask(card.id, { ...rest, review, askHold: true, bossTriage: undefined });
   if (askedHere({ ...card, ...patch })) return;
   const waiting = cardsWaitingOn(card.id, tasks).map((c) => c.id).join(', ');
   this.bossException(card.id, 'owed-question', `owed-question:${owed.at}`, `${card.id}: ask Lime, then close it`,
@@ -50,8 +55,8 @@ function holdForBossClose(this: HiveManager, card: HiveTask, patch: Patch, tasks
 
 /** patchTask's gate. A card that owes Lime a question closes only once it is asked; Lime closing it has seen it, and
  *  the Boss sending merge:false has dropped it (a stored merge:false, from a no-repo or verdict-only done, is not a
- *  drop). Returns why the close is refused, true when a harness close was held instead, or undefined to go on. */
-export function gateOwedClose(this: HiveManager, card: HiveTask, patch: Patch, tasks: readonly HiveTask[], opts: { actor?: string; refused?: unknown }): string | true | undefined {
+ *  drop). Returns why the close is refused, 'held' when a harness close was held instead, or undefined to go on. */
+export function gateOwedClose(this: HiveManager, card: HiveTask, patch: Patch, tasks: readonly HiveTask[], opts: { actor?: string; refused?: unknown }): string | 'held' | undefined {
   if (patch.status !== 'done' || card.status === 'done' || opts.actor === 'lime' || card.supersededBy || patch.supersededBy) return undefined;
   if (patch.merge === false && this.isBossLaneActor(opts.actor)) return undefined;
   const owes = owedCloseRefusal(card, patch, tasks);
@@ -59,5 +64,5 @@ export function gateOwedClose(this: HiveManager, card: HiveTask, patch: Patch, t
   // The Boss is refused whole. A harness close has nobody to tell: its work is kept and the card held for the Boss.
   if (opts.actor || opts.refused) return owes;
   holdForBossClose.call(this, card, patch, tasks);
-  return true;
+  return 'held';
 }

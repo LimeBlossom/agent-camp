@@ -4,7 +4,7 @@
  * can be empty (agy keeps none), so these are what tell the next session where things stand.
  */
 import { agentStamp } from './agentTime';
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { existsSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';

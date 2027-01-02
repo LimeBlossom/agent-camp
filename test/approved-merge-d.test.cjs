@@ -109,6 +109,7 @@ test('an auto-merge on a card Lime never approved writes no carried-approval row
 
 const SLOW_TEST = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst fs = require('node:fs');\ntest('slow feature file', async () => {\n  await new Promise((r) => setTimeout(r, 1500));\n  assert.equal(fs.existsSync('src/feature.txt'), true);\n});\n";
 const { logText } = require('../test-support/hive-log.cjs');
+const { spawnHeld } = require('../test-support/held-child.cjs');
 /** Scratch worktrees an approved cherry-pick opened that git still lists on `repo`. */
 const scratchTrees = (repo) => git('-C', repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ') && /camp-(tmp-)?approved-/.test(l));
 const rebaseRequests = (f) => f.hive.inbox('w1').filter((m) => m.act === 'request' && /rebase/i.test(m.subject + ' ' + m.body));
@@ -250,7 +251,7 @@ test('a scoped run past its timeout is killed with every process it started', as
 
 test('on Windows, where a process group cannot be signalled, the timeout kill falls back to killing the run itself', async () => {
   const { spawn } = require('node:child_process');
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const child = spawnHeld();
   const exited = new Promise((r) => child.on('exit', (code, signal) => r(signal)));
   killTestRun(child, 'win32');
   const signal = await Promise.race([exited, sleep(5000).then(() => 'still running')]);

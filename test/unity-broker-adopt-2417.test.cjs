@@ -15,6 +15,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { spawnHeldShell } = require('../test-support/held-child.cjs');
 
 const { UnityBroker, writeRunOwner, bwrapArgv, unityUserDirs } = loadTs('src/main/unityBroker.ts');
 
@@ -48,7 +49,7 @@ function rig(t, extraDeps = {}) {
     ...extraDeps
   }));
   const fakeUnity = () => {
-    const child = spawn('sh', ['-c', 'sleep 300', 'fake-unity', '-logFile', path.join(resultsDir, 'unity.log')], { detached: true, stdio: 'ignore' });
+    const child = spawnHeldShell(['fake-unity', '-logFile', path.join(resultsDir, 'unity.log')], { detached: true });
     child.unref();
     t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
     return child.pid;
@@ -77,7 +78,7 @@ test('an adopted run hung at editor startup is recorded with its process state a
   assert.equal(await waitDead(pid), true);
   const rows = r.logs.filter((e) => e.kind === 'unity-startup-hang');
   assert.deepEqual(rows.map((e) => e.runId), ['w1/req-1']);
-  assert.match(fs.readFileSync(rows[0].state, 'utf8'), new RegExp(`== process ${pid}: sh -c sleep 300`));
+  assert.match(fs.readFileSync(rows[0].state, 'utf8'), new RegExp(`== process ${pid}: /bin/sh -c while read .*fake-unity`));
   assert.equal(r.logs.some((e) => e.kind === 'unity-startup-rerun'), false);
 });
 
@@ -93,7 +94,7 @@ test('owner.json records the run as well as its Camp: start time, timeout and pr
 });
 
 test('a Unity run is not tied to the Camp process: bwrap runs without --die-with-parent', () => {
-  const argv = bwrapArgv({ project: '/p', resultsDir: '/r', userDirs: unityUserDirs('/home/u', true), gpuNodes: [], x11Socket: null, unshareNet: true, command: ['/U'] });
+  const argv = bwrapArgv({ project: '/p', resultsDir: '/r', userDirs: unityUserDirs('/home/u', true), gpuNodes: [], x11Socket: null, unshareNet: true, hiddenDirs: [], command: ['/U'] });
   assert.equal(argv.includes('--die-with-parent'), false);
   assert.ok(argv.includes('--unshare-pid'), 'the run keeps its own pid namespace');
 });

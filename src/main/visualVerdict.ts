@@ -1,6 +1,6 @@
 /**
  * Harness-owned visual verdict record (card 650): ties Snivy's PASS/FAIL to the exact
- * branch head commit and judged image SHA-256, voids it on Lime non-approval, rework, or
+ * branch head commit and judged image SHA-256, voids it on Lime non-approval, rework (a noCodeChange one at the same head keeps it), or
  * head movement, and gates merge asks and done-with-merge on visual cards.
  * Runs under plain node: no electron.
  */
@@ -8,7 +8,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { hasLookStep, isArtCard } from '../shared/workKind';
 import { approveAsked } from '../shared/approveAsked';
 import { isVisualAskText } from '../shared/visualAsk';

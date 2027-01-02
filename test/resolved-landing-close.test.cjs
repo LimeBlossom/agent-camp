@@ -42,14 +42,14 @@ const rows = (f, kind) => { f.hive.flushWritesSync(); return logText(f.hive).spl
 
 test('a merge record whose source is the accepted head closes the card as landed', async (t) => {
   const f = await resolved(t);
-  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.b, TARGET, true), true, JSON.stringify(rows(f, 'accept-not-landed')));
+  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.b, TARGET, true), 'closed', JSON.stringify(rows(f, 'accept-not-landed')));
   assert.equal(f.card().status, 'done');
 });
 
 test('a merge record with another source does not', async (t) => {
   const f = await resolved(t);
   f.put({ merges: [{ ...f.link, source: f.tip }] });
-  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.b, TARGET, true), false);
+  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.b, TARGET, true), 'refused');
   assert.equal(f.card().status, 'blocked');
 });
 
@@ -57,7 +57,7 @@ test('an accepted commit added after the merged head still holds the close', asy
   const f = await resolved(t);
   const c = addCommit(f.repo, BRANCH, 'later.txt');
   f.put({ reviewHistory: [{ round: 2, verdict: 'accept', head: c, repo: f.repo, branch: BRANCH, target: TARGET, by: 'sprig' }], reviewPassed: { repo: f.repo, worktree: '', branch: BRANCH, target: TARGET, head: c }, replayedHead: c });
-  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.b, TARGET, true), false);
+  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.b, TARGET, true), 'refused');
   assert.equal(f.card().status, 'blocked');
 });
 

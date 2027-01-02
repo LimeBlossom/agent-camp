@@ -23,12 +23,12 @@ import { findOnPath } from './unityBroker';
 import { CLAUDE_CLI_ENGINE, runEngineReview, DIFF_REVIEW_PROMPT, ENGINE_REVIEW_TIMEOUT_MS, routedRunReview, routeReview, designReviewEngine, runDesignReviewOnEngine } from './reviewRoute';
 import { runHelperCommand } from './cardExploration';
 import { JobRunner } from './jobRunner';
-import { BACKGROUND_PRIORITY, inAgentScope, inJobScope, killJobScope } from './agentScope';
+import { BACKGROUND_PRIORITY, inAgentScope, inJobScope, inUnityScope, killJobScope } from './agentScope';
 import { AgentSessions, agentSessionsHive, configureAgentSessions } from './agentSession';
 import { withJail } from './agentJail';
 import { bossJailOn } from './bossJail';
 import { UNITY_RESULTS_PRUNE_EVERY_MS, pruneUnityResults, unityResultsDirs } from './unityResultsPrune';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from './childProcess';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { removeTreeSync } from './removeTree';
 import { logRows } from './jsonlFollow';
@@ -154,6 +154,7 @@ export function installServices(): void {
       const e = row as { ts?: number; repo?: string; head?: string; ok?: boolean; findings?: number; costUsd?: number; cardId?: string; assignee?: string };
       return e.head && e.repo ? [{ repo: e.repo, head: e.head, at: e.ts ?? 0, ok: !!e.ok, findings: e.findings ?? 0, costUsd: e.costUsd ?? 0, cardId: e.cardId, assignee: e.assignee }] : [];
     }),
+    approvedText: (id) => (hive.tasks() as { tasks?: Array<{ id?: string; playerTextApproved?: string[] }> }).tasks?.find((t) => t?.id === id)?.playerTextApproved ?? [],
     publishFindings: (f) => { writeFileSync(join(hive.root() ?? '', 'merge-review-scorecard.json'), JSON.stringify(f, null, 1)); },
     findingsLanded: (f) => hive.recordLandedFindings(f),
     loadState: () => { try { return JSON.parse(readFileSync(mergeReviewStatePath(), 'utf8')) as MergeReviewState; } catch { return {}; } },
@@ -248,7 +249,16 @@ export function installServices(): void {
     log: (event) => hive.appendLog(event),
     maxConcurrent: () => readConfig().unityMaxConcurrent,
     scope: inJobScope,
-    killScope: killJobScope
+    killScope: killJobScope,
+    // A SplatSprites export: the Unity runs' workspace check, memory gate and scope limits, on the graphics card.
+    splat: {
+      agent: (id) => {
+        const ws = hive.workspaceOf(id);
+        return ws ? { cwd: expandTilde(ws.cwd), extraDirs: [...ws.extraDirs, join(hiveScratchRoot(), id)] } : null;
+      },
+      busyReason: () => unityBroker.memoryBusyReason(),
+      scope: (unit, file, args) => inUnityScope(`${unit}.scope`, gamingModeMonitor.isActive(), file, args)
+    }
   });
 
   /** List live ephemeral workers (+ preserved worktrees awaiting GC) for the tab. */

@@ -7,6 +7,9 @@ const os = require('node:os');
 const path = require('node:path');
 
 const made = new Set();
+// Set by load-ts.cjs when it loads this in a helper that had no preload. Such a helper only records what it makes:
+// the test file's process removes it, so a helper killed before its own cleanup is not a leak.
+const HELPER = globalThis.campTmpHelper === true;
 const LEDGER = process.env.CAMP_SUITE_TMP_LEDGER;
 const SHORT_ROOT = process.env.CAMP_SUITE_SHORT_ROOT || '/tmp';
 const roots = () => [os.tmpdir(), '/tmp', SHORT_ROOT].map((r) => path.resolve(r));
@@ -33,7 +36,7 @@ fs.promises.mkdtemp = async function (...args) { return track(await promisesMkdt
 // Every test file's process is tagged; tools/run-suite.cjs finds, kills and fails what a file left running (see orphan-guard.cjs).
 // The check cannot run here: a helper that exits when its parent does (an IPC child) is still alive until this process is gone.
 // node --test marks its file processes with NODE_TEST_CONTEXT; the runner itself and direct node runs are not guarded.
-const fileTag = process.env.NODE_TEST_CONTEXT && process.argv[1]
+const fileTag = !HELPER && process.env.NODE_TEST_CONTEXT && process.argv[1]
   ? `${process.env.CAMP_TEST_RUN_ROOT || 'adhoc'}/${path.basename(process.argv[1])}#${process.pid}-${Math.random().toString(36).slice(2, 10)}`
   : null;
 if (fileTag) process.env.CAMP_TEST_RUN = fileTag;
@@ -81,14 +84,19 @@ const awaitRebases = (root) => {
 // renaming lost a leak: rename silently replaces an empty folder or a file.
 const claim = (to, folder) => (folder ? fs.mkdirSync(to) : fs.writeFileSync(to, '', { flag: 'wx' }));
 
-process.on('exit', () => {
+const helperMade = () => {
+  try { return new Set(fs.readFileSync(LEDGER, 'utf8').split('\n')); } catch { return new Set(); }
+};
+
+if (!HELPER) process.on('exit', () => {
   // Anything made in the file root without mkdtemp (a plain mkdir under os.tmpdir()) is a leak: hand it to the run's folder so the leak check sees it.
   if (fileRoot) {
     try {
       awaitRebases(fileRoot);
+      const recorded = helperMade();
       for (const name of fs.readdirSync(fileRoot)) {
         const abs = path.join(fileRoot, name);
-        if (made.has(abs)) continue;
+        if (made.has(abs) || recorded.has(abs)) continue;
         try {
           const folder = fs.lstatSync(abs).isDirectory();
           // A same-named leak from another file holds the plain name: take a pid-unique one.

@@ -123,11 +123,12 @@ record and protect the new path. Cleanup skips both ids of a journal that is app
 One module, `src/main/oldValueSweep.ts`, owns the search and the one list of live places, `LIVE_PLACES`: repo, hive files, roster, config, agent
 folders, scratch, `~/.claude`, `~/.codex`, theme packs (userData `themes/`), palace and databases. Each place says where it is, how it is read and which
 parts are history. It takes any set of old values plus a match rule and knows nothing about agents; the rename passes the id with its id rule.
-`camp-old-value-check` calls the same function for other changes. Entries marked as moved are the only source of the rename's planner. The repo
+`hive-old-value` runs the same search for other changes. Entries marked as moved are the only source of the rename's planner. The repo
 (Camp's own and the one of every registered agent's folder, tracked files) and theme packs are search-only: reported, never changed.
 
 For a rename it searches for the old id and prints each place as **history** (matches a rule in the list), **pending** (side store not done) or **missed**
-(everything else). Text inside a live file that the prose rule left alone is history. The result is stored on the rename's record and mailed to the Boss once.
+(everything else). Text inside a live file that the prose rule left alone is history. The result is stored on the rename's record, with the places read.
+The Boss is mailed once when it holds a use, a waiting store or a place that failed, or when it closes a result that was mailed. A result with nothing to act on sends no mail.
 
 The journal holds `sweep: due` from the write that marks the move done, and is deleted only after the result and the mail are written and no side store is
 pending. A quit during the sweep means the next start runs it again. The mail's file name is fixed by ids and result, so a rerun sends no second copy.
@@ -157,7 +158,7 @@ Built last, once the rename works. The agent guard refuses an edit that changes 
 - **Cancel is its own call** (`hiveCancelRename`, `hive-rename-agent <id> --cancel`). An agent whose id does not match its name asks for a new id with
   its own name, so that name takes back only a waiting rename to another one.
 - **A handed-off card blocks too.** The open-merge check asks whose work the card is (`replayAuthor`), not only who is assigned.
-- **A folder Camp may not enter** moves with its parent. Its links stay as they were and the sweep mail lists it as not searched.
+- **A folder Camp may not enter** moves with its parent. Its links stay as they were; the sweep mail names its place as not read and the record names the folder.
 - **A former id is held too.** `renameHold` also refuses to start, hire or archive under an id that was renamed away, and names the agent it is now.
 - **`identity.md`** changes only in its heading, id and folder lines, so an outside note in it stays.
 - **`agent-identities.json`** keeps a `next` value beside the last one: Camp's writers note a change before they write it, so a stop between the two is not put back.
@@ -172,7 +173,7 @@ Built last, once the rename works. The agent guard refuses an edit that changes 
 - All tests and the trial run use a copied, trimmed hive with its own home folder. The live run is the Boss's.
 
 ## Token cost
-Adds one Boss mail per rename (result and sweep), a second only when a pending store changes the result, and one per undone hand edit. A refusal is a tool result, only on the bad edit. No new prompt, tool description, wake or nudge. Net: same.
+Adds one Boss mail per rename only when the sweep has something to act on (a use, a waiting store, a place that failed), a second only when a pending store changes the result, and one per undone hand edit. A refusal is a tool result, only on the bad edit. No new prompt, tool description, wake or nudge. Net: same.
 
 ## State, path, test
 The table Camp's design review reads. Each Test cell is one test title.
@@ -224,7 +225,7 @@ The table Camp's design review reads. Each Test cell is one test title.
 | scratchReclaim while a journal is applying or undoing | Skips both ids of that journal | `reclaim skips an agent whose rename is unfinished` |
 | start order, host and in-process mode | After the instance lock, before roster, harness.db and hive host; a second Camp never runs it | `rename runs before any store loads in both start modes` |
 | hive-rename-agent --dry-run | Prints checks, moves with sizes and rows, idle scratch | `a dry run writes nothing` |
-| sweep state in the journal: due | Set in the same write as phase moved. The journal is deleted only when the sweep result is on the record, the Boss mail is written and no side store is pending | `the journal outlives the rename until its sweep is reported` |
+| sweep state in the journal: due | Set in the same write as phase moved. The journal is deleted only when the sweep result is on the record, the Boss mail, when one is due, is written and no side store is pending | `the journal outlives the rename until its sweep is reported` |
 | sweep due, Camp quits before the child ends | Next start runs it again from the beginning; it only reads | `a sweep cut short by a quit runs again and reports the missed file` |
 | sweep due with no side store pending, then B to C or B to A runs before it was reported | The open journal is found by its new id (B) and the new one is written over that same file, A.json, in one rename; no B.json is made. It takes over the unreported old ids. One sweep, after the new rename, covers them all: A to B to C searches for A and B | `a second rename takes over the unreported sweep of the first` |
 | second rename, Camp stops right after its journal is written, before anything else | One journal file for the agent, holding the second rename; the first sweep no longer exists by itself. Next start finishes the second rename and sweeps once, for B only when going back to A; no false mail | `a stop right after the second journal is written leaves one journal and no stale sweep` |
@@ -232,13 +233,14 @@ The table Camp's design review reads. Each Test cell is one test title.
 | undo of a second rename that took over a due sweep | The second journal holds the first one's contents on disk from its first write, so a restart before the undo loses nothing. The undo ends by writing the first rename's contents (moved, sweep due for A) back over the same file, not by deleting it | `an undone second rename leaves the first sweep due` |
 | sweep result from an older journal | A child's result carries its journal's ids; it is stored and mailed only when they equal the open journal's, otherwise ignored | `a sweep result for a replaced journal is ignored` |
 | sweep mail | File name fixed by old id, new id and result hash; skipped when it is in the inbox or its .done, so a stop after the mail sends no second one. A later sweep mails only a different result | `a repeated sweep sends the same result once` |
+| sweep mail, what it says | Uses and waiting stores as lists, the places that failed in one line, the path of the record. Places read, history count and the rows not searched are on the record only. No mail when nothing was found, every place was read and no earlier result was mailed | `a rename with nothing found and every place read sends no mail, and a result after a mailed one closes it` |
 | sweep with a side store pending | Place listed as pending; stays due, and runs again once the store is done | `a sweep reports a pending store and runs again when it is done` |
 | sweep result classes | Each place is history, pending, missed or not searched (unreadable or absent root, never silent) | `the sweep tells history, pending, missed and unsearched places apart` |
 | LIVE_PLACES in oldValueSweep.ts, full list | One list: repo, hive files, roster, config, agent folders, scratch, ~/.claude, ~/.codex, theme packs, palace, databases. The test holds its own written list, so a dropped place fails | `the live place list names every required place` |
 | LIVE_PLACES entry marked moves | The planner takes its stores only from these; search-only entries (repo, theme packs) never reach the planner | `the rename planner uses exactly the places marked as moved` |
 | LIVE_PLACES repo | Tracked files, by git grep, in Camp's own repo and the repo of every registered agent's cwd; reported, not changed | `the sweep reports an old value left in a tracked repo file` |
 | LIVE_PLACES theme packs in userData themes/ | Searched and reported, not changed | `the sweep reports an old value left in a theme pack` |
-| same search for other changes | camp-old-value-check passes its own values and match rule; the module imports nothing about agents | `the old value search finds a setting name in every place` |
+| same search for other changes | `hive-old-value` passes its own values; the module imports nothing about agents | `the old value search finds a setting name in every place` |
 | identity fields in registry, roster, fleet, config: file tools | Guard compares the resulting JSON with disk. A changed name, id or character is refused for every agent and the Boss, no override; so is a result that does not parse. Refusal names hive-rename-agent | `a file tool edit of an agent identity is refused in all four files` |
 | identity fields: shell writes | Refused only when a line that can write one of the four files sets an identity field (.name =, "character": in a replacement) or replaces a known id, name or character with another value (sed s, gsub, replace) | `a shell edit that changes an agent identity is refused` |
 | ordinary file tool edits to the four files | Pass: other fields, adding or removing a row or a known id | `an ordinary file tool edit of the four files passes` |

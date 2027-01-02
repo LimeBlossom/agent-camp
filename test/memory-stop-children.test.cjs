@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { spawnHeldShell } = require('../test-support/held-child.cjs');
 
 const { compactPalace } = loadTs('src/main/palaceCompact.ts');
 const { ChildTracker } = loadTs('src/main/childTracker.ts');
@@ -48,7 +49,7 @@ test('stop() with no child is a no-op', () => {
 
 test('a child that ignores SIGTERM is SIGKILLed after the grace', async () => {
   const t = new ChildTracker();
-  const child = spawn('/bin/sh', ['-c', 'trap "" TERM; while :; do sleep 1; done'], { detached: true, stdio: 'ignore' });
+  const child = spawnHeldShell([], { before: 'trap "" TERM; ', detached: true });
   t.track(child);
   await new Promise((r) => setTimeout(r, 200));
   t.killAll(300);

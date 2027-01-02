@@ -21,7 +21,7 @@ const { HiveManager } = loadTs('src/main/hive.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { askLime } = loadTs('src/main/campTools.ts');
 const { sameTreeCommitMs } = loadTs('src/main/visualVerdict.ts');
-const { handleHarnessFfMerge } = loadTs('src/main/harnessFfMerge.ts');
+const { handleHarnessFfMerge, needsLimeApproval } = loadTs('src/main/harnessFfMerge.ts');
 
 function git(cwd, args, envExtra) {
   return execFileSync('git', args, {
@@ -478,7 +478,7 @@ test('Lime non-approval answer on visual or merge ask voids visual PASS on same 
   const sha = writeImageWithMtime(img, Buffer.from('still-r6'), '2026-12-20T12:30:00Z');
   const q = `**Brazier look: approve the merge?**\n\n![review](${img})\n\nAnswer yes to approve.`;
 
-  for (const answer of ['No, why is the fire sorted in front of units?', 'Make the flame smaller', 'Is the torch behind the hero?']) {
+  for (const answer of ['No, why is the fire sorted in front of units?', 'Make the flame smaller']) {
     const f = setupFloor(t, [baseCard(repo, {
       visualVerdict: validVerdict(repo.headA, img, sha),
       humanQA: [{ q, at: '2026-12-20T13:05:00Z', a: answer, answeredAt: '2026-12-20T13:06:00Z' }],
@@ -1243,4 +1243,99 @@ test('a judged still the caller names by a hive-relative or /./ path is not repo
     assert.equal(done.ok, true, JSON.stringify(done));
     assert.equal((done.formattedQuestion.match(/!\[/g) ?? []).length, 1, done.formattedQuestion);
   }
+});
+
+// A question is not an answer (card 656): it must not cost Snivy's PASS.
+const askedFloor = (t, name) => {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  const img = path.join(os.tmpdir(), `md-650-still-${name}.png`);
+  t.after(() => { try { fs.unlinkSync(img); } catch {} });
+  const sha = writeImageWithMtime(img, Buffer.from(name), '2026-12-20T12:30:00Z');
+  const q = `**Brazier look: approve the merge?**\n\n![review](${img})\n\nAnswer yes to approve.`;
+  const onApprove = { type: 'merge', repo: repo.dir, worktree: repo.dir, branch: repo.branch, target: repo.target, head: repo.headA };
+  // A picture-judging card: only an approval from Lime clears its merge, whatever PASS it holds.
+  const card = (extra) => baseCard(repo, { kind: 'visual-judgment', visualVerdict: validVerdict(repo.headA, img, sha), ...extra });
+  const asked = () => setupFloor(t, [card({ humanQA: [{ q, at: '2026-12-20T13:05:00Z' }], approveAction: { ...onApprove, q } })]);
+  return { repo, img, q, onApprove, card, asked };
+};
+
+test('a pure question on a merge ask keeps the visual PASS, and the Boss can ask again at the same head', (t) => {
+  const { repo, img, q, onApprove, asked } = askedFloor(t, 'pure-question');
+  for (const question of ['Is this already merged?', 'Does this change the save format?', 'When was this asked for? Who asked for it?']) {
+    const f = asked();
+    f.hive.routeHumanAnswer('c650', q, question);
+    assert.equal(f.card().visualVerdict?.verdict, 'PASS', `"${question}" must keep the PASS`);
+    const res = askLime({
+      hiveRoot: f.hiveDir, agentId: 'boss', cardId: 'c650', kind: 'decision',
+      questionMd: `**Brazier look, asked again: approve the merge?** ![still](${img})`,
+      onApprove, resolveHeadFn: () => repo.headA
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+  }
+});
+
+// Boss ruling 2027-01-01: no reply or rework is sorted by its words. The Boss reads every question, and a look fault
+// comes back as a normal rework.
+const heldForLime = (f, repo) => needsLimeApproval(f.card(), { repo: repo.dir, target: repo.target, head: repo.headA });
+
+test('a question keeps the visual PASS whatever it is about, and nothing merges without Lime\'s yes', (t) => {
+  const { repo, q, asked } = askedFloor(t, 'fault-question');
+  for (const question of ['why is it blurry?', 'Is the merge done? Is her arm backwards?', 'Did the merge break the torch?']) {
+    const f = asked();
+    f.hive.routeHumanAnswer('c650', q, question);
+    assert.equal(f.card().visualVerdict?.verdict, 'PASS', `"${question}" must keep the PASS`);
+    assert.equal(heldForLime(f, repo), true, `"${question}" is no approval`);
+  }
+});
+
+test('a change request voids the visual PASS', (t) => {
+  const { q, asked } = askedFloor(t, 'change-request');
+  const f = asked();
+  f.hive.routeHumanAnswer('c650', q, 'Make the flame smaller.');
+  assert.equal(f.card().visualVerdict, undefined);
+});
+
+// A card waiting on the merge: its approve action names the head a send-back rejects.
+const waiting = ({ card, q, onApprove }) => card({ approveAction: { ...onApprove, q } });
+
+const bossRework = (f, extra) => f.hive.applyRework('boss', f.hive.normalize({
+  to: 'wally', act: 'inform', subject: 'Rework c650', rework: 'c650', escalate: false, ...extra
+}, 'boss'));
+
+test('a noCodeChange rework keeps the PASS at the sent-back head; a normal rework or a new head voids it', (t) => {
+  const floor = askedFloor(t, 'no-code-change');
+  const body = 'Send a new still of the brazier.';
+  const kept = setupFloor(t, [waiting(floor)]);
+  const out = bossRework(kept, { body, noCodeChange: true });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(kept.card().visualVerdict?.verdict, 'PASS');
+  assert.equal(heldForLime(kept, floor.repo), true, 'a kept PASS is not Lime\'s yes');
+
+  const normal = setupFloor(t, [waiting(floor)]);
+  assert.equal(bossRework(normal, { body }).ok, true);
+  assert.equal(normal.card().visualVerdict, undefined);
+
+  const stale = setupFloor(t, [waiting(floor)]);
+  floor.repo.addCommitB();
+  assert.equal(bossRework(stale, { body, noCodeChange: true }).ok, true);
+  assert.equal(stale.card().visualVerdict, undefined, 'a PASS behind the sent-back head must not survive');
+});
+
+test('a noCodeChange rework held at the send-back cap keeps the PASS by the same rule', (t) => {
+  const floor = askedFloor(t, 'no-code-change-capped');
+  const pichu = { id: 'pichu', name: 'Pichu', role: 'Dispatcher', isDispatcher: true };
+  const NOTHING = 'No code change. Send finish_card again at the same head.';
+  const capped = (extra) => {
+    const f = setupFloor(t, [floor.card({ sendBacks: 50, approveAction: { ...floor.onApprove, q: floor.q } })], { agents: { pichu } });
+    const out = f.hive.applyRework('pichu', f.hive.normalize({
+      to: 'wally', act: 'inform', subject: 'Rework c650', rework: 'c650', escalate: false, ...extra
+    }, 'pichu'));
+    assert.equal(out.ok, false, JSON.stringify(out));
+    assert.ok(f.logRows().some((r) => r.kind === 'rework-capped'), 'the cap must hold it');
+    return f.card().visualVerdict;
+  };
+  assert.equal(capped({ body: NOTHING, noCodeChange: true })?.verdict, 'PASS');
+  assert.equal(capped({ body: NOTHING }), undefined);
+  floor.repo.addCommitB();
+  assert.equal(capped({ body: NOTHING, noCodeChange: true }), undefined, 'a PASS behind the sent-back head must not survive');
 });

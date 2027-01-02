@@ -38,10 +38,20 @@ function plainFields(b: Raw): Raw {
 }
 
 
+/** The evidence and kind of a testsReady at `head`. One sent again for the head the card already holds keeps what it leaves out, so the base
+ *  check judges it as it did the first time (finish_card sends the whole testsReady anew, and a way out such as nothingToImplement names only itself). */
+function testsReadyProof(prior: unknown, next: Raw, head: unknown): Raw {
+  const kept = isRaw(prior) && prior.head === head ? prior : {};
+  const evidence = typeof next.evidence === 'string' ? next.evidence.trim() : kept.evidence;
+  const kind = next.kind ?? kept.kind;
+  return { ...(typeof evidence === 'string' ? { evidence } : {}), ...(kind === TEST_FIX_KIND ? { kind: TEST_FIX_KIND } : {}) };
+}
+
 export function withAppends(card: Raw, b: Raw, now: string, sender: string, fullHead?: string, target?: (card: Raw) => EscalationTarget | undefined, derivedThen: TestsThen = 'implement', doneAutoBlock = false, bossWrote = false): Raw | string {
   const out = plainFields(b);
   if (isRaw(b.testsReady)) {
-    out.testsReady = { branch: b.testsReady.branch, worktree: b.testsReady.worktree, head: fullHead ?? b.testsReady.head, then: derivedThen, uncovered: normalizeUncovered(b.testsReady.uncovered), ...(typeof b.testsReady.evidence === 'string' ? { evidence: b.testsReady.evidence.trim() } : {}), ...(b.testsReady.kind === TEST_FIX_KIND ? { kind: TEST_FIX_KIND } : {}), declaredAt: now };
+    const head = fullHead ?? b.testsReady.head;
+    out.testsReady = { branch: b.testsReady.branch, worktree: b.testsReady.worktree, head, then: derivedThen, uncovered: normalizeUncovered(b.testsReady.uncovered), ...testsReadyProof(card.testsReady, b.testsReady, head), ...(b.testsReady.nothingToImplement === true ? { nothingToImplement: true } : {}), declaredAt: now };
   }
   delete out.difficultyReason;
   delete out.effortReason;

@@ -278,7 +278,8 @@ test('the reviewer gets the exact commit, and an accepted change goes live as th
   assert.equal(git(r.live, 'rev-parse', 'HEAD'), head);
   assert.equal(git(r.remote, 'rev-parse', 'main'), head);
   assert.equal(read(r.live, DIGEST), 'v2\n');
-  assert.equal(git(r.live, 'for-each-ref', 'refs/camp'), '');
+  // Main drops the ref after it records the landing.
+  await f.until(() => git(r.live, 'for-each-ref', 'refs/camp') === '', 'the ref of the landed change to go');
 });
 
 test('a small, no-repo or verdict-only done with a change still gets a review', async (t) => {

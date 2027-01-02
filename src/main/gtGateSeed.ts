@@ -1,7 +1,7 @@
 // Card 575: the WWR gate tree holds only the tracked .meta of a gitignored vendor folder, so the Unity broker mounted
 // the main checkout's folder writable and the gate waited for every other run sharing it. The gate copies the files
 // into its own tree instead. The source is only read, and a tracked file of the head is never overwritten.
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { lstat, mkdir, readdir, readFile, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';

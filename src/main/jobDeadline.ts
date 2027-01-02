@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn } from './childProcess';
 
 const KILL_GRACE_MS = 2000;
 

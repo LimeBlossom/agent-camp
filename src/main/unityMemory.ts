@@ -1,7 +1,7 @@
 /** Admission by expected memory: the runs in unity.slice share one limit, so a run starts only when what it is
  *  expected to hold fits beside the live ones. Held memory is anon plus shmem, not memory.peak: peak counts page
  *  cache the kernel drops under pressure, so a build that reads a large Library would look as big as its limit. */
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { agentScopeAvailable } from './agentScope';
@@ -51,6 +51,8 @@ export interface UnityMemoryDeps {
   settings: () => UnityMemorySettings | undefined;
   availableGb: () => number | null;
   reserveGb: () => number;
+  /** MemAvailable under which the low-memory guard kills Unity; a run must fit above it. */
+  guardGb: () => number;
   root: () => string | null;
   disk: () => MemoryDisk;
   log: (row: Record<string, unknown>) => void;
@@ -228,14 +230,18 @@ export class UnityMemory {
     const measured = reserve > 0 ? this.deps.availableGb() : null;
     if (measured === null) return null;
     const available = measured + freed;
-    // Alone, the reserve is not added on top: a heavy run would wait forever on a busy desktop. A run is only
-    // stopped for a gate when the reserve still fits without it, so none dies on a marginal estimate.
+    const guard = this.deps.guardGb();
+    // Alone, the reserve is not added on top, or a heavy run would wait forever on a busy desktop; the guard's line
+    // is, or the run would push itself under it and be killed. A run is only stopped for a gate when the reserve
+    // still fits without it, so none dies on a marginal estimate.
     if (!beside && !gone.size) {
-      return available >= Math.max(mine, reserve) ? null
-        : `${UNITY_MEMORY_WAIT}MemAvailable ${gb(available)} GB is under the ${gb(Math.max(mine, reserve))} GB this run needs; it starts when memory frees`;
+      const need = Math.max(mine + guard, reserve);
+      return available >= need ? null
+        : `${UNITY_MEMORY_WAIT}MemAvailable ${gb(available)} GB is under the ${gb(need)} GB this run needs (${gb(mine)} GB expected, low-memory guard at ${gb(guard)} GB); it starts when memory frees`;
     }
-    if (available - unclaimed - gateGb < mine + reserve) {
-      return `${UNITY_MEMORY_WAIT}MemAvailable ${gb(available)} GB less ${gb(unclaimed)} GB that live runs have yet to claim${forGate} is under ${gb(mine)} GB for this run plus the ${reserve} GB reserve; it starts when memory frees`;
+    const floor = Math.max(reserve, guard);
+    if (available - unclaimed - gateGb < mine + floor) {
+      return `${UNITY_MEMORY_WAIT}MemAvailable ${gb(available)} GB less ${gb(unclaimed)} GB that live runs have yet to claim${forGate} is under ${gb(mine)} GB for this run plus the ${gb(floor)} GB reserve; it starts when memory frees`;
     }
     return null;
   }

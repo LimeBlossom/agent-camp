@@ -132,7 +132,7 @@ function floor(t, { git: withGit = false } = {}) {
   const agent = (id) => path.join(hive, 'agents', id);
   const f = {
     t, root, home, harnessHome, harnessReal, hive, scratch, scratchLink, userData, campRepo, project, agent,
-    places: { harnessHome, home, userData, scratchRoot: scratchLink, campRepo },
+    places: { harnessHome, home, userData, scratchRoot: scratchLink, campRepo, vault: path.join(root, 'vault') },
     file: {
       registry: path.join(hive, 'registry.json'), roster: path.join(harnessHome, 'roster.json'), config: path.join(userData, 'config.json'),
       tasks: path.join(hive, 'tasks.json'), fleet: path.join(hive, 'fleet.json'), claude: path.join(home, '.claude.json'),

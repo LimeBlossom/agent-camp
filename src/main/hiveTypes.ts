@@ -402,6 +402,8 @@ export interface HiveTask {
   /** Card 827: the done held at the merge gate while the Boss rules on wording the card did not ask for. `answer` is his
    *  playerTextAnswer; `q` is only on a hold from when Camp asked Lime itself, until the sweep withdraws that question. */
   playerTextHold?: { strings: string[]; head: string; owner?: string; done?: PlayerTextDone; answer?: 'keep' | 'cut'; q?: string; untold?: UntoldHold };
+  /** The wording a blocking player-text finding names, which the Boss may keep with playerTextAnswer. */
+  playerTextFlagged?: string[];
   /** Card 827: strings kept and strings cut; both outlive a reassign, since the ruling was on the words. */
   playerTextApproved?: string[];
   playerTextCut?: string[];
@@ -463,7 +465,7 @@ export interface HiveTask {
   /** A send-back `for`'s running session has not read (hiveRework.ts): refuses its done and is restarted fresh once between turns. */
   reworkUnread?: { for: string; by: string; repick?: boolean };
   /** A worker's "red tests committed" signal (taskPatch.ts testsReady): the branch and head the failing tests sit on. */
-  testsReady?: { branch: string; worktree: string; head: string; then: 'implement' | 'handoff'; uncovered?: string | { step: number; why: string }[]; evidence?: string; kind?: 'test-fix'; declaredAt: string };
+  testsReady?: { branch: string; worktree: string; head: string; then: 'implement' | 'handoff'; uncovered?: string | { step: number; why: string }[]; evidence?: string; kind?: 'test-fix'; /** The worker says the head needs no implement step (testsCheckpoint.ts). */ nothingToImplement?: true; declaredAt: string };
   /** Ordered steps, each with its own work kind (shared/cardSteps.ts); absent means the card's kind, with tests (code) first when tests is on (code default). */
   steps?: CardStep[];
   /** Boss resolution for a dead/archived holder's dirty worktree on this card. */
@@ -472,14 +474,16 @@ export interface HiveTask {
   dirtyWorktreeWait?: { holder: string; path: string; branch: string; head?: string; count: number; deadHolder: boolean; since: string; hash?: string; parkFailed?: boolean; own?: boolean };
   /** Holder worktrees the Boss answered keep for, as they were then (cardPark.applyAnswer). */
   dirtyWorktreeKept?: Array<{ path: string; head: string; hash: string }>;
-  /** Set when a live agent's worktree holds this card's branch and refused its start: a typed wait until that agent is gone, at rest off this card, or off the branch; with runsOnly (the claimant's own card folder), until no Unity run is queued or running there (liftBranchHeldWaits). */
+  /** Set when a live agent's worktree holds this card's branch and refused its start: a typed wait until that agent no longer uses the folder (cardClone.holderUse) or is off the branch; with runsOnly (the claimant's own card folder), until no Unity run is queued or running there (liftBranchHeldWaits). */
   branchHeldWait?: { holder: string; path: string; branch: string; since: string; runsOnly?: boolean };
+  /** Workers that gave up this card, whose folders may still hold its branch: sweepBranchReleases frees it from each and drops the record. Blocks nothing. */
+  branchRelease?: Array<{ holder: string; path?: string; since: string }>;
   /** Set when a start needed a new Unity checkout while the drive was low: a typed wait liftLowDiskWaits ends. */
   lowDiskWait?: { repo: string; holder: string; freeGb: number; limitGb: number; since: string };
   /** Steps a worker finished with stepDone (taskPatch.ts); a tests step finishes with testsReady instead. */
   stepsDone?: Array<{ step: number; title: string; kind?: WorkKind; summary: string; by: string; at: string }>;
   /** Harness-owned: the tests-to-implementation checkpoint on this card (testsCheckpoint.ts). */
-  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string; outcome?: 'restart' | 'no-restart' | 'test-fix'; /** The testsReady head it settled for: another head is unsettled (card 1183-2). */ head?: string; /** The assignee it settled for: a reassigned card is unsettled for the new assignee (card 1183). */ assignee?: string };
+  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string; outcome?: 'restart' | 'no-restart' | 'test-fix'; /** Whether that head holds the fix: 'unknown' when the harness did not see its tests fail there. */ fixInHead?: import('./testsCheckpoint').FixInHead; /** The testsReady head it settled for: another head is unsettled (card 1183-2). */ head?: string; /** The assignee it settled for: a reassigned card is unsettled for the new assignee (card 1183). */ assignee?: string };
   /** Short board project name ("WWR", "PokeCamp"); campTools VALID_PROJECTS. */
   project?: string;
   /** Files saved with the card, e.g. a hotkey snip's PNG, context and logs (snipCard.ts). */

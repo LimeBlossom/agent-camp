@@ -6,7 +6,7 @@ import type { ListedCodexHook } from '../shared/codexSandbox';
 import { POOL_LAUNCH_ENV } from './poolStartupLifecycle';
 import { SPAWN_KIND_PROSE } from './engineChoice';
 import { WORK_KINDS, WORK_KIND_GUIDE } from '../shared/workKind';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn } from './childProcess';
 import { AGENT_PRIORITY, inAgentScope } from './agentScope';
 import { resolveCommand } from './shellEnv';
 import { ESCALATE_CLAIM, REWORK_CLAIM, SEND_BACK_CAP_CLAIM, type HiveTask } from './hiveTypes';
@@ -111,6 +111,9 @@ card, one card at a time, and the keeper's verdict lands on the card. Put ruling
 
 ## Sending a message
 For a single send with a correlated result, run \`hive-send <recipient> <act> <subject> <body>\`. It waits for \`outbox/.receipts/<id>.json\`; outcomes are delivered, refused, or timeout. A timeout is ambiguous: check that id in \`log.jsonl\` before retrying. A \`message\` row with the same id and recipient in \`delivered\` confirms delivery; a \`drop\` row explains a refusal. The router may already have consumed the outbox file, so its absence is not a send result. Before documenting a failed send in memory, run \`hive-send --check-memory <path-to-memory.md>\`; it flags matching delivered log rows and prints the row.
+
+To see where an old name, path or value is still in use, run \`hive-old-value <value>...\`; \`--help\` says what it reads and its exit codes.
+
 Write one JSON file into \`outbox/\` (any filename ending in \`.json\`):
 
 \`\`\`json
@@ -217,6 +220,9 @@ Claude in Chrome is not available in a Code Mode session. If your work needs to 
 The UNITY line in your prompt states the run limits. A request over them waits in your queue and you
 are told once. So batch every test for a change into one run, and never send a repeat run to re-check
 a passing result: the result.json you already have is the answer.
+
+## SplatSprites exports
+Export strips on the graphics card: \`request_job\` with kind "splat" and spec {script: "tools/<monster>.py", clips: [every clip to export], project?}, never kind "bake"; the same request again continues a stopped one.
 
 ## Asking the human
 If you genuinely need a human decision or an action only the human can take, message \`boss\` with

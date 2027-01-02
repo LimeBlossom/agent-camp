@@ -50,7 +50,7 @@ test('a card with no hold is not cancelled', () => {
 test('harness close refuses a held card without landing or closing', () => {
   const card = { id: 'c3', status: 'doing', reviewPassed: passed, bossTriage: { at: 'x', reason: 'held after 2 send-backs' } };
   const f = fake(card);
-  assert.equal(closeReplayedReviewDone.call(f.self, 'c3', 'abc12345', 'lime/local'), false);
+  assert.equal(closeReplayedReviewDone.call(f.self, 'c3', 'abc12345', 'lime/local'), 'refused');
   assert.deepEqual(f.count(), { landed: 0, patched: 0 });
   assert.equal(f.logs[0].kind, 'review-held-done-close-refused');
 });
@@ -58,7 +58,7 @@ test('harness close refuses a held card without landing or closing', () => {
 test('harness close refuses with merge-review verdicts owed, without landing', () => {
   const card = { id: 'c4', status: 'doing', reviewPassed: passed, mergeReview: { findings: [{ id: 'abc#1', text: 'a.ts:1 bad' }] } };
   const f = fake(card);
-  assert.equal(closeReplayedReviewDone.call(f.self, 'c4', 'abc12345', 'lime/local'), false);
+  assert.equal(closeReplayedReviewDone.call(f.self, 'c4', 'abc12345', 'lime/local'), 'refused');
   assert.deepEqual(f.count(), { landed: 0, patched: 0 });
   assert.match(f.logs[0].reason, /verdict|finding/i);
 });

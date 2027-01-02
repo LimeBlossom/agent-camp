@@ -9,7 +9,7 @@
  * a command substitution, an unreadable `cd`) it treats as outside, so the
  * failure mode is a false deny, never a silent pass.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync } from './childProcess';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { enclosingRepo } from './gitDirs';

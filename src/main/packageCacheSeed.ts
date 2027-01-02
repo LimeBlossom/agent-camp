@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from './childProcess';
 import { removeTreeSync } from './removeTree';
 
 /** The main checkout a git worktree was added from (parent of the shared .git dir), or null for a plain checkout. */

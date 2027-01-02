@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile } from './childProcess';
 import { START_PACKET_COMMITS, type StartPacketGit } from '../shared/startPacket';
 
 const GIT_TIMEOUT_MS = 10_000;

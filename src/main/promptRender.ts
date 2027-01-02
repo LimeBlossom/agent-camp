@@ -2,7 +2,7 @@
 // prompts for four sample card shapes, the worker and Boss role prompts per provider and memory, graph and tools flags, the camp MCP tool list, the bundled message templates,
 // the setup prompt seed and the worker and Boss launch config), not by scanning source. toolDetail is left out: its phrases
 // reach only the UI.
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from './childProcess';
 import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

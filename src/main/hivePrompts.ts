@@ -17,7 +17,7 @@ import { gatherBranchState } from './startPacketGit';
 import { hiveScratchRoot } from './workspacePaths';
 
 /** Card 4406: only a worker holding an open libvirt card sees this; Camp serves it, the worker never holds the socket. */
-const LIBVIRT_PROMPT = 'LIBVIRT: the win11 VM only, through Camp. Write libvirt-requests/<id>.json in your agent folder: {"op":"start|shutdown|destroy|setmem|exec|pull"} (setmem: mib, max?; exec: path, args; pull: guestPath); the answer lands in libvirt-results/<id>.json. Nothing else: no define, devices, other domains or socket.';
+const LIBVIRT_PROMPT = 'LIBVIRT: the win11 VM only, through Camp. Write libvirt-requests/<id>.json in your agent folder: {"op":"start|shutdown|destroy|setmem|exec|pull|screenshot|signin"} (setmem: mib, max?; exec: path, args; pull: guestPath); the answer lands in libvirt-results/<id>.json. Nothing else: no define, devices, other domains or socket.';
 import { homedir } from 'node:os';
 import { isClaudeProvider } from '../shared/agentProvider';
 import { join } from 'node:path';

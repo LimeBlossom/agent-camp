@@ -1,6 +1,9 @@
 import type { HiveManager } from './hive';
 import { deadlinePassed, raceDeadline } from './jobDeadline';
 
+/** Grace window before the hard bound so a runner aborted by the deadline can kill its child and return unfinished files. */
+const DEADLINE_SETTLE_MS = 10_000;
+
 /** One suite process run in flight on either merge lane. */
 export interface SuiteLaneRun {
   lane: 'camp' | 'gt';
@@ -25,7 +28,7 @@ const laneCalls = new WeakMap<HiveManager, Set<LaneCall>>();
 /** Runs one lane suite under its lane's bound, where a close drain can end it. A restart waits for this run with no cap of
  *  its own, so every run on a lane goes through here (card 914). A run the close ended judges nothing: it waits out the
  *  hold, which a completed quit never releases, and runs again when a failed quit does, unless abortSuiteRun dropped it. */
-export async function laneSuiteRun<T>(hive: HiveManager, lane: SuiteLaneRun['lane'], plan: { repo: string; candidate: string }, start: (abort: AbortController) => Promise<T>): Promise<T> {
+export async function laneSuiteRun<T>(hive: HiveManager, lane: SuiteLaneRun['lane'], plan: { repo: string; candidate: string }, start: (abort: AbortController, deadlineMs: number) => Promise<T>): Promise<T> {
   const [boundMs, label] = lane === 'gt' ? [hive.gtSuiteJobBoundMs, 'WWR gate'] : [hive.campSuiteJobBoundMs, 'Camp suite'];
   const call: LaneCall = { repo: plan.repo, candidate: plan.candidate, dropped: false };
   const calls = laneCalls.get(hive) ?? new Set<LaneCall>();
@@ -37,19 +40,29 @@ export async function laneSuiteRun<T>(hive: HiveManager, lane: SuiteLaneRun['lan
   }
 }
 
-async function runUntilUncut<T>(hive: HiveManager, lane: SuiteLaneRun['lane'], plan: { repo: string; candidate: string }, start: (abort: AbortController) => Promise<T>, boundMs: number, label: string, call: LaneCall): Promise<T> {
+async function runUntilUncut<T>(hive: HiveManager, lane: SuiteLaneRun['lane'], plan: { repo: string; candidate: string }, start: (abort: AbortController, deadlineMs: number) => Promise<T>, boundMs: number, label: string, call: LaneCall): Promise<T> {
   for (;;) {
-    const run: SuiteLaneRun = { lane, repo: plan.repo, candidate: plan.candidate, since: Date.now(), cut: false, abort: new AbortController() };
+    const since = Date.now();
+    const run: SuiteLaneRun = { lane, repo: plan.repo, candidate: plan.candidate, since, cut: false, abort: new AbortController() };
     hive.suiteLaneRuns.add(run);
+    const pending = start(run.abort, since + boundMs);
+    const settleMs = Math.min(DEADLINE_SETTLE_MS, Math.floor(boundMs / 2));
+    let deadlineFired: Error | undefined;
+    const abortTimer = setTimeout(() => {
+      if (run.cut || run.abort.signal.aborted) return;
+      deadlineFired = deadlinePassed(boundMs, label);
+      run.abort.abort(deadlineFired);
+    }, Math.max(0, boundMs - settleMs));
     try {
-      const result = await raceDeadline(start(run.abort), boundMs, label);
+      const result = await raceDeadline(pending, boundMs, label);
       if (!run.cut) return result;
     } catch (error) {
       if (!run.cut) {
-        run.abort.abort(error);
-        throw error;
+        if (!run.abort.signal.aborted) run.abort.abort(error);
+        throw deadlineFired ?? error;
       }
     } finally {
+      clearTimeout(abortTimer);
       hive.suiteLaneRuns.delete(run);
     }
     while (hive.gateDrainWait) await hive.gateDrainWait;

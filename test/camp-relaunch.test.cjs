@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { spawnHeld } = require('../test-support/held-child.cjs');
 
 const SRC = path.join(__dirname, '..', 'src');
 const RELAUNCH_MODULE = path.join('main', 'campRelaunch.ts');
@@ -66,7 +67,7 @@ test('launchAppImageAfterExit starts the image only after the old process exits'
   const stub = path.join(dir, 'Stub.AppImage');
   fs.writeFileSync(stub, `#!/bin/sh\nprintf '%s\\n' "$@" > "${marker}.tmp" && mv "${marker}.tmp" "${marker}"\n`, { mode: 0o755 });
 
-  const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const old = spawnHeld();
   t.after(() => { try { old.kill('SIGKILL'); } catch { /* already gone */ } });
   await new Promise((resolve) => old.once('spawn', resolve));
 

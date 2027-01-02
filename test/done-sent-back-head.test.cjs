@@ -259,6 +259,28 @@ test('noCodeChange: a small-lane card at the sent-back head goes to review too',
   assert.equal(opens(f).length, 1, JSON.stringify(f.hive.logTail(20)));
 });
 
+test('a small card sent back normally gets a review on its next done', async (t) => {
+  const f = await floor(t, { reviewerSeat: true });
+  f.hive.setFfMergeDeps({ repos: { GT: f.repo, WWR: f.repo } });
+  f.hive.writeTasks(f.hive.readLedger().map((c) => (c.id === CARD ? { ...c, lane: 'small' } : c)));
+  await f.sendBack();
+  assert.equal(f.card().sentBackHead?.noCodeChange, undefined);
+  put(f.wt, 'src/d.ts', 'export const d = 1;');
+  git(f.wt, 'add', '.');
+  git(f.wt, 'commit', '-qm', 'fixes');
+  await f.sendDone('done-small-plain.json');
+  assert.equal(opens(f).length, 1, JSON.stringify(f.hive.logTail(20)));
+});
+
+test('a small card never sent back still skips the review', async (t) => {
+  const f = await floor(t, { branchOnly: true, reviewerSeat: true });
+  f.hive.setFfMergeDeps({ repos: { GT: f.repo, WWR: f.repo } });
+  f.hive.writeTasks(f.hive.readLedger().map((c) => (c.id === CARD ? { ...c, lane: 'small' } : c)));
+  await f.sendDone('done-small-never.json');
+  assert.equal(f.card().sentBackHead, undefined);
+  assert.equal(opens(f).length, 0, JSON.stringify(f.hive.logTail(20)));
+});
+
 test('noCodeChange: a done at an ancestor of the sent-back head is still refused', async (t) => {
   const f = await floor(t, { reviewerSeat: true });
   put(f.wt, 'src/c.ts', 'export const c = 1;');

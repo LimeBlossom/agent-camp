@@ -115,7 +115,7 @@ test('the replayed-done close refuses an accepted head the target lacks', async 
   // Both callers mark the merge first, which stamps replayedHead with the accept whatever head merged.
   f.hive.markCardMerged(CARD, f.tip, 'lime/local');
   assert.equal(f.card().replayedHead, f.fixed);
-  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.tip, 'lime/local', true), false);
+  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.tip, 'lime/local', true), 'refused');
   assert.notEqual(f.card().status, 'done');
 });
 
@@ -145,7 +145,7 @@ test('an older tip that landed by cherry-pick does not count as the accept', asy
   git(f.repo, 'cherry-pick', f.fixed);
   const copy = git(f.repo, 'rev-parse', 'HEAD').trim();
   f.hive.markCardMerged(CARD, copy, 'lime/local');
-  assert.equal(f.hive.closeReplayedReviewDone(CARD, copy, 'lime/local', true), false);
+  assert.equal(f.hive.closeReplayedReviewDone(CARD, copy, 'lime/local', true), 'refused');
   assert.notEqual(f.card().status, 'done');
 });
 
@@ -166,7 +166,7 @@ test('a replayed close held on git is retried as a replayed close, push included
   git(f.repo, 'merge', '-q', '--ff-only', f.tip);
   const real = f.hive.ffMergeDeps;
   f.hive.setFfMergeDeps({ ...real, git: () => ({ status: 128, stdout: '', stderr: 'fatal: broken' }) });
-  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.tip, 'lime/local', true), false);
+  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.tip, 'lime/local', true), 'refused');
   f.hive.setFfMergeDeps(real);
   git(f.repo, 'merge', '-q', '--ff-only', f.fixed);
   await f.hive.retryInfraHolds();

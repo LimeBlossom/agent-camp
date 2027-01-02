@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';

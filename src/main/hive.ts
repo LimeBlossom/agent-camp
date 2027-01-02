@@ -58,6 +58,8 @@ import type { AppliedClaim } from './outboxClaim';
 import type { MergeReviewer } from './mergeReview';
 import { NudgeLedger } from './nudgeLedger';
 import { type RedOnBaseResult, redOnBase, redOnBaseFor } from './redOnBase';
+import { type FixInHead, noRedSeenHelp } from './testsCheckpoint';
+import { campToolEngine } from '../shared/campToolCall';
 import type { RelatedNotice } from '../shared/cardRelations';
 import type { ReviewPassed } from './reviewPassedMerge';
 import type { StartWork } from '../shared/dormantWake';
@@ -75,9 +77,12 @@ import { retireSupersededAsks } from '../shared/taskLedger';
 import { runGtCoreCheck, runGtMergeSuite } from './gtMergeSuite';
 import { GT_CARRY_CHECK_TIMEOUT_MS } from './gtCarryCheck';
 import { warnOnce } from './cardClone';
+import type { LockOptions } from './worktreeLocks';
 import { BATCH_REVIEW_HOLD_MS, CAMP_BATCH_LAND_AT, HELD_ASK_SWEEP_MS, CAMP_MCP_CHECK_DELAY_MS, CAMP_SUITE_JOB_BOUND_MS, GT_SUITE_JOB_BOUND_MS, MEMORY_OBSERVE_MS, RED_ON_BASE_DEADLINE_MS, writeIfChanged, writeIfChangedIn, type AgentMeta, type FfEvalRun, type GateConflictStack, type HeldDone, type HiveMessage, type HiveTask, type MergeNotice, type PieceHeldDone, type Registry, type ReviewHeldDone } from './hiveTypes';
 import type { VisualBlindHeard } from './visualVerdict';
 import * as hiveSetup from './hiveSetup';
+import * as branchRelease from './branchRelease';
+import { readProcEntries, type ProcEntry } from './agentJobs';
 import * as hivePrompts from './hivePrompts';
 import * as hiveRouting from './hiveRouting';
 import * as hivePool from './hivePool';
@@ -131,7 +136,9 @@ export class HiveManager {
    */
   constructor(
     public getHome: () => string | null,
-    public emit?: (channel: string, payload: unknown) => boolean | void
+    public emit?: (channel: string, payload: unknown) => boolean | void,
+    /** The process table a git lock's holder is looked for in (worktreeLocks.LockOptions.procs). */
+    public procs?: LockOptions['procs']
   ) {}
 
   routerTimer: NodeJS.Timeout | null = null;
@@ -146,6 +153,8 @@ export class HiveManager {
   readStudioHookLimits: () => unknown = () => undefined;
   /** The built agentRenameCli.js and Camp's data folder, for the hive-rename-agent script. */
   renameCli: { script: string; userData: string } | null = null;
+  /** The built oldValueCli.js and Camp's data folder, for the hive-old-value script. */
+  oldValueCli: { script: string; userData: string } | null = null;
 
   mcpProbes = new McpProbeCache(() => { const r = this.root(); return r ? join(r, 'mcp-probe.json') : null; });
 
@@ -770,7 +779,7 @@ export class HiveManager {
 
   /** Record the checkpoint on the card as done, note the outcome and hand a blocked card back to its assignee as todo. The "implement now" mail is sendCheckpointMail's, sent once the fresh session exists. */
   /** The third argument is the outcome (CheckpointOutcome) or, from older callers, the head; head defaults to the card's testsReady head. */
-  settleTestsCheckpoint(cardId: string, note: string, outcomeOrHead?: string, headArg?: string): void {
+  settleTestsCheckpoint(cardId: string, note: string, outcomeOrHead?: string, headArg?: string, fixInHead?: FixInHead): void {
     const card = (this.readLedger() ?? []).find((t) => !!t && typeof t === 'object' && (t as HiveTask).id === cardId) as HiveTask | undefined;
     if (!card) return;
     const outcome = outcomeOrHead === 'restart' || outcomeOrHead === 'no-restart' || outcomeOrHead === 'test-fix' ? outcomeOrHead : undefined;
@@ -778,7 +787,7 @@ export class HiveManager {
     const now = new Date().toISOString();
     this.patchTask(cardId, {
       ...(card.status === 'blocked' ? { status: 'todo' as const } : {}),
-      testsCheckpoint: { state: 'done', askedAt: now, resolvedAt: now, outcome: outcome ?? (/^Checkpoint: failing tests committed;/.test(note) ? 'restart' : 'no-restart'), head, ...(card.assignee ? { assignee: card.assignee } : {}) },
+      testsCheckpoint: { state: 'done', askedAt: now, resolvedAt: now, outcome: outcome ?? (/^Checkpoint: failing tests committed;/.test(note) ? 'restart' : 'no-restart'), ...(fixInHead ? { fixInHead } : {}), head, ...(card.assignee ? { assignee: card.assignee } : {}) },
       notes: joinNote((card as { notes?: unknown }).notes, note) ?? (card as { notes?: unknown }).notes,
       updatedAt: now
     } as Partial<Omit<HiveTask, 'id'>>);
@@ -800,6 +809,11 @@ export class HiveManager {
   sendCheckpointMail(cardId: string, agentId: string): void {
     const card = (this.readLedger() ?? []).find((t) => !!t && typeof t === 'object' && (t as HiveTask).id === cardId) as HiveTask | undefined;
     if (!card?.assignee || card.assignee !== agentId) return;
+    if (card.testsCheckpoint?.fixInHead === 'unknown') {
+      const head = card.testsReady?.head ?? card.testsCheckpoint.head ?? '';
+      this.send({ to: card.assignee, act: 'inform', subject: `CHECKPOINT on ${cardId}: implement, unless nothing is left`, body: `You are in the fresh session; your handoff note holds the context. Set ${cardId} doing first. The tests are on ${card.testsReady?.branch ?? 'your branch'}. ${noRedSeenHelp(head, campToolEngine(this.registry().agents[agentId]?.provider))}` }, 'harness');
+      return;
+    }
     this.send({ to: card.assignee, act: 'inform', subject: `CHECKPOINT passed on ${cardId}: implement now`, body: `Checkpoint: failing tests committed; you are in the fresh session.\nYour handoff note holds the context. The failing tests are on ${card.testsReady?.branch ?? 'your branch'} @ ${card.testsReady?.head?.slice(0, 8) ?? '?'}. Implement ${cardId} now; set it doing first.` }, 'harness');
   }
 
@@ -1167,6 +1181,7 @@ export class HiveManager {
   renewRebaseWaitOnRefusal(...a: Parameters<typeof hiveDoneGates.renewRebaseWaitOnRefusal>) { return hiveDoneGates.renewRebaseWaitOnRefusal.call(this, ...a); }
   resumeApprovedRebaseTimers(...a: Parameters<typeof hiveMerge.resumeApprovedRebaseTimers>) { return hiveMerge.resumeApprovedRebaseTimers.call(this, ...a); }
   expireApprovedRebase(...a: Parameters<typeof hiveMerge.expireApprovedRebase>) { return hiveMerge.expireApprovedRebase.call(this, ...a); }
+  rebaseWaitsOnSwitchChange(...a: Parameters<typeof hiveSwitches.rebaseWaitsOnSwitchChange>) { return hiveSwitches.rebaseWaitsOnSwitchChange.call(this, ...a); }
 
   /** Approved merges whose cherry-picked scoped tests are still running, keyed by target repo: the repo is held
    *  until each settles, so no other approved merge touches it meanwhile. */
@@ -1552,6 +1567,7 @@ export class HiveManager {
   startedSessionOn(...a: Parameters<typeof hiveTaskMessages.startedSessionOn>) { return hiveTaskMessages.startedSessionOn.call(this, ...a); }
   blockCardWithNote(...a: Parameters<typeof hiveTaskMessages.blockCardWithNote>) { return hiveTaskMessages.blockCardWithNote.call(this, ...a); }
   patchTask(...a: Parameters<typeof hiveTaskMessages.patchTask>) { return hiveTaskMessages.patchTask.call(this, ...a); }
+  closeTask(...a: Parameters<typeof hiveTaskMessages.closeTask>) { return hiveTaskMessages.closeTask.call(this, ...a); }
   restoreCard(...a: Parameters<typeof hiveTaskMessages.restoreCard>) { return hiveTaskMessages.restoreCard.call(this, ...a); }
   appendCardNote(...a: Parameters<typeof hiveTaskMessages.appendCardNote>) { return hiveTaskMessages.appendCardNote.call(this, ...a); }
   parkAgentCards(...a: Parameters<typeof hiveTaskMessages.parkAgentCards>) { return hiveTaskMessages.parkAgentCards.call(this, ...a); }
@@ -1617,6 +1633,14 @@ export class HiveManager {
   workerContextFor(...a: Parameters<typeof hiveContext.workerContextFor>) { return hiveContext.workerContextFor.call(this, ...a); }
   liftDirtyWaits(...a: Parameters<typeof hiveContext.liftDirtyWaits>) { return hiveContext.liftDirtyWaits.call(this, ...a); }
   liftBranchHeldWaits(...a: Parameters<typeof hiveContext.liftBranchHeldWaits>) { return hiveContext.liftBranchHeldWaits.call(this, ...a); }
+  holderFacts(...a: Parameters<typeof hiveContext.holderFacts>) { return hiveContext.holderFacts.call(this, ...a); }
+  sweepBranchReleases(...a: Parameters<typeof branchRelease.sweepBranchReleases>) { return branchRelease.sweepBranchReleases.call(this, ...a); }
+  /** The release sweep now running. */
+  branchReleaseSweep: Promise<void> | null = null;
+  /** Starts now preparing a folder, resident ones too; the sweep touches none while there are any. */
+  startsPreparing = 0;
+  /** Every process, as /proc gives them; [] when it cannot be read. */
+  readProcs: () => ProcEntry[] = () => readProcEntries();
   liftLowDiskWaits(...a: Parameters<typeof hiveContext.liftLowDiskWaits>) { return hiveContext.liftLowDiskWaits.call(this, ...a); }
   lowDiskHold(...a: Parameters<typeof hiveContext.lowDiskHold>) { return hiveContext.lowDiskHold.call(this, ...a); }
   liveHolder(...a: Parameters<typeof hiveContext.liveHolder>) { return hiveContext.liveHolder.call(this, ...a); }

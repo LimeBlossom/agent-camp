@@ -14,7 +14,7 @@ import { CORE_CAP, EMPTY_LAYER, WORKER_PACK_CAP, type ContextManifest, type Kind
 import { agyCampProblem } from './campRole';
 import { agyMcpConfigPath } from './hiveCampMcp';
 import { CardContextError, otherBranchesLine, priorAssigneeLine } from './cardClone';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from './childProcess';
 import { type CodexSandboxLevel, isCodexSandboxLevel, mergeHookTrust, normalizeCodexSandbox, setSandboxWorkspaceWrite, setTomlTableKey, setTopLevelTomlKey } from '../shared/codexSandbox';
 import { CreditsOnlyRouteError, creditsKeyHelper } from './creditsOnly';
 import { type ArchiveCause, archiveRefusal, causeFields, causeProblem } from './archive-cause';
@@ -50,8 +50,8 @@ import type { HiveManager } from './hive';
 // The HiveManager delegates call these through hiveSetup: test/hive-split-surface.test.cjs holds a delegate's text to the merge base.
 export { claudeHooksForCodex, codexHookTrustSources, helperMcpEntry, trustOwnCodexHooks, withCampWorkerServer, withClaudeHelperServer, writeSubagentCatalog } from './hiveCodexSetup';
 
-/** The hive-rename-agent script: the built agentRenameCli.js with this hive's folders. */
-function renameAgentSh(nodeExe: string, cli: { script: string; userData: string }, harnessHome: string): string {
+/** A script that runs a built Camp file with this hive's folders: hive-rename-agent, hive-old-value. */
+function builtCliSh(nodeExe: string, cli: { script: string; userData: string }, harnessHome: string): string {
   const quoted = [nodeExe, cli.script, harnessHome, cli.userData].map((s) => `'${s.replace(/'/g, `'\\''`)}'`).join(' ');
   return `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ${quoted} "$@"\n`;
 }
@@ -106,8 +106,13 @@ export function writeRuntimeShims(this: HiveManager): void {
       this.store.chmod(send, 0o755);
       if (this.renameCli) {
         const rename = join(dir, 'hive-rename-agent');
-        writeIfChangedIn(this.store, rename, renameAgentSh(process.execPath, this.renameCli, dirname(this.root() as string)));
+        writeIfChangedIn(this.store, rename, builtCliSh(process.execPath, this.renameCli, dirname(this.root() as string)));
         this.store.chmod(rename, 0o755);
+      }
+      if (this.oldValueCli) {
+        const oldValue = join(dir, 'hive-old-value');
+        writeIfChangedIn(this.store, oldValue, builtCliSh(process.execPath, this.oldValueCli, dirname(this.root() as string)));
+        this.store.chmod(oldValue, 0o755);
       }
       // Card 2493: no wait binary; a long job's result lands on its card. Remove an older Camp's copy.
       for (const stale of [join(dir, 'hive-unity-wait'), join(dir, '..', 'hive-unity-wait.cjs')]) {

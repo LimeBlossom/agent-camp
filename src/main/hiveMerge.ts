@@ -53,7 +53,7 @@ import { planTaskMessage } from './taskPatch';
 import { gateRunOutsideQueue, laneSuiteRun } from './suiteLaneRuns';
 import { SuiteRowNote } from './suiteRowFields';
 import { needsNoCommit, reviewCardBrief } from './mergeReview';
-import { writingReviewInput } from './playerTextGate';
+import { notePlayerTextFlagged, storedReview, writingReviewInput } from './playerTextGate';
 import { tokensError, tokensHasApproval, tokensMovedSinceAsk, tokensNetHigher, tokensReviewText } from '../shared/closeFields';
 import { BATCH_DECLINED_TIPS_KEPT, BATCH_RUN_CACHE_MAX, BATCH_RUN_REASON_CHARS, CAMP_BATCH_RUNS_MAX, DECLINE_RESERVE_MS, GATE_DECLINE_BOSS_AT, GATE_CONFLICT_STACKS_MAX, type GateConflictStack, CAMP_BATCH_SIZE_MAX, CAMP_BATCH_SIZE_MIN, SUITE_JOB_PASSED_OVER_MAX, ENGINE_LEDGER_CARD_PREFIX, FF_EVALS_IN_FLIGHT, GT_BATCH_VERDICT_MAX, type QueueDecline, queueDeclineRecord, SAVED_GREEN_SUITES_KEPT, UNRUNNABLE_REVIEW_RETRY_MS, type FfEvalRun, type HiveMessage, type HiveTask } from './hiveTypes';
 import { PUSH_ASK_ANSWERS } from './withdrawAsk';
@@ -700,14 +700,14 @@ export function logSuiteLock(this: HiveManager, card: string | null, lock: { hel
 /** onTarget: the target's run failed, so the hold must not spend the branch's attempts. */
 export class GateUnverifiedError extends Error {
   /** timeouts: the files that ran past the time limit, when nothing else kept the gate from judging (card 693). */
-  constructor(message: string, readonly onTarget: boolean, readonly timeouts?: string[], readonly reds?: SuiteRedFile[]) { super(message); }
+  constructor(message: string, readonly onTarget: boolean, readonly timeouts?: string[], readonly reds?: SuiteRedFile[], readonly killed?: string[]) { super(message); }
 }
 
 /** A verdict of ok:false with no failing test names is runCampMergeSuite saying it could not verify (leak, runner crash): with a hold available that is a gate failure, so it throws into the same path as a timeout. */
 export function gateJudgment(this: HiveManager, result: CampSuiteResult, canHold: boolean): CampSuiteResult {
   if (canHold && !result.ok && result.failing.length === 0) {
     const timeouts = result.unverified ? (result.reds ?? []).filter((red) => red.timeout && red.rerun !== 'green' && red.confirm !== 'green').map((red) => red.file) : undefined;
-    throw new GateUnverifiedError(result.reason, result.onTarget === true, timeouts, result.reds);
+    throw new GateUnverifiedError(result.reason, result.onTarget === true, timeouts, result.reds, result.killed);
   }
   return result;
 }
@@ -865,9 +865,9 @@ export function queueCampSuite(this: HiveManager, plan: ClearedCampSuite, isCurr
           ? { ...fresh, result: { ok: true, line: savedLine } }
           : { ...fresh, result: this.gateJudgment(plan.kind === 'GT'
             ? await this.withBatchGateRun(plan.branch, (gate) => this.gtQueuedResult(plan, fresh, cardId, headBefore, tested, gate))
-            : await this.withBatchGateRun(plan.branch, (gate) => this.batchedGateResult(plan, fresh, { gate, gtLane: false, logKind: 'camp-batch-gate', usedKind: 'camp-batch-verdict-used', cardId, headBefore, runGate: (candidate, files) => laneSuiteRun(this, 'camp', candidate, (abort) => {
+            : await this.withBatchGateRun(plan.branch, (gate) => this.batchedGateResult(plan, fresh, { gate, gtLane: false, logKind: 'camp-batch-gate', usedKind: 'camp-batch-verdict-used', cardId, headBefore, runGate: (candidate, files) => laneSuiteRun(this, 'camp', candidate, (abort, jobDeadlineMs) => {
               tested.ran(candidate.candidate, !!files);
-              return this.campSuiteRunner(candidate, { suite: suiteForRepo(this.ffRepoDeps(), candidate.repo), ...(files ? { files } : {}), signal: abort.signal, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onRun: (run) => tested.timed(run.candidate, run.fileTimes), onSnapshotSetup: ({ setupMs }) => { snapshotSetupMs = Math.max(snapshotSetupMs ?? 0, setupMs); }, onSuiteFlake: (flake) => this.suiteFlakeSeen(meta?.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(meta?.cardId ?? null, lock) });
+              return this.campSuiteRunner(candidate, { suite: suiteForRepo(this.ffRepoDeps(), candidate.repo), ...(files ? { files } : {}), signal: abort.signal, jobDeadlineMs, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onRun: (run) => tested.timed(run.candidate, run.fileTimes), onSnapshotSetup: ({ setupMs }) => { snapshotSetupMs = Math.max(snapshotSetupMs ?? 0, setupMs); }, onSuiteFlake: (flake) => this.suiteFlakeSeen(meta?.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(meta?.cardId ?? null, lock) });
             }) })), Boolean(onGateFailure)) };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -883,8 +883,8 @@ export function queueCampSuite(this: HiveManager, plan: ClearedCampSuite, isCurr
           if (timedOut) this.send({ to: this.registry().godId ?? 'god', act: 'inform', subject: `${plan.branch}: Camp suite timed out`, body: `${message}. The suite for ${plan.branch} onto ${plan.target} was abandoned so the queue can move on; the done is held for a retry.` }, 'harness');
           if (headKey) {
             // The caller saves the table with the file row, so gate-holds.json never lists the head alone.
-            const head = this.gateHolds.failHead(headKey, plan.branch, message, Date.now(), onTarget, timeouts);
-            onGateFailure(message, { headKey, headRef: liveBranchHead(this, plan.repo, plan.branch), retryAt: head.retryAt }, onTarget, timeouts);
+            const head = this.gateHolds.failHead(headKey, plan.branch, message, Date.now(), onTarget, timeouts, unverified?.killed);
+            onGateFailure(message, { headKey, headRef: liveBranchHead(this, plan.repo, plan.branch), retryAt: head.retryAt, ...(unverified?.killed && head.runs >= GATE_HOLD_MAX_ATTEMPTS ? { cap: true } : {}) }, onTarget, timeouts);
           } else onGateFailure(message, undefined, onTarget, timeouts);
           return;
         }
@@ -1026,8 +1026,6 @@ export function armRebaseTimeout(this: HiveManager, cardId: string, requestedAt:
   this.rebaseTimers.set(cardId, timer);
 }
 
-
-
 export function clearRebaseTimeout(this: HiveManager, cardId: string): void {
   const timer = this.rebaseTimers.get(cardId);
   if (timer) clearTimeout(timer);
@@ -1042,7 +1040,7 @@ export function resumeApprovedRebaseTimers(this: HiveManager): void {
   for (const t of this.readLedger() ?? []) {
     const card = t as HiveTask;
     const held = card && typeof card === 'object' && card.status !== 'done' && !card.approveAction?.infraHold ? card.approveAction?.pendingRebase : undefined;
-    if (held && rebaseOwed(held)) this.armRebaseTimeout(card.id, held.requestedAt ?? held.approvedAt, Date.parse(held.waitFrom ?? held.requestedAt ?? held.approvedAt));
+    if (held && rebaseOwed(held)) { if (this.heldOff(card)) this.renewRebaseWait(card.id); else this.armRebaseTimeout(card.id, held.requestedAt ?? held.approvedAt, Date.parse(held.waitFrom ?? held.requestedAt ?? held.approvedAt)); }
   }
 }
 
@@ -1066,6 +1064,8 @@ export function expireApprovedRebase(this: HiveManager, cardId: string, requeste
   const action = card?.approveAction;
   const held = action?.pendingRebase;
   if (!card || !action || !held || !rebaseOwed(held) || card.status === 'done' || (held.requestedAt ?? held.approvedAt) !== requestedAt) return;
+  // Held off by a project switch: the wait starts over from now, saved on the card, and nothing is mailed.
+  if (this.heldOff(card)) { this.renewRebaseWait(cardId); return; }
   // Card 551: a done that waits on its review or the Camp suite is not silence; a done sent back starts a new wait.
   if (this.rebaseDoneWaiting(card, requestedAt)) { this.armRebaseTimeout(cardId, requestedAt, Date.now()); return; }
   // A Boss hold takes no outcome, so the spent wait starts over: a rebase that never comes still reaches the Boss after the lift.
@@ -1175,16 +1175,16 @@ function holdApprovedForWriting(hive: HiveManager, task: HiveTask, action: Appro
 export function mergeReviewLookup(this: HiveManager, task: HiveTask, action: ApproveAction): ReviewLookup | undefined {
   const reviewer = this.mergeReviewer;
   if (!reviewer) return undefined;
-  const { repo, branch, target } = action;
+  const { repo, branch, target } = action, read = (head: string) => storedReview(this, task.id, reviewer, repo, head);
   return (head) => {
-    const own = reviewer.reviewStatus(repo, head);
+    const own = read(head);
     if (own.state === 'clean' || own.state === 'unavailable' || own.state === 'blocking') return own;
     const accepted = this.reviewerAcceptStands(task) ? acceptedHeadFor(task, action, head) : undefined;
     if (!accepted) return own;
-    const earlier = accepted === head ? own : reviewer.reviewStatus(repo, accepted);
+    const earlier = accepted === head ? own : read(accepted);
     if (earlier.state === 'blocking') return earlier;
     const written = reviewer.writingCheck?.({ repo, branch, head, base: target, card: reviewCardBrief(task, visualApprovalCovers(task as unknown as Record<string, unknown>, repo, target, head)), writing: writingReviewInput(task) });
-    if (written?.blocking.length) return { state: 'blocking', blocking: written.blocking.map((f) => f.text), ...(needsNoCommit(written.blocking) ? { noCodeChange: true as const } : {}) };
+    if (written?.blocking.length) { notePlayerTextFlagged(this, task.id, written.blocking); return { state: 'blocking', blocking: written.blocking.map((f) => f.text), ...(needsNoCommit(written.blocking) ? { noCodeChange: true as const } : {}) }; }
     if (written?.textAsk?.length || written?.unknownLoads?.length) return { state: 'writing-hold', textAsk: written.textAsk, unknownLoads: written.unknownLoads };
     this.appendLog({ kind: 'auto-merge-review-skipped', repo, branch, head, reason: 'the reviewer accepted this head', id: task.id });
     return { state: 'clean' };
@@ -1412,7 +1412,7 @@ export function mergeLandingFor(hive: HiveManager, action: { repo: string; branc
       const suite = suiteForRepo(deps, repo);
       if (repo === deps.repos?.Camp || (suite && repo !== deps.repos?.GT)) return { builtFiles: [], run: async ({ base, candidate }) => {
         const plan = { repo, base, candidate };
-        const res = await gateRunOutsideQueue(hive, action.branch, () => laneSuiteRun(hive, 'camp', plan, (abort) => hive.campSuiteRunner(plan, { suite, signal: abort.signal })));
+        const res = await gateRunOutsideQueue(hive, action.branch, () => laneSuiteRun(hive, 'camp', plan, (abort, jobDeadlineMs) => hive.campSuiteRunner(plan, { suite, signal: abort.signal, jobDeadlineMs })));
         if (res.ok) return { ok: true, head: candidate };
         return { ok: false, reason: res.reason, ...(res.failing.length ? {} : { infra: 'test-run' as const }) };
       } };
@@ -1513,18 +1513,18 @@ export function settleApprovedMerge(this: HiveManager, task: HiveTask, action: A
   const pushNote = ` ${pushedText(pushed, action.target).replace(/^./, (c) => c.toUpperCase())}.`;
   const result = `Lime approved ("${answer}"); harness ${verb} from ${action.branch}.${pushNote}${broken}`;
   const p = plan({ status: 'done', result: review ? `${result}\n${review}` : result, notesAppend: result });
-  const closed = !!p && this.patchTask(task.id, { ...p, approveAction: undefined });
+  const outcome = p ? this.closeTask(task.id, { ...p, approveAction: undefined }) : 'refused';
   this.flushDeferredAsks();
   const landedSha = attempt.kind === 'merged' ? attempt.head : attempt.tip;
   // A cherry-pick copies the branch head of the attempt, which a rebase moves past the head Lime was asked about.
   const source = (attempt.kind === 'merged' && attempt.tip) || action.head;
-  if (!closed) {
+  if (outcome === 'refused') {
     this.recordCardMerge(task.id, { sha: landedSha, repo: action.repo, target: action.target, source });
     this.appendLog({ kind: 'approved-merge-exception', id: task.id, branch: action.branch, target: action.target, reason: 'merged, but the ledger refused to close the card' });
     this.mailBossAnswer(task, q, answer, `The harness ${verb} on Lime's approve, but the ledger refused to close the card; close it yourself.`, false, true);
     return { assignee: null, boss: true };
   }
-  this.appendLog({ kind: 'approved-merge', id: task.id, branch: action.branch, target: action.target, head: attempt.head, mode: attempt.kind === 'merged' && picked ? 'cherry-pick' : byMerge ? 'merge' : attempt.kind });
+  this.appendLog({ kind: outcome === 'held' ? 'approved-merge-held' : 'approved-merge', id: task.id, branch: action.branch, target: action.target, head: attempt.head, mode: attempt.kind === 'merged' && picked ? 'cherry-pick' : byMerge ? 'merge' : attempt.kind });
   const cleanup = this.closeoutNow({
     repo: action.repo, worktree: action.worktree, branch: action.branch, target: action.target,
     head: landedSha, source,

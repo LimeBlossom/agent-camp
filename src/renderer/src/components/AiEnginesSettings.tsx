@@ -17,14 +17,15 @@ import { useStore } from '@/store/store';
  * See hive/shared/cli-agents/settings-ui-schema.md.
  */
 
-/** Backend model-providers whose keys the CLIs read from standard env vars. Must
- *  match BACKEND_KEY_ENV in src/main/index.ts. */
-const BACKENDS: Array<{ id: string; label: string; envVar: string }> = [
+/** Everything src/main/backendKeys.ts stores: the API keys the CLIs read from `envVar`, and the win11
+ *  password, which only Camp's libvirt broker reads. */
+const BACKENDS: Array<{ id: string; label: string; envVar?: string }> = [
   { id: 'anthropic', label: 'Anthropic', envVar: 'ANTHROPIC_API_KEY' },
   { id: 'openai', label: 'OpenAI', envVar: 'OPENAI_API_KEY' },
   { id: 'google', label: 'Google · Gemini', envVar: 'GEMINI_API_KEY' },
   { id: 'openrouter', label: 'OpenRouter', envVar: 'OPENROUTER_API_KEY' },
-  { id: 'groq', label: 'Groq', envVar: 'GROQ_API_KEY' }
+  { id: 'groq', label: 'Groq', envVar: 'GROQ_API_KEY' },
+  { id: 'win11-password', label: 'win11 VM password' }
 ];
 
 /** CLI engines that take a per-provider local base-URL + default model. `hint`
@@ -98,8 +99,8 @@ export function AiEnginesSettings({ config }: { config: HarnessConfig }) {
   }, []);
 
   const saveKey = async (backend: string) => {
-    const key = (draftKey[backend] ?? '').trim();
-    if (!key) return;
+    const key = draftKey[backend] ?? '';
+    if (!key.trim()) return;
     try {
       const r = await window.cth.providerKeySet({ backend, key });
       if (r.ok) {
@@ -143,7 +144,7 @@ export function AiEnginesSettings({ config }: { config: HarnessConfig }) {
         {BACKENDS.map((b) => (
           <div key={b.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             <label style={labelStyle}>
-              {b.label} {hasKey[b.id] ? `· ${t('aiEngines.setCheck')}` : ''} <span style={{ opacity: 0.6 }}>({b.envVar})</span>
+              {b.label} {hasKey[b.id] ? `· ${t('aiEngines.setCheck')}` : ''} {b.envVar && <span style={{ opacity: 0.6 }}>({b.envVar})</span>}
             </label>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <input

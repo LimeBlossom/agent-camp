@@ -4,8 +4,8 @@
  * session starts from it with the entry in its start prompt.
  */
 
-export type JobKind = 'unity' | 'test' | 'build' | 'bake' | 'command';
-export const JOB_KINDS: readonly JobKind[] = ['unity', 'test', 'build', 'bake', 'command'];
+export type JobKind = 'unity' | 'test' | 'build' | 'bake' | 'command' | 'splat';
+export const JOB_KINDS: readonly JobKind[] = ['unity', 'test', 'build', 'bake', 'command', 'splat'];
 
 export interface JobResult {
   /** The request id (the request file's name without .json). */

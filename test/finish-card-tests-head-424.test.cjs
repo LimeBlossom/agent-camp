@@ -102,3 +102,16 @@ test('testsHead without uncovered is refused', async (t) => {
   assert.match(res.content[0].text, /testsHead/);
   assert.equal(r.seen.length, 0);
 });
+
+test('nothingToImplement rides on the testsReady the patch records, and only with uncovered', async (t) => {
+  const r = rig(t);
+  const res = await call(r, { nothingToImplement: true });
+  assert.ok(!res.isError, res.content[0].text);
+  assert.equal(r.seen[0].body.testsReady.nothingToImplement, true);
+  const { withAppends } = loadTs('src/main/taskPatchAppends.ts');
+  const card = withAppends({ id: CARD }, r.seen[0].body, '2026-12-24T00:00:00.000Z', AGENT);
+  assert.equal(card.testsReady.nothingToImplement, true, 'the harness keeps the field on the card');
+  const bare = await finishCard({ cardId: CARD, brief: 'b', summary: 's', nothingToImplement: true }, r.ctx, fast);
+  assert.ok(bare.isError);
+  assert.match(bare.content[0].text, /goes with uncovered/);
+});

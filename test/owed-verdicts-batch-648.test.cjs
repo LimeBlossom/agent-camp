@@ -87,7 +87,7 @@ test('ten stranded cards make one card, an eleventh joins it, and one verdicts m
 
   const eleventh = f.clone(2);
   f.seed([eleventh]);
-  assert.equal(f.refuse(eleventh.id), false);
+  assert.equal(f.refuse(eleventh.id), 'refused');
   assert.equal(f.batches().length, 1);
   assert.equal(f.batches()[0].id, batch.id);
   assert.ok(f.batches()[0].owedVerdictsFor.includes(eleventh.id));
@@ -116,7 +116,7 @@ test('findings the scorecard dropped still gate the close and still take a verdi
   const f = await floor(t);
   const card = f.real.find((c) => c.id === 'task-20261216130633-814');
   f.seed([card]);
-  assert.equal(f.refuse(card.id), false);
+  assert.equal(f.refuse(card.id), 'refused');
   const [first, ...rest] = f.owed(card);
   assert.ok(rest.length > 0);
   f.judge({ [first]: 'false' });

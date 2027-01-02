@@ -4,7 +4,7 @@
 // (an ancestor, or a patch-identical copy). Eligibility (status, last step, the close gates) is decided before any write;
 // anything unreadable or refused leaves the card on its normal path. A reopened card can keep its old landed branch while
 // the new work sits on another one, so the branch and head the caller is acting on must count as landed too.
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './childProcess';
 import { existsSync } from 'node:fs';
 import type { HiveManager } from './hive';
 import { claudeOpen } from './claudeCardState';
@@ -14,7 +14,7 @@ import { planTaskMessage } from './taskPatch';
 import { resolveRepoKind, targetBranch } from './harnessFfMerge';
 import { currentStep } from '../shared/cardSteps';
 
-export type LandedCloseOutcome = 'closed' | 'not-landed';
+export type LandedCloseOutcome = 'closed' | 'held' | 'not-landed';
 
 const GIT_TIMEOUT_MS = 15000;
 const SHORT_SHA_LENGTH = 8;
@@ -109,13 +109,13 @@ export function closeIfLanded(this: HiveManager, cardId: string, heldWork: HeldW
     return 'not-landed';
   }
   const review = { ...((card.review as Record<string, unknown> | undefined) ?? {}), merged: { head, target, source: head, repo: landed.repo } } as HiveTask['review'];
-  const closed = this.patchTask(cardId, { ...(p.patch as Partial<Omit<HiveTask, 'id'>>), review, reviewPassed: undefined, bossTriage: undefined });
-  if (!closed) {
+  const outcome = this.closeTask(cardId, { ...(p.patch as Partial<Omit<HiveTask, 'id'>>), review, reviewPassed: undefined, bossTriage: undefined });
+  if (outcome === 'refused') {
     this.appendLog({ kind: 'landed-close-refused', id: cardId, head, target, reason: 'the ledger changed under the close' });
     return 'not-landed';
   }
   // Merge bookkeeping (suite runs, replays, a hand-merge wait line) after the close; it works on any status.
   this.markCardMerged(cardId, head, target, head);
-  this.appendLog({ kind: 'landed-close', id: cardId, head, target, base, held: !!card.bossTriage });
-  return 'closed';
+  this.appendLog({ kind: outcome === 'held' ? 'landed-close-held' : 'landed-close', id: cardId, head, target, base, held: !!card.bossTriage });
+  return outcome;
 }

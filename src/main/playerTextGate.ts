@@ -47,12 +47,29 @@ function tellUntold(hive: HiveManager, cardId: string, field: 'playerTextHold' |
   if (sent) hive.patchTask(cardId, { [field]: { ...sent, untold: undefined } } as Partial<Omit<HiveTask, 'id'>>);
 }
 
+/** Records on the card the wording a review's blocking player-text findings name, so the Boss's keep has its strings.
+ *  A later review that names none drops them: a keep must not approve wording no finding names any more. */
+export function notePlayerTextFlagged(hive: HiveManager, cardId: string, blocking: Review['blocking']): void {
+  const strings = [...new Set(blocking.flatMap((f) => f.playerText ?? []))];
+  if (!strings.length && !((hive.readLedger() ?? []) as Array<HiveTask | null>).find((t) => t?.id === cardId)?.playerTextFlagged) return;
+  hive.patchTask(cardId, { playerTextFlagged: strings.length ? strings : undefined } as Partial<Omit<HiveTask, 'id'>>);
+}
+
+/** A head's stored verdict, noted as it is read: its send-back has no fresh review to note the wording a keep approves. */
+export function storedReview(hive: HiveManager, cardId: string, reviewer: MergeReviewer, repo: string, head: string): ReturnType<MergeReviewer['reviewStatus']> {
+  const status = reviewer.reviewStatus(repo, head);
+  if (status.state === 'blocking' || status.state === 'clean') notePlayerTextFlagged(hive, cardId, reviewer.openBlocking?.(repo, head) ?? []);
+  return status;
+}
+
 /** After a review with no blocking finding: true when the done is held for the Boss, so the caller returns. `tip` is
  *  the worker's commit behind `head` (a scratch rebase moves `head` with no new work): a hold made for another tip
  *  holds a superseded done, so it is rewritten and mailed again. `tellBoss` replaces holdForBoss for a hold on a
  *  merge Lime already approved: holdForBoss would hand that merge to the Boss for a new yes. */
 export function holdPlayerText(this: HiveManager, sender: string, godId: string, msg: HiveMessage | undefined, initial: Initial | { branch: string; cardId?: string }, head: string, rev: Pick<Review, 'blocking' | 'textAsk' | 'unknownLoads'>, tip: string = head, tellBoss?: (why: string) => void): boolean {
-  if (!initial.cardId || rev.blocking.length > 0) return false;
+  if (!initial.cardId) return false;
+  notePlayerTextFlagged(this, initial.cardId, rev.blocking);
+  if (rev.blocking.length > 0) return false;
   const card = ((this.readLedger() ?? []) as Array<HiveTask | null>).find((t) => t?.id === initial.cardId) ?? undefined;
   if (!card) return false;
   // A hold on an approved merge ends that attempt. The resume sweep skips a held card anyway, and must try again once the

@@ -11,6 +11,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { until } = require('../test-support/wait.cjs');
 const { reader, LOAD_TS, OLD, done, open, makeHive, liveTasks, archFile, archLines, seen, BASE, runHiveCard } = require('../test-support/done-archive-sweep-5368-fixture.cjs');
+const { spawnHeld } = require('../test-support/held-child.cjs');
 
 const WAIT_CJS = require.resolve('../test-support/wait.cjs');
 
@@ -143,7 +144,7 @@ test('preload tasksSince after a sweep returns the removal and the older-in-arch
 // The lock wait is the knob crash 6 pins: a stalled live holder makes a bounded wait throw, an unbounded one outlasts it.
 async function stalledHolder(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-archive-stalled-'));
-  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const holder = spawnHeld();
   t.after(() => { holder.kill('SIGKILL'); rmTree(dir); });
   const file = path.join(dir, 'tasks-archive.jsonl');
   const { lockFileFor } = require(LOAD_TS)('src/main/doneArchive.ts');

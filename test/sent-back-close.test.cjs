@@ -27,7 +27,7 @@ test('no harness route closes a sent-back card, whoever recorded the verdicts', 
   f.hive.recordReviewerVerdicts(f.card(), { [f.finding]: 'fixed' }, 'sprig');
   f.hive.closeAfterMerge('harness', f.card(), true, false);
   f.hive.patchTask(CARD, { reviewPassed: { repo: f.repo, worktree: '', branch: BRANCH, target: 'lime/local', head: f.tip } });
-  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.tip, 'lime/local', true), false);
+  assert.equal(f.hive.closeReplayedReviewDone(CARD, f.tip, 'lime/local', true), 'refused');
   assertStillSentBack(f);
   assert.ok(rows(f, 'close-refused-sent-back').length > 0);
 });
